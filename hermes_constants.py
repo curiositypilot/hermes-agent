@@ -137,10 +137,16 @@ def _hermes_root_of(native_home: Path, env_path: Path | None) -> Path:
     if env_path is None:
         return native_home
     try:
-        env_path.resolve().relative_to(native_home.resolve())  # under ~/.hermes (normal or profile mode)
-    except ValueError:  # Docker/custom root: <root>/profiles/<name> -> <root>, else HERMES_HOME itself
+        resolved, native = env_path.resolve(), native_home.resolve()
+    except ValueError:  # an embedded NUL names no real path
         return profile_layout_root(env_path)
-    return native_home
+    if resolved == native or resolved.parent == native / "profiles":
+        return native_home
+    # A home nested any deeper (a scratch home under ~/.hermes/cache) is its own root (#153098).
+    root = profile_layout_root(env_path)  # keeps the caller's spelling of a custom root
+    if root == env_path and resolved.parent.name == "profiles":  # a link to a custom root's profile
+        return resolved.parent.parent
+    return root
 
 
 def profile_layout_root(env_path: Path) -> Path:
