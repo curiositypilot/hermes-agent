@@ -155,6 +155,8 @@ def test_observation_and_decision_are_refused_finding_and_unlabelled_are_patched
     assert lines[0].startswith(f"refused {OBSERVATION[:8]}: observation")
     assert lines[1].startswith(f"refused {DECISION[:8]}: status:decision")
     assert f"memory-system retire {DECISION}" in lines[1]
+    assert "--new <replacement id>" in lines[1] and "8-char id hindsight_recall shows" in lines[1]
+    assert "full UUIDs, not 8-char" not in lines[1] and "replacement full UUID" not in lines[1]
     assert lines[2].startswith(f"invalidated {FINDING[:8]}") and lines[3].startswith(f"invalidated {STALE[:8]}")
     assert [c[1] for c in bank.patches()] == [FINDING, STALE]
     assert all(c[2]["reason"].startswith("agent-correction:") for c in bank.patches())
