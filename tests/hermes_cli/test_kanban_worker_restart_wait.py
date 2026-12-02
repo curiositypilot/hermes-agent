@@ -1,9 +1,10 @@
-"""A Kanban worker never re-enters an owner's restart after-turn wait.
+"""A Kanban worker never re-enters an owner's restart after-turn wait, and outlives it.
 
-The wait cuts every socket opened before it so their clients go to the NEXT owner. A worker that
-redials into the wait and keeps polling ``prompt.receipt`` stays alive, so ``_watch_submitter``
-never ends the card's turn and the restart (``hermes update``) is held until
-``agent.restart_after_turn_timeout``. The wait still admits interactive clients (#139041).
+The wait cuts every socket opened before it so their clients go to the NEXT owner, which holds the
+receipt. The worker stays out of the wait (it reads nothing from the restarting owner) but stays
+alive through it: its exit makes ``_watch_submitter`` end the very turn the wait is for. The wait is
+bounded by ``agent.restart_after_turn_timeout``, so the worker gives up only past that cap plus
+``OWNER_WAIT_S``. The wait still admits interactive clients (#139041).
 """
 
 import asyncio
@@ -90,23 +91,160 @@ class _RestartingOwner:
         return _connect
 
 
-@pytest.mark.asyncio
-async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_path):
+def _fake_clock(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(kanban_worker_client, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     async def _sleep(seconds):
         clock[0] += seconds
     monkeypatch.setattr(kanban_worker_client.asyncio, "sleep", _sleep)
-    owner = _RestartingOwner()
-    monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect())
+    return clock
 
-    # The worker waits for the next owner without reading anything from the restarting one, and an
-    # owner that never comes back still fails it at OWNER_WAIT_S (which ends the turn it held).
-    with pytest.raises(gateway_client.GatewayClientError, match="owner silent"):
+
+@pytest.mark.asyncio
+async def test_a_worker_cut_by_a_restart_wait_waits_outside_it(monkeypatch, tmp_path):
+    clock = _fake_clock(monkeypatch)
+    cap = 600.0
+    monkeypatch.setattr(kanban_worker_client, "_restart_wait_cap", lambda: cap)
+    owner = _RestartingOwner()
+    dials = []
+    connect = owner.connect()
+
+    def _timed(*args, **kwargs):
+        dials.append(clock[0])
+        return connect(*args, **kwargs)
+    monkeypatch.setattr(gateway_client, "connect_gateway", _timed)
+
+    # The worker waits for the next owner without reading anything from the restarting one; it is
+    # still redialing past OWNER_WAIT_S and right up to the wait's cap, and an owner that never
+    # comes back fails it only once the cap plus OWNER_WAIT_S have passed.
+    with pytest.raises(gateway_client.GatewayClientError, match="Kanban owner restart wait outlasted its cap"):
         await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
+    owner_wait = kanban_worker_client.OWNER_WAIT_S
+    assert any(t >= owner_wait + 1 for t in dials[:-1])
+    assert any(t >= cap - 1 for t in dials[:-1])
+    assert max(dials[:-1]) < cap + owner_wait <= dials[-1]
     assert owner.receipts_in_wait == 0
-    assert owner.dials > 2
+
+
+class _ScriptedOwner:
+    """The first dial admits the claim (pending) and the socket is then cut; every later dial is
+    answered by ``refusal(now)``: an exception to raise, or None to answer a terminal receipt."""
+
+    def __init__(self, clock, refusal):
+        self.clock, self.refusal = clock, refusal
+        self.dials = []
+
+    @asynccontextmanager
+    async def connect(self, *_, **__):
+        now = self.clock[0]
+        self.dials.append(now)
+        first = len(self.dials) == 1
+        if not first and (exc := self.refusal(now)) is not None:
+            raise exc
+
+        class _Client:
+            events = asyncio.Queue()
+
+            async def rpc(self, method, **params):
+                if method == "kanban.run":
+                    return {"session_id": "s1", "receipt": {"status": "pending", "admission_id": "a1"}}
+                if first:
+                    raise gateway_client.GatewayClientError("Gateway disconnected; turn outcome is unknown")
+                return {"status": "terminal"}
+
+        yield _Client()
+
+
+def _restart_wait():
+    return GUE(f"Gateway draining: {RESTART_WAIT_REASON}", "draining", RESTART_WAIT_REASON)
+
+
+def _rig(monkeypatch, cap, refusal):
+    clock = _fake_clock(monkeypatch)
+    monkeypatch.setattr(kanban_worker_client, "_restart_wait_cap", lambda: cap)
+    owner = _ScriptedOwner(clock, refusal)
+    monkeypatch.setattr(gateway_client, "connect_gateway", owner.connect)
+    from gateway import session_kanban
+    monkeypatch.setattr(session_kanban, "worker_result", lambda *_: {"exit_code": 0, "last_output": "card closed"})
+    return clock, owner
+
+
+async def _run(tmp_path):
+    return await kanban_worker_client.run({"task_id": "t1"}, str(tmp_path / "kanban.db"))
+
+
+@pytest.mark.asyncio
+async def test_restart_wait_does_not_count_against_owner_wait(monkeypatch, tmp_path):
+    # Both incidents (11-26, 11-28): the restart cut the socket and refused the worker for 184-189 s
+    # while the turn it waited on kept running; the worker exited at 180 s and killed that turn.
+    # Here the wait lasts 1000 s under an 1800 s cap, then the next owner answers the receipt.
+    clock, owner = _rig(monkeypatch, 1800.0, lambda now: _restart_wait() if now < 1000 else None)
+    assert await _run(tmp_path) == 0
+    assert clock[0] >= 1000
+    assert len(owner.dials) > 2
+
+
+@pytest.mark.asyncio
+async def test_restart_wait_bounded_by_cap(monkeypatch, tmp_path):
+    clock, owner = _rig(monkeypatch, 600.0, lambda now: _restart_wait())
+    with pytest.raises(gateway_client.GatewayClientError, match="Kanban owner"):
+        await _run(tmp_path)
+    assert max(owner.dials[:-1]) < 780 <= owner.dials[-1] == clock[0]
+
+
+@pytest.mark.asyncio
+async def test_new_owner_starting_after_long_wait_gets_full_owner_wait(monkeypatch, tmp_path):
+    starting = GUE("Gateway starting", "starting")
+    clock, owner = _rig(monkeypatch, 1800.0, lambda now: _restart_wait() if now < 1000 else starting)
+    with pytest.raises(gateway_client.GatewayClientError, match="Kanban owner silent for"):
+        await _run(tmp_path)
+    last_wait = max(t for t in owner.dials[1:] if t < 1000)
+    assert clock[0] - last_wait >= kanban_worker_client.OWNER_WAIT_S
+    assert max(owner.dials[:-1]) - last_wait < kanban_worker_client.OWNER_WAIT_S
+
+
+@pytest.mark.asyncio
+async def test_zero_cap_keeps_legacy_180s(monkeypatch, tmp_path):
+    # ``restart_after_turn_timeout: 0`` is the legacy immediate drain: no after-turn wait to outlast.
+    clock, owner = _rig(monkeypatch, 0.0, lambda now: _restart_wait())
+    with pytest.raises(gateway_client.GatewayClientError, match="Kanban owner"):
+        await _run(tmp_path)
+    assert max(owner.dials[:-1]) < kanban_worker_client.OWNER_WAIT_S <= clock[0]
+
+
+@pytest.mark.parametrize("refusal", [
+    GUE("Gateway draining: update_paused", "draining"),  # an update pause or an idle exit: no turn held
+    gateway_client.GatewayClientError("connection failed"),
+], ids=["draining-without-restart-wait", "connection-failed"])
+@pytest.mark.asyncio
+async def test_other_draining_keeps_owner_wait(monkeypatch, tmp_path, refusal):
+    clock, owner = _rig(monkeypatch, 1800.0, lambda now: refusal)
+    with pytest.raises(gateway_client.GatewayClientError, match="Kanban owner silent for"):
+        await _run(tmp_path)
+    assert max(owner.dials[:-1]) < kanban_worker_client.OWNER_WAIT_S <= clock[0]
+
+
+def test_restart_wait_cap_reads_env_then_config(monkeypatch):
+    from gateway.restart import DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT
+    from hermes_constants import get_hermes_home
+
+    def _config(value):
+        (get_hermes_home() / "config.yaml").write_text(f"agent:\n  restart_after_turn_timeout: {value}\n")
+
+    get_hermes_home().mkdir(parents=True, exist_ok=True)
+    _config(900)
+    monkeypatch.setenv("HERMES_RESTART_AFTER_TURN_TIMEOUT", "42")
+    assert kanban_worker_client._restart_wait_cap() == 42.0  # env wins
+
+    monkeypatch.setenv("HERMES_RESTART_AFTER_TURN_TIMEOUT", "  ")
+    assert kanban_worker_client._restart_wait_cap() == 900.0  # blank env: config
+
+    _config("soon")
+    assert kanban_worker_client._restart_wait_cap() == DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT
+
+    (get_hermes_home() / "config.yaml").write_text("agent: [unclosed\n")  # unreadable YAML: defaults
+    assert kanban_worker_client._restart_wait_cap() == DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT
 
 
 class _Attached(Exception):
