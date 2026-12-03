@@ -95,7 +95,7 @@ MASKED_HERMES_DIRS = ("mcp-tokens", ".wallet-backups")
 MASKED_HERMES_FILES = (
     ".solana-wallet.json", ".evm-wallet.json", ".telegram-user-session.session",
     ".bountybook_token.json", ".anthropic_oauth.json",
-    "workspace/projects/finance-management/.env", "workspace/projects/autodidactics/.env",
+    "workspace/projects/finance-management/.env", "workspace/projects/world-mechanics/autodidactics/.env",
 )
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
