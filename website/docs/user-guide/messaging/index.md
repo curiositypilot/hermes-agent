@@ -58,7 +58,7 @@ connected. An enabled platform can correctly show **Messaging gateway stopped**.
 | ntfy | — | — | — | — | — | — | — |
 | Raft | — | — | — | — | — | — | — |
 | IRC | — | — | — | — | — | — | — |
-| Buzz | — | ✅ | — | ✅ | — | — | — |
+| Buzz | ✅ | ✅ | ✅ | ✅ | ✅ | — | — |
 | SimpleX | ✅ | ✅ | ✅ | — | — | ✅ | — |
 
 **Voice** = TTS audio replies and/or voice message transcription. **Images** = send/receive images. **Files** = send/receive file attachments. **Threads** = threaded conversations. **Reactions** = emoji reactions on messages. **Typing** = typing indicator while processing. **Streaming** = progressive message updates via editing.

@@ -107,8 +107,16 @@ _PROFILE_NAME_TTL = 300.0
 # Inbound attachments download only after the gates pass and must match their declared NIP-94 size + SHA-256.
 _MAX_INBOUND_ATTACHMENTS = 4
 _MAX_INBOUND_ATTACHMENT_BYTES = 20 * 1024 * 1024
-_ATTACHMENT_DOWNLOAD_TIMEOUT = 30.0
 _MAX_ATTACHMENT_FILENAME_BYTES = 120
+_SAFE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
+
+
+def _is_buzz_voice_note(filename: str, mime_type: str) -> bool:
+    """The Buzz clients' own voice-note rule (block/buzz ``audio.ts``, buzz-app ``audioAttachment.ts``): a
+    ``voice-note-*`` upload that is audio, or the ``video/mp4`` envelope both clients re-package it into."""
+    name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    return name.startswith("voice-note-") and (mime.startswith("audio/") or (mime == "video/mp4" and name.endswith(".mp4")))
 
 
 def _safe_attachment_filename(value: str) -> str:
@@ -1390,7 +1398,12 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         return f"[{rejected if rejected <= 999 else '999+'} Buzz attachment(s) rejected as malformed or over limits.]"
 
     async def _download_attachment(self, metadata: dict) -> Optional[CachedMedia]:
-        """Download, integrity-check, and cache one authorized Buzz attachment."""
+        """Download, integrity-check, and cache one authorized Buzz attachment.
+
+        The relay refuses anonymous media GET (401), so this signs through ``buzz media get`` like
+        ``_localize_inbound_media`` (port of NousResearch/hermes-agent#143275). ``_exec_buzz`` bounds
+        the CLI run and kills it on timeout, so no outer deadline here (a cancel would orphan the child).
+        """
         url = metadata["url"]
         try:
             parsed_url = urlsplit(url)
@@ -1400,46 +1413,47 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         if parsed_url is None or parsed_url.scheme != "https" or origin not in self._attachment_origins:
             logger.warning("Buzz: refusing attachment from untrusted origin %s:%s", origin[0] or "<missing>", origin[1])
             return None
-        import httpx
+        suffix = Path(metadata["filename"]).suffix
+        temp_name = f"buzz_{metadata['sha256'][:12]}{suffix if _SAFE_EXT_RE.fullmatch(suffix) else ''}"
         try:
-            timeout = httpx.Timeout(_ATTACHMENT_DOWNLOAD_TIMEOUT)
-            async with (
-                asyncio.timeout(_ATTACHMENT_DOWNLOAD_TIMEOUT),
-                httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers={"Accept-Encoding": "identity"}) as client,
-                client.stream("GET", url) as response,
-            ):
-                if response.status_code != 200:
-                    logger.warning("Buzz: attachment download returned HTTP %s", response.status_code)
+            with tempfile.TemporaryDirectory(prefix="hermes-buzz-attach-") as temp_dir:
+                download_path = Path(temp_dir) / temp_name
+                code, _out, _err = await self._run_cli(["media", "get", "-o", str(download_path), url])
+                if code != 0 or not download_path.is_file():
+                    logger.warning("Buzz: attachment download failed (buzz media get exit %d)", code)
                     return None
-                if content_length := response.headers.get("content-length"):
-                    try:
-                        declared_response_size = int(content_length)
-                    except ValueError:
-                        return None
-                    if declared_response_size != metadata["size"]:
-                        logger.warning("Buzz: attachment Content-Length does not match imeta size")
-                        return None
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    data.extend(chunk)
-                    if len(data) > metadata["size"]:
-                        logger.warning("Buzz: attachment exceeded its declared size")
-                        return None
-        except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
+                if download_path.stat().st_size != metadata["size"]:
+                    logger.warning("Buzz: attachment size does not match imeta")
+                    return None
+                data = await asyncio.to_thread(download_path.read_bytes)
+        except (OSError, ValueError) as exc:
             logger.warning("Buzz: attachment download failed: %s", exc)
             return None
         for bad, what in ((len(data) != metadata["size"], "size"), (hashlib.sha256(data).hexdigest() != metadata["sha256"], "SHA-256")):
             if bad:
                 logger.warning("Buzz: attachment %s does not match imeta", what)
                 return None
+        filename, mime_type = metadata["filename"], metadata["mime_type"]
+        if _is_buzz_voice_note(filename, mime_type) and not mime_type.lower().startswith("audio/"):
+            # The clients wrap a voice note in a video/mp4 envelope; cache it as audio so STT gets it.
+            filename, mime_type = f"{Path(filename).stem}.m4a", "audio/mp4"
         try:
-            return await cache_media_bytes_async(bytes(data), filename=metadata["filename"], mime_type=metadata["mime_type"])
+            return await cache_media_bytes_async(data, filename=filename, mime_type=mime_type)
         except (OSError, ValueError) as exc:
             logger.warning("Buzz: attachment cache write failed: %s", exc)
             return None
 
-    async def _cache_inbound_attachments(self, metadata_items: list[dict]) -> list[CachedMedia]:
-        return [a for m in metadata_items if (a := await self._download_attachment(m)) is not None]
+    async def _cache_inbound_attachments(
+        self, metadata_items: list[dict], downloaded: Optional[list[dict]] = None,
+    ) -> list[CachedMedia]:
+        """Cache each attachment; append the metadata of every cached one to *downloaded* when given."""
+        cached: list[CachedMedia] = []
+        for metadata in metadata_items:
+            if (attachment := await self._download_attachment(metadata)) is not None:
+                cached.append(attachment)
+                if downloaded is not None:
+                    downloaded.append(metadata)
+        return cached
 
     async def _handle_event(self, channel_id: str, state: dict, event: dict) -> None:
         """De-dupe, filter, and dispatch a single ``messages get`` event."""
@@ -1486,13 +1500,16 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # The message still dispatches so GatewayRunner can apply denial/pairing.
         chat_type = "dm" if is_dm else "group"
         fetch_allowed = bool(attachment_metadata) and self._is_sender_authorized(pubkey, chat_type, channel_id) is True
-        attachments = await self._cache_inbound_attachments(attachment_metadata) if fetch_allowed else []
+        downloaded: list[dict] = []
+        attachments = await self._cache_inbound_attachments(attachment_metadata, downloaded) if fetch_allowed else []
         if rejected_attachments:
             dispatch_text = f"{dispatch_text}\n{self._attachment_rejection_note(rejected_attachments)}".strip()
         if fetch_allowed and (failed := len(attachment_metadata) - len(attachments)):
             dispatch_text = f"{dispatch_text}\n[{failed} Buzz attachment(s) could not be downloaded or failed integrity checks.]".strip()
         message_type = MessageType.TEXT
-        if attachments:
+        if downloaded and all(_is_buzz_voice_note(m["filename"], m["mime_type"]) for m in downloaded):
+            message_type = MessageType.VOICE
+        elif attachments:
             # Mixed kinds use document semantics so an audio member is not mistaken for a voice note (STT).
             kinds = {attachment.kind for attachment in attachments}
             message_type = _ATTACHMENT_KIND_TYPES.get(next(iter(kinds)), MessageType.DOCUMENT) if len(kinds) == 1 else MessageType.DOCUMENT
@@ -1503,6 +1520,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             reply_to_text=reply_meta[1] if reply_meta else None, reply_to_author_id=reply_meta[0] if reply_meta else None,
             reply_to_is_own_message=reply_to_is_own, media_urls=[attachment.path for attachment in attachments],
             media_types=[attachment.media_type for attachment in attachments], message_type=message_type, raw_message=event,
+            cached_media_shas=frozenset(m["sha256"] for m in downloaded),
         )
 
     # ── DM classification: DMs leak in via ``channels list`` as "group"; a real channel's p-tag is only addressing ──
@@ -1667,9 +1685,11 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
 
     async def _localize_inbound_media(
         self, text: str, message_id: str, *, user_id: str = "", chat_type: Optional[str] = None, chat_id: Optional[str] = None,
+        cached_media_shas: frozenset[str] = frozenset(),
     ) -> tuple[str, list[str], list[str], MessageType]:
         """Authenticate and cache same-relay media refs in *text* (failures skipped per object). Spends our
-        credentials on a sender-chosen URL, so it runs only on the gateway's explicit ``True``."""
+        credentials on a sender-chosen URL, so it runs only on the gateway's explicit ``True``. A ref whose
+        ``/media/<sha>`` the imeta path already cached (*cached_media_shas*) leaves the text but is not fetched again."""
         urls, replacements = _find_relay_media_refs(text, self.relay_url)
         if not urls:
             return text, [], [], MessageType.TEXT
@@ -1681,10 +1701,14 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         media_urls: list[str] = []
         media_types: list[str] = []
         media_kinds: list[str] = []
+        already_cached = False
         from gateway.platforms.base import cache_media_bytes_async, validate_inbound_media_size
         for url in urls:
             path_match = _MEDIA_PATH_RE.fullmatch(urlsplit(url).path)
             if path_match is None:
+                continue
+            if path_match.group("sha").lower() in cached_media_shas:
+                already_cached = True
                 continue
             label = f"{path_match.group('sha')[:12]}{(path_match.group('ext') or '.bin').lower()}"
             try:
@@ -1713,7 +1737,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Priority order: image > audio > video > any other kind.
         message_type = MessageType.TEXT if not media_kinds else next((mt for k, mt in _MEDIA_KIND_PRIORITY if k in media_kinds), MessageType.DOCUMENT)
         if not cleaned_text:
-            cleaned_text = "(attachment)" if media_urls else "(Buzz media attachment unavailable)"
+            cleaned_text = "(attachment)" if media_urls or already_cached else "(Buzz media attachment unavailable)"
         return cleaned_text, media_urls, media_types, message_type
 
     async def _dispatch_message(
@@ -1723,6 +1747,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         reply_to_author_id: Optional[str] = None, reply_to_is_own_message: bool = False,
         media_urls: Optional[list[str]] = None, media_types: Optional[list[str]] = None,
         message_type: MessageType = MessageType.TEXT, raw_message: Any = None,
+        cached_media_shas: frozenset[str] = frozenset(),
     ) -> None:
         """Build a MessageEvent and hand it to the base class handler."""
         if not self._message_handler:
@@ -1730,7 +1755,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         media_urls = list(media_urls or [])
         media_types = list(media_types or [])
         # Same-relay URL refs are localized in addition to the caller's imeta attachments (both explicit-True gated).
-        localized = await self._localize_inbound_media(text, message_id, user_id=user_id, chat_type=chat_type, chat_id=chat_id)
+        localized = await self._localize_inbound_media(
+            text, message_id, user_id=user_id, chat_type=chat_type, chat_id=chat_id, cached_media_shas=cached_media_shas,
+        )
         text, localized_urls, localized_types, localized_type = localized
         for path, mime in zip(localized_urls, localized_types):
             if path not in media_urls:
