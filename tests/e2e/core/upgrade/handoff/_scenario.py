@@ -33,6 +33,11 @@ from tests.e2e.core.upgrade.handoff import _handoff as X
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 CRON_DUE_S = 65  # after the update starts: the checkout holds the new code, the old gateway still ticks
+# The held card's turn outlasts the old worker give-up (OWNER_WAIT_S, 180 s) inside the restart's
+# after-turn wait before its model call returns: the worker must survive the wait, not end the turn.
+HOLD_IN_RESTART_WAIT_S = 200
+HOLD_FALLBACK_S = 600  # an old gateway that never defers: release anyway, the assertions decide
+_RESTART_DEFERRED = "Restart deferred: waiting on"
 _TASK_RE = re.compile(r"work kanban task (t_[0-9a-f]+)")
 _PORT_IN_USE = re.compile(r"address already in use|port \d+ is (already )?in use|errno 98", re.IGNORECASE)
 REPLY = "handoff reply"
@@ -48,6 +53,13 @@ _FOREIGN_UNIT_GATE = (r"the update restarted the systemd unit \S+ the dashboard 
                       "gated on #124938: the update restarts the systemd unit whose cgroup a manual dashboard "
                       "was started in instead of respawning the dashboard")
 DASHBOARD_GATES = {"n1": [_FOREIGN_UNIT_GATE]}
+# The N-1 release's in-flight worker gives up after 180 s of a restart's after-turn wait, which ends
+# the turn the wait was for, so its card re-runs once. Fixed at HEAD (fork intake t_efc60832).
+KANBAN_RERUN_GATES = {
+    "n1": (r"the in-flight card ran 2 times",
+           "gated on t_efc60832: an in-flight kanban worker gives up 180 s into a restart's after-turn wait "
+           "and its card re-runs"),
+}
 CRON_GATES = {
     "n1": (r"fired into the update swap window and failed importing",
            "gated on #113293: a cron job due during an update fires into the swap window, fails, and loses its slot"),
@@ -260,6 +272,35 @@ class WorkerSampler:
         self._thread.join(timeout=70)
 
 
+def _release_in_restart_wait(inst: X.Install, model: Model) -> threading.Thread:
+    """Release the held card ``HOLD_IN_RESTART_WAIT_S`` after the old gateway defers its restart on
+    it (the update waits on that turn now, so releasing only after ``update()`` would deadlock)."""
+    logs = [inst.hermes_home / "logs" / "gateway.log", inst.root / "gateway.log"]
+    start = {p: p.stat().st_size if p.exists() else 0 for p in logs}
+
+    def deferred() -> bool:
+        for p in logs:
+            if p.exists():
+                with p.open("rb") as f:
+                    f.seek(start[p])
+                    if _RESTART_DEFERRED.encode() in f.read():
+                        return True
+        return False
+
+    def run() -> None:
+        until = time.monotonic() + HOLD_FALLBACK_S
+        while not model.release.is_set() and time.monotonic() < until:
+            if deferred():
+                model.release.wait(HOLD_IN_RESTART_WAIT_S)
+                break
+            time.sleep(1)
+        model.release.set()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
 def _quiet_wait(pred, *, timeout: float, what: str, interval: float = 1.0):
     try:
         return X.wait_for(pred, timeout=timeout, what=what, interval=interval)
@@ -309,11 +350,13 @@ def run(column: str, root: Path) -> SimpleNamespace:
             o.job_id = job["id"]
             assert not model.cron_calls, "premise: the job ran before it was due"
 
+            releaser = _release_in_restart_wait(inst, model)
             o.up = inst.update()
             o.sha_after = inst.sha()
 
             o.ident = X.settle_gateway(inst, o.old_pid)
             model.release.set()
+            releaser.join(timeout=5)
             o.chat_after = X.chat(inst.port, "hello after the update") if o.ident else (0, "")
             o.card2 = create_card(inst, "created after the update")
 
@@ -469,8 +512,9 @@ class HandoffProperties:
             assert not dup, f"card {t} had two live workers at once (runs {dup})\n{o.diag}"
             done = [r for r in o.runs[t] if r["outcome"] == "completed"]
             assert len(done) == 1, f"card {t} has {len(done)} completed runs\n{o.diag}"
-        # The in-flight worker finishes, or the update interrupts it and it is re-queued exactly once.
-        assert len(o.runs[o.card1]) <= 2, f"the in-flight card ran {len(o.runs[o.card1])} times\n{o.diag}"
+        # The in-flight worker outlives the restart's after-turn wait and finishes its one run.
+        with known_gate(KANBAN_RERUN_GATES, o.column):
+            assert len(o.runs[o.card1]) == 1, f"the in-flight card ran {len(o.runs[o.card1])} times\n{o.diag}"
         assert len(o.runs[o.card2]) == 1, f"the new card ran {len(o.runs[o.card2])} times\n{o.diag}"
 
 

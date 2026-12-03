@@ -21,7 +21,11 @@ from typing import Optional
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
 # again is safe: ``kanban.run`` is idempotent per attempt and ``prompt.receipt`` is a read.
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
-# gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
+# gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``). An owner
+# refusing because its restart waits for in-flight turns is not silent: it holds this card's turn on
+# purpose, and giving up there kills the very turn the restart waits on. That wait is bounded by
+# ``agent.restart_after_turn_timeout`` (the owner force-drains at its cap), so the worker waits it out
+# for up to that cap plus ``OWNER_WAIT_S`` for the next owner to answer.
 OWNER_WAIT_S = 180.0
 _TRANSIENT_OWNER_STATES = frozenset({'draining', 'starting'})
 # In-band owner refusals that leave the attempt intact: a draining owner admits nothing new, and a
@@ -52,29 +56,62 @@ class _Claim:
     answered: float  # monotonic time of the owner's last answer
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
+    # The current streak of restart-wait refusals: when it began (no earlier than the last answer)
+    # and the latest one. Neither counts as an answer, so the redial backoff stays at its ceiling.
+    restart_wait_since: Optional[float] = None
+    restart_wait_last: Optional[float] = None
+
+    def heard(self):
+        self.answered = time.monotonic()
+        self.restart_wait_since = self.restart_wait_last = None
 
     def silent_for(self):
-        return time.monotonic() - self.answered
+        """Seconds since the owner last answered or last refused us from a restart's after-turn
+        wait: a new owner still starting right after a long wait gets the full ``OWNER_WAIT_S``."""
+        return time.monotonic() - max(self.answered, self.restart_wait_last or self.answered)
+
+    def in_restart_wait(self, now):
+        """Record a restart-wait refusal; return how long the current streak has lasted."""
+        if self.restart_wait_since is None:
+            self.restart_wait_since = self.answered
+        self.restart_wait_last = now
+        return now - self.restart_wait_since
+
+
+def _restart_wait_cap():
+    """The owner's ``agent.restart_after_turn_timeout``, resolved as the gateway resolves it (env
+    ``HERMES_RESTART_AFTER_TURN_TIMEOUT`` when non-empty, else config). The loader already stands in
+    defaults for an unreadable config.yaml, and the parser for a garbage value."""
+    from gateway.restart import parse_restart_after_turn_timeout
+    raw = os.environ.get('HERMES_RESTART_AFTER_TURN_TIMEOUT', '')
+    if not raw.strip():
+        from hermes_cli.config import cfg_get, load_config_readonly
+        raw = cfg_get(load_config_readonly(), 'agent', 'restart_after_turn_timeout')
+    return parse_restart_after_turn_timeout(raw)
 
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
     from websockets.exceptions import WebSocketException
+    from gateway.drain_control import RESTART_WAIT_REASON
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
-    # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly.
+    # worker, and one that stays silent for ``OWNER_WAIT_S`` fails the worker honestly. A restart's
+    # after-turn wait is bounded by its own cap instead (see ``OWNER_WAIT_S``).
+    restart_wait_budget = _restart_wait_cap() + OWNER_WAIT_S
     claim = _Claim(answered=time.monotonic())
     failures = 0
     while True:
         seen = claim.answered
         try:
             # Never into a restart's after-turn wait: it cut this socket so the turn's submitter
-            # waits for the NEXT owner, and a worker polling its receipt inside the wait keeps the
-            # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
+            # waits for the NEXT owner and reads the receipt there. The worker stays alive outside
+            # the wait (its exit would end the turn the wait is for) and redials until the turn
+            # ends and the next owner answers, or the wait outlasts its cap.
             with outside_restart_wait():
                 async with connect_gateway() as client:
                     # kanban.run subscribes this socket to the card's session, but only receipts
@@ -90,18 +127,32 @@ async def run(params, board_db):
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
             if not _restartable(exc):
                 raise
-            if claim.silent_for() >= OWNER_WAIT_S:
-                # WebSocket errors can embed remote bodies; only our own messages are quoted.
-                status = getattr(getattr(exc, 'response', None), 'status_code', None)
-                detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
-                    f' (HTTP {status})' if status else '')
-                raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
+            if _is_restart_wait(exc, RESTART_WAIT_REASON):
+                waited = claim.in_restart_wait(time.monotonic())
+                if waited >= restart_wait_budget:
+                    raise GatewayClientError(
+                        f'Kanban owner restart wait outlasted its cap: {waited:.0f}s: {exc}') from exc
+            else:
+                claim.restart_wait_since = None  # a later wait starts a new streak
+                if claim.silent_for() >= OWNER_WAIT_S:
+                    # WebSocket errors can embed remote bodies; only our own messages are quoted.
+                    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+                    detail = exc if isinstance(exc, GatewayClientError) else type(exc).__name__ + (
+                        f' (HTTP {status})' if status else '')
+                    raise GatewayClientError(
+                        f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
             return _exit_code(receipt, params, board_db)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
         await asyncio.sleep(jittered_backoff(failures, base_delay=1.0, max_delay=8.0, jitter_ratio=1.0))
+
+
+def _is_restart_wait(exc, reason):
+    """True when *exc* is an owner refusing the dial from its restart's after-turn wait."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    return isinstance(exc, GatewayUnavailableError) and exc.state == 'draining' and exc.reason_code == reason
 
 
 def _restartable(exc):
@@ -137,11 +188,11 @@ async def _await_receipt(client, params, board_db, claim):
         print(f'Session: {claim.session_id}', file=sys.stderr)
     else:
         receipt = await _receipt(client, claim)
-    claim.answered = time.monotonic()
+    claim.heard()
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(.2)
         receipt = await _receipt(client, claim)
-        claim.answered = time.monotonic()
+        claim.heard()
     return receipt
 
 
