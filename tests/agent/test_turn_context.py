@@ -467,6 +467,42 @@ def test_recall_indicator_emitted_when_memory_injected():
     agent._emit_status.assert_any_call("👁️ Hindsight — recalled 2 memories")
 
 
+_RECALL_LINE = "👁️ Hindsight — recalled 2 memories"
+
+
+def _recall_agent(**attrs):
+    agent = _FakeAgent()
+    agent._emit_status = MagicMock()
+    mm = MagicMock()
+    mm.prefetch_all.return_value = "- recalled fact"
+    mm.describe_recall.return_value = _RECALL_LINE
+    agent._memory_manager = mm
+    for name, value in attrs.items():
+        setattr(agent, name, value)
+    return agent
+
+
+def test_recall_indicator_suppressed_when_memory_notifications_off():
+    """display.memory_notifications off hides the status line but still injects the memory."""
+    agent = _recall_agent(memory_notifications="off")
+
+    ctx = _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    assert all(_RECALL_LINE not in str(c) for c in agent._emit_status.call_args_list)
+    assert ctx.ext_prefetch_cache == "- recalled fact"
+
+
+@pytest.mark.parametrize("attrs", [{"memory_notifications": "on"}, {"memory_notifications": "verbose"}, {}])
+def test_recall_indicator_emitted_when_memory_notifications_on(attrs):
+    agent = _recall_agent(**attrs)
+
+    _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    assert [c for c in agent._emit_status.call_args_list if c.args == (_RECALL_LINE,)] == [
+        ((_RECALL_LINE,),)
+    ]
+
+
 def test_recall_indicator_skipped_when_nothing_injected():
     """No memory injected → describe_recall isn't consulted, nothing emitted."""
     agent = _FakeAgent()

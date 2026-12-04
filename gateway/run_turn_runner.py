@@ -23,6 +23,7 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
+from gateway.display_config import resolve_display_setting
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
@@ -134,6 +135,16 @@ def _settle_api_runtime_lock(agent, result, captured):
             route_source=settings.get('route_source') or '', confirmed_runtime_lock=True)
     except RuntimeError as exc:
         result.update(final_response='', failed=True, completed=False, error=str(exc))
+
+
+def _memory_notifications_mode(user_config: dict, platform: Any) -> str:
+    """display.memory_notifications for this platform: off | on (generic "💾 Memory updated" and
+    the recall indicator, default) | verbose. ``display.platforms.<key>`` wins over ``display``;
+    a null ``display:`` block reads as unset. *platform* is a Platform or its plain config key."""
+    from gateway.run import _platform_config_key
+
+    platform_key = _platform_config_key(platform) if isinstance(platform, Platform) else str(platform or "")
+    return resolve_display_setting(user_config, platform_key, "memory_notifications", "on")
 
 
 def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, str, bool]:
@@ -500,13 +511,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 pdc = getattr(ctx._status_adapter, "_post_delivery_callbacks", None)
                 if pdc is not None:
                     pdc[ctx.session_key] = bg_release
-        # display.memory_notifications: off | on (generic "💾 Memory updated", default) | verbose.
-        # `display:` present-but-null yields None, not the {} default (same `or {}` guard as
-        # display_config.py / runtime_footer.py).
-        mem_notif = (ctx.user_config.get("display") or {}).get("memory_notifications")
-        if isinstance(mem_notif, bool):
-            mem_notif = "on" if mem_notif else "off"
-        agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
+        agent.memory_notifications = _memory_notifications_mode(ctx.user_config, ctx.source.platform)
         agent.clarify_callback = self._clarify_callback_sync
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
