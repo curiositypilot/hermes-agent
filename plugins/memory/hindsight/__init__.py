@@ -277,7 +277,16 @@ RETAIN_SCHEMA = {
     "name": "hindsight_retain",
     "description": (
         "Store information to long-term memory. Hindsight automatically "
-        "extracts structured facts, resolves entities, and indexes for retrieval."
+        "extracts structured facts, resolves entities, and indexes for retrieval. "
+        # The agent's only call-time guidance on what to send (sent every turn: keep it short).
+        "Store a durable outcome once: a final decision with its reason, a finding, "
+        "or a correction; not each iteration, draft or process step. Skip what is "
+        "already in memory (a recall returned it; the conversation itself is "
+        "auto-retained when auto-retain is on) and what config files, skills or the "
+        "repo own: settings, installed tools, token or file paths, model/route "
+        "choices. Give a current-state claim ('X uses Y', 'Z is blocked') its date, "
+        "or skip it. When the content replaces a recalled memory (a new draft term, "
+        "a changed setup), pass the old ids in supersedes."
     ),
     "parameters": {
         "type": "object",

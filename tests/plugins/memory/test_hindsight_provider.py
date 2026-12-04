@@ -265,6 +265,15 @@ class TestSchemas:
         assert "tags" in RETAIN_SCHEMA["parameters"]["properties"]
         assert "content" in RETAIN_SCHEMA["parameters"]["required"]
 
+    def test_retain_schema_steers_what_to_store(self):
+        desc = RETAIN_SCHEMA["description"]
+        # Store an outcome once; skip what memory already holds, config/install state the
+        # config/skills/repo own; date state claims; retire replaced memories via supersedes.
+        for stem in ("once", "already", "config", "date", "supersedes"):
+            assert stem in desc, stem
+        assert "MB" not in desc
+        assert len(desc) <= 700  # sent on every turn
+
     def test_recall_schema_steers_ask_time_decision_recall(self):
         desc = RECALL_SCHEMA["description"]
         assert "before asking" in desc.lower()
