@@ -116,10 +116,17 @@ class _ScriptedWebSocket(_FakeWebSocket):
     a clean close.
     """
 
-    def __init__(self, anext_behavior):
+    def __init__(self, anext_behavior, ping_behavior=None):
         super().__init__()
         self._anext_behavior = anext_behavior
+        self._ping_behavior = ping_behavior
+        self.pings = 0
         self.exited = False
+
+    async def ping(self):
+        """websockets' contract: awaiting ping() returns a waiter that resolves when the pong arrives."""
+        self.pings += 1
+        return await self._ping_behavior()
 
     async def __aenter__(self):
         return self
@@ -148,6 +155,7 @@ async def test_websocket_loop_reconnects_when_read_goes_silent(monkeypatch, capl
 
     adapter = _make_adapter()
     monkeypatch.setattr(_buzz_mod, "_WS_READ_IDLE_TIMEOUT", 0.05)
+    monkeypatch.setattr(_buzz_mod, "_WS_PING_PROBE_TIMEOUT", 0.05)
     caplog.set_level(logging.WARNING)
     states = []
     monkeypatch.setattr(adapter, "_write_runtime_status_safe", lambda status, **kw: states.append(kw["platform_state"]))
@@ -165,8 +173,11 @@ async def test_websocket_loop_reconnects_when_read_goes_silent(monkeypatch, capl
             await release_parked_receive.wait()
             raise
 
+    async def pong_never_arrives():
+        return asyncio.get_running_loop().create_future()
+
     def fake_connect(*args, **kwargs):
-        ws = _ScriptedWebSocket(dead_anext)
+        ws = _ScriptedWebSocket(dead_anext, pong_never_arrives)
         sockets.append(ws)
         return ws
 
@@ -191,6 +202,126 @@ async def test_websocket_loop_reconnects_when_read_goes_silent(monkeypatch, capl
     assert sockets[0].exited, "the silent connection was not closed before reconnecting"
     assert any("went silent" in record.message for record in caplog.records)
     assert states[:2] == ["retrying", "connected"], f"health must flip to retrying and back, got {states}"
+    assert sockets[0].pings >= 1, "the watchdog must probe with a ping before declaring the socket silent"
+
+
+@pytest.mark.asyncio
+async def test_websocket_idle_with_pong_does_not_reconnect(monkeypatch, caplog):
+    """An idle relay that answers pings is healthy: no reconnect, and the pending read still delivers.
+
+    Ping/pong never reaches the frame iterator, so before the probe the watchdog tore a quiet but
+    healthy connection down every idle window (t_558b2bc8).
+    """
+    import logging
+
+    adapter = _make_adapter()
+    adapter._channel_state = {CHANNEL: {"last_ts": 1, "seen": {}}}
+    monkeypatch.setattr(_buzz_mod, "_WS_READ_IDLE_TIMEOUT", 0.05)
+    monkeypatch.setattr(_buzz_mod, "_WS_PING_PROBE_TIMEOUT", 0.5)
+    caplog.set_level(logging.WARNING)
+
+    handled = []
+
+    async def record_handle_event(channel_id, state, event):
+        handled.append((channel_id, event))
+
+    monkeypatch.setattr(adapter, "_handle_event", record_handle_event)
+
+    frame = json.dumps(["EVENT", "hermes-buzz-0", {"id": "e1", "kind": 9, "created_at": 2, "content": "hi"}])
+    reads = []
+    parked = asyncio.Event()
+    four_idle_windows = asyncio.Event()
+    pings = []
+
+    async def anext_after_idle():
+        reads.append(1)
+        if len(reads) == 1:
+            await four_idle_windows.wait()  # the frame lands on the same read after ~4 idle windows
+            return frame
+        await parked.wait()
+        raise StopAsyncIteration
+
+    async def pong_at_once():
+        pings.append(1)
+        if len(pings) >= 4:
+            four_idle_windows.set()
+        waiter = asyncio.get_running_loop().create_future()
+        waiter.set_result(0.001)
+        return waiter
+
+    sockets = []
+
+    def fake_connect(*args, **kwargs):
+        ws = _ScriptedWebSocket(anext_after_idle, pong_at_once)
+        sockets.append(ws)
+        return ws
+
+    import websockets as _ws_mod
+
+    monkeypatch.setattr(_ws_mod, "connect", fake_connect)
+
+    task = asyncio.create_task(adapter._websocket_loop())
+    try:
+        deadline = time.monotonic() + 5.0
+        while not handled and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, 5.0)
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+
+    assert len(sockets) == 1, f"a relay answering pings must not be reconnected, got {len(sockets)} connects"
+    assert not any("went silent" in record.message for record in caplog.records)
+    assert len(handled) == 1 and handled[0][1]["id"] == "e1", "the frame on the kept read was not dispatched"
+    assert sockets[0].pings >= 2, f"each idle window must probe, got {sockets[0].pings} pings"
+
+
+@pytest.mark.asyncio
+async def test_websocket_idle_ping_raises_reconnects(monkeypatch, caplog):
+    """A ping that fails (closed socket) on an idle read means dead: reconnect as before."""
+    import logging
+
+    from websockets.exceptions import ConnectionClosedError
+
+    adapter = _make_adapter()
+    monkeypatch.setattr(_buzz_mod, "_WS_READ_IDLE_TIMEOUT", 0.05)
+    monkeypatch.setattr(_buzz_mod, "_WS_PING_PROBE_TIMEOUT", 0.5)
+    caplog.set_level(logging.WARNING)
+
+    async def idle_anext():
+        await asyncio.Event().wait()
+
+    async def ping_on_closed_socket():
+        raise ConnectionClosedError(None, None)
+
+    sockets = []
+
+    def fake_connect(*args, **kwargs):
+        ws = _ScriptedWebSocket(idle_anext, ping_on_closed_socket)
+        sockets.append(ws)
+        return ws
+
+    import websockets as _ws_mod
+
+    monkeypatch.setattr(_ws_mod, "connect", fake_connect)
+
+    task = asyncio.create_task(adapter._websocket_loop())
+    try:
+        deadline = time.monotonic() + 5.0
+        while len(sockets) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, 5.0)
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+
+    assert len(sockets) >= 2, "a failed ping probe did not force a reconnect"
+    assert sockets[0].exited
+    assert any("went silent" in record.message for record in caplog.records)
 
 
 @pytest.mark.asyncio
