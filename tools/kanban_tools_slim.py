@@ -27,10 +27,11 @@ _ARTIFACTS = ("Absolute paths of deliverable files (existing regular files ≤25
 # tool name -> (description, {param: description}). Only the tools a worker loads up front.
 TEXT: dict[str, tuple[str, dict[str, str]]] = {
     "kanban_show": (
-        "Read a task's state (your own, or another card via `task_id`). Returns a pre-formatted "
-        "`worker_context`; a bare call outside a worker returns a pointer to `kanban_list`.",
+        "Read a task's state (your own, or another card via `task_id`). Your own card returns a "
+        "pre-formatted `worker_context`; another card returns a capped `card` summary. A bare call "
+        "outside a worker returns a pointer to `kanban_list`.",
         {"raw": "Return the full payload (body, comments, runs, heartbeat events) instead of the "
-                "worker_context rendering."},
+                "`worker_context` or `card` rendering."},
     ),
     "kanban_complete": (
         "Mark the task done with a structured handoff. At least one of `summary` or `result` is required.",
