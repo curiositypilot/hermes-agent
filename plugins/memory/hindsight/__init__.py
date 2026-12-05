@@ -58,7 +58,7 @@ from .settings import (
     _normalize_observation_scopes, _normalize_project_aliases, _normalize_retain_contexts,
     _normalize_retain_tags, _normalize_skip_sources, _observation_scope_tag_groups, _parse_bool_setting,
     _parse_int_setting,
-    _parse_score_floor, _reranker_score, _resolve_bank_id_template,
+    _apply_relative_floor, _parse_score_floor, _resolve_bank_id_template,
     _DATED_RECALL_HEADER, _format_recall_lines, _format_tool_recall,
 )
 
@@ -1426,22 +1426,10 @@ class HindsightMemoryProvider(MemoryProvider):
         resp = self._run_hindsight_operation(lambda client: client.arecall(**kwargs))
         results = resp.results or []
         if auto and self._recall_min_relative_reranker:
-            results = self._apply_relative_floor(results, self._recall_min_relative_reranker)
+            results = _apply_relative_floor(results, self._recall_min_relative_reranker)
         # Fail-open append of the surfaced ids; the nightly dream's age review reads them (recall_log.py).
         log_recalled(results, query)
         return results
-
-    @staticmethod
-    def _apply_relative_floor(results: list, ratio: float) -> list:
-        """Keep results scoring >= ratio x the best reranker score, in server order.
-        Fail-open: no scored result or a non-positive top keeps everything, and an
-        unscored result is always kept."""
-        scored = [s for s in (_reranker_score(r) for r in results) if s is not None]
-        top = max(scored) if scored else None
-        if top is None or top <= 0:
-            return results
-        cut = ratio * top
-        return [r for r in results if (s := _reranker_score(r)) is None or s >= cut]
 
     def _reflect(self, query: str, overrides: dict | None = None) -> str | None:
         if self._policy_egress_block("reflect", log="Prefetch"):  # the reflect tool is refused earlier
@@ -1864,7 +1852,7 @@ class HindsightMemoryProvider(MemoryProvider):
         logger.debug("Tool hindsight_recall: %d results", len(results))
         kept = results
         if self._recall_tool_relative_floor and self._recall_min_relative_reranker:
-            kept = self._apply_relative_floor(results, self._recall_min_relative_reranker)
+            kept = _apply_relative_floor(results, self._recall_min_relative_reranker)
         remember_ids(self._recall_ids, kept)
         text = state_lines.decorate(self._recall_state_lines, "tool", query, kept, lambda marks: (
             _format_tool_recall(kept, self._recall_show_dates, len(results) - len(kept), marks)))

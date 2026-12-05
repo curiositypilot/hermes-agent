@@ -140,6 +140,18 @@ def _reranker_score(result: Any) -> float | None:
         return None
 
 
+def _apply_relative_floor(results: list, ratio: float) -> list:
+    """Keep results scoring >= ratio x the best reranker score, in server order.
+    Fail-open: no scored result or a non-positive top keeps everything, and an
+    unscored result is always kept."""
+    scored = [s for s in (_reranker_score(r) for r in results) if s is not None]
+    top = max(scored) if scored else None
+    if top is None or top <= 0:
+        return results
+    cut = ratio * top
+    return [r for r in results if (s := _reranker_score(r)) is None or s >= cut]
+
+
 # ``recall_show_dates``: one line above dated recall items (auto-recall and the tool), so the model resolves a stale
 # pair (old and new fact injected side by side) by the date it can now see.
 _DATED_RECALL_HEADER = "Each fact shows the date it was recorded. When two facts conflict, the newer one supersedes the older."
