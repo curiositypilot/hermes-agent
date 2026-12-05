@@ -1459,7 +1459,10 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
+# Fork: the registered schemas carry the fork's description text (tools/kanban_tools_slim.py).
+from tools.kanban_tools_slim import slim as _slim
+
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
+    registry.register(name=_name, toolset="kanban", schema=_slim(_sch), handler=_handler, emoji=_emoji,
                       check_fn=_gate)
