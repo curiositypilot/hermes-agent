@@ -204,6 +204,6 @@ def tick_origin_stalls(conn: sqlite3.Connection, *, dry_run: bool) -> list[tuple
         return []
     try:
         return detect_origin_stalls(conn)
-    except Exception:
+    except (sqlite3.Error, OSError):  # board busy/locked or config unreadable: next tick retries
         logger.exception("kanban dispatcher: origin stall pass failed")
         return []

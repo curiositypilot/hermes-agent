@@ -334,7 +334,7 @@ def tick_wake_scheduled(conn: sqlite3.Connection, *, dry_run: bool) -> list[tupl
     """Dispatcher-tick dated-schedule wake pass; a failure is logged, never costs the tick."""
     try:
         return wake_due_scheduled(conn, dry_run=dry_run)
-    except Exception:
+    except (sqlite3.Error, ValueError):  # board busy/locked or a malformed schedule: next tick retries
         logging.getLogger(__name__).exception("kanban dispatcher: scheduled wake pass failed")
         return []
 
@@ -347,6 +347,6 @@ def tick_wake_quota_parks(conn: sqlite3.Connection, routing: Any, *, dry_run: bo
         return []
     try:
         return wake_quota_parks(conn, resets_at=routing.quota_mode().resets_at, now=routing.now, dry_run=dry_run)
-    except Exception:
+    except (sqlite3.Error, OSError, ValueError):  # board busy, quota state unreadable: next tick retries
         logging.getLogger(__name__).exception("kanban dispatcher: quota park wake failed")
         return []
