@@ -65,8 +65,8 @@ def _get_max_read_chars() -> int:
         return int(val) if isinstance(val, (int, float)) and val > 0 else 0
     worker_chars = _chars("worker_file_read_max_chars")
     if worker_chars:
-        from tools.tool_output_limits import is_kanban_worker
-        if is_kanban_worker():
+        from tools.tool_output_limits import worker_budget_applies
+        if worker_budget_applies():
             return worker_chars
     return _chars("file_read_max_chars") or _DEFAULT_MAX_READ_CHARS
 

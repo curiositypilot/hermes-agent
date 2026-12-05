@@ -11,7 +11,9 @@ chat, cron and delegate children keep ``max_bytes``. Over that budget a worker g
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator
 
 from hermes_constants import hermes_home_key
 
@@ -25,6 +27,10 @@ WORKER_PREVIEW_CHARS = 4_000
 # Keyed by profile home: the multiplexed gateway serves every profile from one process, so a
 # single slot would hand the launch profile's limits to every other profile.
 _cached_limits: dict[str, dict[str, int]] = {}
+# Set while an execute_code script's tool call is dispatched: that result goes back to the script,
+# never into the model context, so the worker budget would save nothing and break scripts that
+# parse a 10-20k output whole.
+_sandbox_rpc: ContextVar[bool] = ContextVar("tool_output_sandbox_rpc", default=False)
 
 
 def _coerce_int(value: Any, default: int, minimum: int) -> int:
@@ -69,6 +75,16 @@ def _reset_tool_output_limits_cache() -> None:
     _cached_limits.clear()
 
 
+@contextmanager
+def sandbox_rpc_scope() -> Iterator[None]:
+    """Mark tool calls made from inside an execute_code script: they keep the chat limits."""
+    token = _sandbox_rpc.set(True)
+    try:
+        yield
+    finally:
+        _sandbox_rpc.reset(token)
+
+
 def is_kanban_worker() -> bool:
     """True only in the dispatcher-owned Kanban worker run: delegate children and cron jobs that
     merely inherit ``HERMES_KANBAN_TASK`` are not workers (``owned_kanban_task``)."""
@@ -76,12 +92,17 @@ def is_kanban_worker() -> bool:
     return bool(owned_kanban_task())
 
 
+def worker_budget_applies() -> bool:
+    """True when a result lands in a Kanban worker's context: not for execute_code script calls."""
+    return not _sandbox_rpc.get() and is_kanban_worker()
+
+
 def worker_budget(default_cap: int) -> tuple[int, int]:
     """``(cap, preview)``: output up to ``cap`` rides inline whole; over it, only a ``preview``-sized
     head+tail rides inline (callers fall back to ``cap`` when no spill file holds the full text).
     Outside a Kanban worker, or with ``worker_max_bytes`` unset, both are ``default_cap``."""
     worker_cap = get_tool_output_limits()["worker_max_bytes"]
-    if worker_cap and is_kanban_worker():
+    if worker_cap and worker_budget_applies():
         return worker_cap, min(WORKER_PREVIEW_CHARS, worker_cap)
     return default_cap, default_cap
 

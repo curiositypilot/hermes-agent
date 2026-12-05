@@ -926,10 +926,11 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     if mode is None:
         mode = _get_execution_mode()
     tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
-    # terminal() is cut by tool_output.max_bytes (same cache as truncation); stdout by
-    # MAX_STDOUT_BYTES, or the worker budget in a Kanban worker (fixed for the process).
-    from tools.tool_output_limits import DEFAULT_MAX_BYTES, get_max_bytes
-    cap_bytes = get_max_bytes()
+    # terminal() from a script is cut by tool_output.max_bytes (same cache as truncation), never
+    # the worker budget (sandbox_rpc_scope); stdout by MAX_STDOUT_BYTES or the worker budget.
+    from tools.tool_output_limits import DEFAULT_MAX_BYTES, get_max_bytes, sandbox_rpc_scope
+    with sandbox_rpc_scope():  # the cap a script's terminal() call sees
+        cap_bytes = get_max_bytes()
     if cap_bytes != DEFAULT_MAX_BYTES:
         tool_lines = tool_lines.replace(
             "Over 50KB", f"Over {_render_output_bytes(cap_bytes)}", 1

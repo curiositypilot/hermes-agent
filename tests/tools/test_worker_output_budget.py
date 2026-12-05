@@ -119,3 +119,49 @@ def test_terminal_chat_limit_unchanged(home):
     assert r["exit_code"] == 0
     assert "full_output_path" not in r
     assert "row_00150 " in r["output"]
+
+
+_SCRIPT_CALLS = """
+import json
+from hermes_tools import terminal, read_file
+r = terminal("python3 -c \\"import json; print(json.dumps([{'i': i, 'x': 'x' * 90} for i in range(160)]))\\"")
+rows = json.loads(r["output"])
+f = read_file(BIG_FILE)
+print("SCRIPT_TERMINAL", len(r["output"]), len(rows), "full_output_path" in r)
+print("SCRIPT_READ", len(f.get("content", "")), "error" in f)
+print("y" * 30000)
+print("STDOUT_TAIL")
+"""
+
+
+@pytest.mark.platforms("linux")
+def test_execute_code_script_tool_calls_keep_chat_limits_in_worker(worker, tmp_path, monkeypatch):
+    """A script's terminal/read_file results go back to the script, not the model context: the
+    worker budget must not cut them, while the script's own stdout still gets the preview."""
+    from unittest.mock import patch
+
+    from tools.code_execution_tool import execute_code
+    from tools.code_kernel import shutdown_all_kernels
+
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    big = tmp_path / "big.txt"
+    big.write_text("".join(f"line_{i:05d} " + "z" * 90 + "\n" for i in range(300)), encoding="utf-8")
+    code = f"BIG_FILE = {str(big)!r}\n" + _SCRIPT_CALLS
+    shutdown_all_kernels()
+    try:
+        with patch("tools.code_execution_tool._load_config",
+                   return_value={"mode": "strict", "timeout": 60}):
+            r = json.loads(execute_code(code, task_id="t-worker-budget-rpc"))
+    finally:
+        shutdown_all_kernels()
+    assert r["status"] == "success", r
+    out = r["output"]
+    term = next(line for line in out.splitlines() if line.startswith("SCRIPT_TERMINAL"))
+    assert term.split()[2:] == ["160", "False"], term  # ~16k JSON came back whole and parsed
+    read = next(line for line in out.splitlines() if line.startswith("SCRIPT_READ"))
+    assert int(read.split()[1]) > 16000 and read.split()[2] == "False", read
+    assert len(out) < 4600 and "STDOUT_TAIL" in out  # the script's own stdout: worker preview
+
+    from tools.code_execution_tool import build_execute_code_schema
+    desc = build_execute_code_schema()["description"]
+    assert "Over 50KB, output is head+tail cut" in desc  # scripts are told the chat cap

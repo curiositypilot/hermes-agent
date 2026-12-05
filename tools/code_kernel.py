@@ -239,8 +239,11 @@ class CellAuthority:
                     setter(cb)
             except Exception:
                 previous = None
+        from tools.tool_output_limits import sandbox_rpc_scope
         try:
-            return handle_function_call(tool_name, tool_args, task_id=self.task_id)
+            # ctx.run swaps in the cell's snapshot, so the RPC loop's sandbox mark is re-bound here.
+            with sandbox_rpc_scope():
+                return handle_function_call(tool_name, tool_args, task_id=self.task_id)
         finally:
             if previous is not None:
                 try:
