@@ -18,7 +18,8 @@ NAME = "test-environment"
 # CI lanes pass their wider provider matrix explicitly.
 # Fork: + `hindsight`, the client of the bundled memory plugin, so the fork e2e
 # (tests/e2e/core/fork/test_hindsight_auto_retain_e2e.py) runs the real client.
-DEFAULT_TEST_EXTRAS = ("all", "hindsight")
+# + keychain, which upstream CI's test lanes install (tests.yml), so the vault keychain tests collect locally.
+DEFAULT_TEST_EXTRAS = ("all", "hindsight", "keychain")
 GROUPS = ("dev", "test")
 
 
