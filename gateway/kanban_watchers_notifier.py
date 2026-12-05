@@ -337,13 +337,13 @@ class _Collector:
         if sub.get("delivery_mode") in ORIGIN_MODES:
             try:
                 claimed["origin"] = self._plan_origin(conn, sub, task, events)
-            except Exception:  # health: allow BLE001 -- any plan error rewinds the claim; traceback logged
-                # Undo the claim so the next tick re-plans instead of losing the events.
-                logger.warning("kanban notifier: origin plan for %s failed", sub["task_id"], exc_info=True)
+            except BaseException:
+                # Undo the claim so the next tick re-plans instead of losing the events; the
+                # caller logs the error per subscription.
                 _kbn().rewind_notify_cursor(
                     conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                     thread_id=sub.get("thread_id") or "", claimed_cursor=cursor, old_cursor=old_cursor)
-                return None
+                raise
         return claimed
 
     def collect_board(self, slug: str) -> None:
@@ -372,7 +372,7 @@ class _Collector:
                 except Exception as sub_exc:
                     # One bad subscription must not block the rest of the tick.
                     logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
-                                   sub.get("task_id"), slug, sub_exc)
+                                   sub.get("task_id"), slug, sub_exc, exc_info=True)
         finally:
             conn.close()
 
@@ -776,14 +776,15 @@ class _KanbanNotification:
                     "on wake self-post instead", self.platform_str, self.task_id,
                 )
                 continue
-            if not self.send_passive:
+            if not self.send_passive and not self.origin_mode:
                 # Wake-only: the wake path is the sole delivery and resolves the counter.
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
                 # A card owns it (cron.failure_route) or the ping went out; both settle the cursor.
-                if not (await self._card_owns_event(ev) or await self._send_event(ev, msg)):
+                # Origin subs never ping, but ``gave_up`` still goes to the failure route first.
+                if not (await self._card_owns_event(ev) or (self.send_passive and await self._send_event(ev, msg))):
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
@@ -817,10 +818,6 @@ class _KanbanNotification:
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
-        if self.origin_mode:
-            await self._deliver_origin()
-            return
-
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
         async with self._owner_scope():
@@ -835,7 +832,7 @@ class _KanbanNotification:
                 [ev for ev in original_events if not diagnostic_event(ev)],
             ])
             wake_payloads = []
-            for events in wake_groups:
+            for events in ([] if self.origin_mode else wake_groups):
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
@@ -846,6 +843,8 @@ class _KanbanNotification:
                 if self.wake_kinds:
                     wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
+            if self.origin_mode:
+                wake_payloads = self._origin_payloads()
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
 
@@ -867,6 +866,8 @@ class _KanbanNotification:
                     _wk_err,
                 )
                 return
+        if self.origin_mode:
+            await self._record_origin()
 
         await self._settle(is_push)
 
@@ -879,41 +880,20 @@ class _KanbanNotification:
         if self.task and self.task.status == "archived":
             await self.unsub()
 
-    async def _route_origin_gave_up(self) -> None:
-        """``gave_up`` still goes to ``cron.failure_route`` first (once per event), then wakes."""
-        for ev in self.d["events"]:
-            if ev.kind != "gave_up" or ev.id <= self.sub.get("last_ping_event_id", 0):
-                continue
-            async with self._owner_scope():
-                if not await self._card_owns_event(ev):
-                    continue
-            await _to_thread_process_service(partial(
-                self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub, event_id=ev.id))
-
-    async def _deliver_origin(self) -> None:
-        """Origin-mode delivery: no passive ping; one planned wake, then the batch bookkeeping."""
-        from gateway.wake import WakeNotAccepted
+    def _origin_payloads(self) -> list:
+        """The planner's wake for an origin sub as a wake payload (no passive ping ever)."""
         plan = self.d.get("origin")
-        try:
-            await self._route_origin_gave_up()
-        except Exception:  # health: allow BLE001 -- a broken failure route must not block the wake
-            logger.warning("kanban notifier: failure route for %s failed", self.task_id, exc_info=True)
-        if plan is not None:
-            task = self.task
-            self.session_key = ((getattr(task, "session_id", None) or "") if self.is_push_adapter
-                                else (self.sub["chat_id"] or getattr(task, "session_id", None) or ""))
-            # Status the user asked for: never muted as a diagnostic.
-            self.synth, self.wake_kinds, self.wake_diagnostic = plan.text, set(plan.kinds), False
-            try:
-                await self.wake()
-                self.clear_failures()
-            except WakeNotAccepted:
-                await self.rewind()
-                return
-            except Exception as exc:  # health: allow BLE001 -- counted and retried like notify+wake; _wake_failed logs the traceback
-                await self._wake_failed("kanban notifier: origin wake failed for %s (attempt %d/%d): %s", exc)
-                return
-            for ref, patch in plan.records:
-                await _to_thread_process_service(partial(
-                    self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))
-        await self._settle(self.is_push_adapter)
+        if plan is None:
+            return []
+        task = self.task
+        self.session_key = ((getattr(task, "session_id", None) or "") if self.is_push_adapter
+                            else (self.sub["chat_id"] or getattr(task, "session_id", None) or ""))
+        # Status the user asked for: never muted as a diagnostic.
+        return [(plan.text, False, set(plan.kinds))]
+
+    async def _record_origin(self) -> None:
+        """After an accepted wake: stamp the batch/failure wake times the planner decided."""
+        plan = self.d.get("origin")
+        for ref, patch in (plan.records if plan is not None else ()):
+            await _to_thread_process_service(partial(
+                self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))

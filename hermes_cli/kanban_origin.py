@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from typing import Any, Optional
 
@@ -33,7 +34,8 @@ def live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
             from hermes_cli.profiles import get_profile_dir, profile_exists
             if profile_exists(profile):
                 db_path = Path(get_profile_dir(profile)) / "state.db"
-        except Exception:
+        except (OSError, ValueError):
+            logger.debug("kanban origin: profile %s store lookup failed", profile, exc_info=True)
             db_path = None
     try:
         from hermes_state_registry import acquire, release_or_close
@@ -42,7 +44,8 @@ def live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
             return db.resolve_resume_session_id(session_key) or session_key
         finally:
             release_or_close(db)
-    except Exception:
+    except (sqlite3.Error, OSError, RuntimeError):
+        logger.debug("kanban origin: session lineage lookup failed; keeping %s", session_key, exc_info=True)
         return session_key
 
 
@@ -55,7 +58,7 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
         from hermes_constants import get_hermes_home
 
         state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:  # state.db may not exist for a CLI/dashboard invocation
+    except (sqlite3.Error, OSError):  # state.db may not exist for a CLI/dashboard invocation
         logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
         return None
     try:
@@ -158,6 +161,6 @@ def subscribe_origin(conn: Any, task_id: str, origin: dict[str, Any]) -> bool:
         from hermes_cli import kanban_db_notify as _kbn
         _kbn.add_notify_sub(conn, task_id=task_id, **origin["sub"])
         return True
-    except Exception:  # health: allow BLE001 -- bookkeeping must never fail the create; traceback logged
+    except (sqlite3.Error, ValueError):  # a bad sub must not undo the created card
         logger.warning("kanban create: origin subscription for %s failed", task_id, exc_info=True)
         return False
