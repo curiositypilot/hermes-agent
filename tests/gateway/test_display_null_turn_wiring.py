@@ -15,7 +15,7 @@ import pytest
 from gateway.run_turn_runner import TurnRunner
 
 
-def _wire(user_config):
+def _wire(user_config, platform="telegram"):
     """Run `_wire_turn_agent_callbacks` over minimal fakes; return the agent."""
     agent = types.SimpleNamespace()
     ctx = types.SimpleNamespace(
@@ -33,7 +33,7 @@ def _wire(user_config):
         _status_adapter=None,
         session_key="",
         user_config=user_config,
-        source=types.SimpleNamespace(platform="telegram"),
+        source=types.SimpleNamespace(platform=platform),
         mute_notification_reply=False,
         _thinking_enabled=False,
         agent_holder=[None],
@@ -68,3 +68,35 @@ def test_null_or_missing_display_falls_back_to_on(user_config):
 def test_memory_notifications_setting_still_applies():
     agent = _wire({"display": {"memory_notifications": "verbose"}})
     assert agent.memory_notifications == "verbose"
+
+
+_BUZZ_OFF = {"display": {"memory_notifications": "on", "platforms": {"buzz": {"memory_notifications": "off"}}}}
+
+
+def test_per_platform_memory_notifications_override_wins():
+    assert _wire(_BUZZ_OFF, platform="buzz").memory_notifications == "off"
+
+
+def test_other_platform_keeps_the_global_memory_notifications():
+    assert _wire(_BUZZ_OFF, platform="telegram").memory_notifications == "on"
+
+
+def test_per_platform_bool_false_reads_as_off():
+    cfg = {"display": {"platforms": {"buzz": {"memory_notifications": False}}}}
+    assert _wire(cfg, platform="buzz").memory_notifications == "off"
+
+
+def test_null_display_with_platform_reads_as_on():
+    assert _wire({"display": None}, platform="buzz").memory_notifications == "on"
+
+
+def test_platform_block_without_the_key_falls_back_to_global():
+    cfg = {"display": {"memory_notifications": "verbose", "platforms": {"buzz": {"tool_progress": "off"}}}}
+    assert _wire(cfg, platform="buzz").memory_notifications == "verbose"
+
+
+def test_platform_enum_resolves_its_config_key():
+    from gateway.config import Platform
+
+    cfg = {"display": {"memory_notifications": "on", "platforms": {"telegram": {"memory_notifications": "off"}}}}
+    assert _wire(cfg, platform=Platform.TELEGRAM).memory_notifications == "off"

@@ -195,6 +195,7 @@ _NORMALISERS: dict[str, Any] = {
     "tool_progress_grouping": _norm_choice(("accumulate", "separate")),
     "reasoning_style": _norm_choice(("code", "blockquote", "subtext")),
     "tool_preview_length": _norm_int,
+    "memory_notifications": _norm_tristate("on", "off", {"off", "on", "verbose"}),
 }
 
 

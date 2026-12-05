@@ -378,13 +378,14 @@ display:
 
 | Value | Behaviour |
 |-------|-----------|
-| `off` | No chat notification. The review still runs and still writes — you just don't see a line for it. |
-| `on` (default) | Generic line, e.g. `💾 Memory updated`, `💾 Skill 'foo' patched`. |
+| `off` | No chat notification. The review still runs and still writes — you just don't see a line for it. The `👁️ Hindsight — recalled N memories` recall line is hidden too; recalled memory is still injected. |
+| `on` (default) | Generic line, e.g. `💾 Memory updated`, `💾 Skill 'foo' patched`, plus the per-turn recall line when a memory provider injected context. |
 | `verbose` | Includes a compact preview of what changed, e.g. `💾 Memory ➕ User prefers terse replies` or a `"old" → "new"` skill diff snippet. |
 
 > This only governs the **gateway** chat notification. The review itself, and
 > writes to your memory/skill stores, are unaffected by this setting. Set it
-> per-platform via `display.platforms.<platform>.memory_notifications`.
+> per-platform via `display.platforms.<platform>.memory_notifications` (for example
+> `off` on reply-only chats such as Buzz, where each status line arrives as its own message).
 
 Successful skill batches name each applied operation in both `on` and `verbose`
 mode, including supporting-file writes/removals and skill deletion. Staged writes

@@ -949,8 +949,9 @@ def _memory_turn_start_and_prefetch(
         else:
             ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
     # Deterministic recall indicator via _emit_status so the model can't silently
-    # drop injected memory.
-    if ext_prefetch_cache:
+    # drop injected memory. display.memory_notifications "off" (per platform on the gateway)
+    # hides the line, not the recall: reply-only chats (Buzz) would get it as its own message.
+    if ext_prefetch_cache and getattr(agent, "memory_notifications", "on") != "off":
         with suppress(Exception):
             _recall_indicator = agent._memory_manager.describe_recall()
             if _recall_indicator:
