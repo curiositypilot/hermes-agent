@@ -681,11 +681,16 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+# (task_id, comment_id) of every comment this process wrote via ``kanban_comment``. The
+# profile name cannot mark "mine": the orchestrator cron, other workers and the user's CLI
+# share it, and an author filter dropped their mid-run notes (t_601c5b54).
+_own_comment_ids: set[tuple[str, int]] = set()
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
-    steer was injected; never raises. Own comments (``_persisted_identity``) are skipped.
+    steer was injected; never raises. Comments this process wrote (``_own_comment_ids``)
+    are skipped; same-profile comments from other writers are delivered.
     Notes are injected only while this worker's run is open; after a handoff they belong
     to the next owner (a refused handoff leaves the run open, so its receipt still lands)."""
     global _comment_poll_last_attempt
@@ -716,11 +721,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     _comment_watermark[tid] = max(c.id for c in rows)
     if run_ended:
         return False
-    # Same resolution the write side used, so a worker skips its OWN comments even
-    # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
-    # re-enter the live turn as fake operator steering).
-    own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
+    # Skip only comments this process wrote (echoes would re-enter the live turn as fake
+    # operator steering). Matching by id, not author: the author is the profile name,
+    # shared with the orchestrator and the user's CLI, whose notes must get through.
+    fresh = [c for c in rows if (tid, c.id) not in _own_comment_ids and (c.body or "").strip()]
     if not fresh:
         return False
     lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
@@ -1109,6 +1113,7 @@ def _handle_comment(args: dict, **kw) -> str:
     author = _persisted_identity()
     with _board(args.get("board")) as (kb, conn):
         cid = kb.add_comment(conn, tid, author=author, body=str(body))
+        _own_comment_ids.add((tid, int(cid)))
         # A done/archived card never spawns again, so a hand-off comment there is
         # read by nobody. Warn, never refuse: record-only notes on done cards are legit.
         status = kb.get_task(conn, tid).status
