@@ -132,3 +132,40 @@ def test_relay_note_rides_every_result_the_user_may_hear_about():
         assert RELAY_NOTE in text
     assert RELAY_NOTE not in format_process_notification(
         {"type": "heartbeat", "session_id": "proc_1", "command": "make", "output": "tick"})
+
+
+# A relay turn (self-injected background result) on a chat platform sends its final only: no stream
+# bubbles or commentary messages around it. Human turns and the local viewer keep streaming.
+
+def _stream_turn(platform, display_kind, monkeypatch):
+    import gateway.stream_consumer as stream_consumer_module
+    from gateway.config import StreamingConfig
+    from gateway.run_turn_runner import TurnRunner
+
+    monkeypatch.setattr(stream_consumer_module, "GatewayStreamConsumer",
+                        lambda **kwargs: SimpleNamespace(stream_deltas_enabled=False, on_delta=lambda _t: None))
+    turn = object.__new__(TurnRunner)
+    turn._ctx = SimpleNamespace(
+        source=SimpleNamespace(platform=platform, chat_id="chat"), persist_user_display_kind=display_kind,
+        mute_notification_reply=False, scheduled_heartbeat=False, interim_assistant_messages_enabled=True,
+        streaming_tts_consumer_holder=[None], stream_consumer_holder=[None], user_config={},
+        resolve_display_setting=lambda *a: None, _run_still_current=lambda: True, progress_queue=None,
+        _status_thread_metadata=None, event_message_id=None, _status_adapter=None)
+    adapter = SimpleNamespace(SUPPORTS_MESSAGE_EDITING=True)
+    turn._runner = SimpleNamespace(
+        config=SimpleNamespace(streaming=StreamingConfig(enabled=True)), _delivery_adapter_for=lambda _s: adapter,
+        _build_stream_consumer_config=lambda *a, **k: (None, None))
+    turn._approval_owner = None
+    consumer, _delta_cb, _interim_cb, want_interim = turn._setup_stream_consumer(platform.value)
+    return consumer, want_interim
+
+
+@pytest.mark.parametrize(("platform", "display_kind", "streams"), [
+    (Platform.TELEGRAM, None, True),                       # MB's own message: live stream as before
+    (Platform.TELEGRAM, "internal_notification", False),   # background result: final only
+    (Platform.LOCAL, "internal_notification", True),       # desktop viewer keeps its live stream
+])
+def test_relay_turn_on_a_chat_platform_sends_its_final_only(monkeypatch, platform, display_kind, streams):
+    consumer, want_interim = _stream_turn(platform, display_kind, monkeypatch)
+    assert (consumer is not None) is streams
+    assert want_interim is streams
