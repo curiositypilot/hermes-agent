@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -100,6 +101,23 @@ def _check_kanban_mode() -> bool:
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
     return _visible(to_env_worker=False)
+
+
+@no_cache_check_fn
+def _check_kanban_review_mode() -> bool:
+    """kanban_request_changes: in a dispatcher-owned worker only on a run claimed from review
+    (the only run it can succeed on); everywhere else as ``_check_kanban_mode``. An unreadable
+    claim keeps the tool: a reviewer without it cannot return work."""
+    if not _visible(to_env_worker=True):
+        return False
+    if not (os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker()):
+        return True
+    from agent.delegation_context import owned_kanban_review_run
+    try:
+        return owned_kanban_review_run()
+    except (sqlite3.Error, OSError) as exc:
+        logger.warning("kanban_request_changes kept: cannot read this run's claim (%r)", exc)
+        return True
 
 
 # --- Shared helpers: validation failures raise _Reject; _kanban_handler renders it ---
@@ -1459,7 +1477,10 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
+# Run-type-specific lifecycle tools: loaded only on the worker runs that can use them.
+_RUN_GATED_TOOLS = {"kanban_request_changes": _check_kanban_review_mode}
 for _name, _sch, _handler, _emoji in _TOOLS:
-    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _RUN_GATED_TOOLS.get(
+        _name, _check_kanban_mode)
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate)

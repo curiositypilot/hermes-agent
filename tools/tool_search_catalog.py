@@ -263,13 +263,16 @@ def hidden_declared_sources() -> list[dict[str, Any]]:
 
 
 def build_catalog_listing_with_form(
-    deferrable: list[dict[str, Any]], *, max_tokens: int = 4000) -> tuple[Optional[str], str]:
+    deferrable: list[dict[str, Any]], *, max_tokens: int = 4000,
+    names_only: bool = False) -> tuple[Optional[str], str]:
     """Render the deferred-catalog manifest: ``- name: short desc`` lines grouped per source.
     Returns ``(text, form)``; form is ``"full"``, ``"names"``, ``"mixed"`` (oversized servers
     collapsed to a name + count line), ``"groups"`` (every server summarized) or ``"none"``
     (over budget even summarized -> text is None). Ordering is deterministic (sorted groups
     and tools) so the block is byte-stable — the request prefix stays cacheable. Degradation
-    is PER SERVER, largest first: one huge server must not cost a small one its listing."""
+    is PER SERVER, largest first: one huge server must not cost a small one its listing.
+    ``names_only`` skips the full-line rungs (a Kanban worker's listing)."""
+    rungs = ("names",) if names_only else ("full", "names")
     groups: dict[str, list[tuple[str, str]]] = {}
     for td in deferrable:
         fn = _fn(td)
@@ -320,7 +323,7 @@ def build_catalog_listing_with_form(
         text = "\n".join([header] + singles + blocks)
         return text if math.ceil(len(text) / CHARS_PER_TOKEN) <= max_tokens else None
 
-    for mode in ("full", "names"):  # 1. everything full; 2. everything names-only
+    for mode in rungs:  # 1. everything full; 2. everything names-only
         text = assemble_if_fits({lbl: mode for lbl in groups})
         if text is not None:
             return text, mode
@@ -329,7 +332,7 @@ def build_catalog_listing_with_form(
     summarized: set[str] = set()
     for lbl in sorted(groups, key=lambda lbl: (-len(render_group(lbl, "names")), lbl)):
         summarized.add(lbl)
-        for rest in ("full", "names"):
+        for rest in rungs:
             text = assemble_if_fits({g: "summary" if g in summarized else rest for g in groups})
             if text is not None:
                 return text, "groups" if len(summarized) == len(groups) else "mixed"
