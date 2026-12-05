@@ -72,6 +72,36 @@ def _ctx_metadata_line(metadata: Any) -> Optional[str]:
         return None
 
 
+# Parent handoff metadata: run bookkeeping stamped on every completion, noise to the next worker.
+_CTX_PARENT_META_DROP = frozenset({"usage", "worker_session_id"})
+_CTX_PARENT_META_BYTES = 1536
+# Shown whole whatever the budget: intake stage workers read them from this section, not the DB
+# (L-review / S impl: the intake record `intake`; impl: plan adjudicator `verdicts`, `judgement`).
+_CTX_PARENT_META_KEEP = ("intake", "judgement", "verdicts")
+
+
+def _ctx_parent_metadata_line(metadata: Any, parent_id: str) -> Optional[str]:
+    """A parent's handoff metadata without bookkeeping keys; the keys outside
+    ``_CTX_PARENT_META_KEEP`` are cut at a key boundary to ``_CTX_PARENT_META_BYTES``,
+    and the omitted ones are named next to a ``kanban_show`` pointer."""
+    if not isinstance(metadata, dict):
+        return _ctx_metadata_line(metadata)
+    items = {k: v for k, v in metadata.items() if k not in _CTX_PARENT_META_DROP}
+    capped: dict = {}
+    omitted = []
+    for key in sorted(k for k in items if k not in _CTX_PARENT_META_KEEP):
+        trial = {**capped, key: items[key]}
+        if len(json.dumps(trial, ensure_ascii=False)) <= _CTX_PARENT_META_BYTES:
+            capped = trial
+        else:
+            omitted.append(key)
+    line = _ctx_metadata_line({**capped, **{k: items[k] for k in _CTX_PARENT_META_KEEP if k in items}})
+    if omitted:
+        line = (f"{line or '_metadata_:'} (omitted: {', '.join(omitted)}; "
+                f"full metadata: kanban_show(task_id={parent_id}))")
+    return line
+
+
 def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     """Keep the newest ``cap`` items; describe the omitted head, if any."""
     omitted = max(0, len(items) - cap)
@@ -243,7 +273,7 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
             lines.append(_ctx_cap(pt.result))
         else:
             lines.append("(no result recorded)")
-        meta_line = _ctx_metadata_line(run.metadata) if run is not None else None
+        meta_line = _ctx_parent_metadata_line(run.metadata, pid) if run is not None else None
         if meta_line:
             lines.append(meta_line)
         lines.append("")
