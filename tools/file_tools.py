@@ -58,11 +58,8 @@ def _get_max_read_chars() -> int:
     ``worker_file_read_max_chars`` when set and this run is a Kanban worker. No module
     cache: ``load_config_readonly`` is already mtime+path cached, and a process-lifetime slot
     would pin the launch profile's value under the multiplexed gateway."""
-    try:
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly()
-    except Exception:
-        cfg = {}
+    from hermes_cli.config import load_config_readonly
+    cfg = load_config_readonly()
     def _chars(key: str) -> int:
         val = cfg.get(key)
         return int(val) if isinstance(val, (int, float)) and val > 0 else 0

@@ -179,11 +179,8 @@ def _new_output_collector(proc, bounded_capture: bool) -> _BoundedOutputCollecto
     effectively unbounded so internal consumers keep full-fidelity output."""
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS)
-    try:
-        from tools.tool_output_limits import get_output_budget
-        capture_limit, preview = get_output_budget()
-    except Exception:
-        capture_limit = preview = 50_000
+    from tools.tool_output_limits import get_output_budget
+    capture_limit, preview = get_output_budget()  # never raises (the limits reader falls back itself)
     spill_path = None
     try:
         spill_dir = get_hermes_home() / "cache" / "terminal-output"
