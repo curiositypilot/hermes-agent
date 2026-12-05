@@ -214,7 +214,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "set-complexity",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "comment-redact", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -1028,6 +1028,18 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_comment_redact(args: argparse.Namespace) -> int:
+    with kbc.connect_closing() as conn:
+        res = kb.redact_comment(conn, args.task_id, args.comment_id, pattern=args.pattern,
+                                actor=args.author or _profile_author())
+    if not res["changed"]:
+        print(f"Comment {args.comment_id} on {args.task_id}: nothing to redact")
+    else:
+        print(f"Redacted comment {args.comment_id} on {args.task_id} "
+              f"({res['before_len']}→{res['after_len']} chars)")
+    return 0
+
+
 def _cmd_attach(args: argparse.Namespace) -> int:
     """Attach a local file via the shared ``store_attachment_bytes`` path (same 25 MB cap and name
     sanitisation as the dashboard upload and agent tool)."""
@@ -1629,7 +1641,7 @@ _HANDLERS = {
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
-    "comment": _cmd_comment, "attach": _cmd_attach,
+    "comment": _cmd_comment, "comment-redact": _cmd_comment_redact, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,

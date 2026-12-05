@@ -311,6 +311,12 @@ _SPECS = [
         _arg("--author", help="Author name (default: $HERMES_PROFILE or 'user')"),
         _arg("--max-len", type=int, help="Trim the stored comment body to this many characters"),
     ], help="Append a comment"),
+    _cmd("comment-redact", [
+        _TASK_ID,
+        _arg("comment_id", type=int, help="Comment id (as shown by 'show --json')"),
+        _arg("--pattern", help="Regex to replace with [redacted] (default: the built-in secret patterns)"),
+        _arg("--author", help="Actor recorded on the event (default: $HERMES_PROFILE or 'user')"),
+    ], help="Redact secrets in a stored comment (default: the built-in secret patterns)"),
     _cmd("attach", [
         _TASK_ID,
         _arg("path", help="Path to the local file to attach"),
