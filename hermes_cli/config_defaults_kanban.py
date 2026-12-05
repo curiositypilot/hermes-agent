@@ -22,6 +22,17 @@ KANBAN_DEFAULTS = {
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         "auto_subscribe_on_create": True,
+        # Origin push: `hermes kanban create` run from a gateway chat turn subscribes that chat
+        # in 'origin' mode. The gateway notifier then wakes the chat once when the whole batch
+        # (cards created in one chat turn) is done, on throttled progress while it is open, and
+        # at once when a card (or a child) blocks or gives up. Never a per-card passive ping.
+        "origin_push": {
+            "enabled": True,
+            # A progress wake needs the batch open at least this long ...
+            "progress_min_open_minutes": 30,
+            # ... and at least this long since the batch's previous wake.
+            "progress_interval_minutes": 45,
+        },
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,

@@ -1563,7 +1563,7 @@ def test_live_tui_session_key_uses_profile_store(monkeypatch, tmp_path):
     store: resolution must open THAT store."""
     from hermes_cli import profiles as profiles_mod
     from hermes_state import SessionDB
-    from tools import kanban_tools as kt
+    from hermes_cli import kanban_origin as kt
 
     stale, live = "stale-teamx", "live-teamx"
     store = tmp_path / "profiles" / "teamx"
@@ -1577,25 +1577,25 @@ def test_live_tui_session_key_uses_profile_store(monkeypatch, tmp_path):
 
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: name == "teamx")
     monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda name: str(store))
-    assert kt._live_tui_session_key(stale, "teamx") == live
+    assert kt.live_tui_session_key(stale, "teamx") == live
 
 
 def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     """Store unavailability must degrade to current behaviour (subscribe to the inherited
     key), never fail the kanban_create call."""
     import hermes_state_registry as registry
-    from tools import kanban_tools as kt
+    from hermes_cli import kanban_origin as kt
 
     def _boom(db_path=None):
         raise RuntimeError("store unavailable")
 
     monkeypatch.setattr(registry, "acquire", _boom)
-    assert kt._live_tui_session_key("stale-key", "default") == "stale-key"
-    assert kt._live_tui_session_key("stale-key", None) == "stale-key"
+    assert kt.live_tui_session_key("stale-key", "default") == "stale-key"
+    assert kt.live_tui_session_key("stale-key", None) == "stale-key"
     # An unresolvable profile also falls through to the default store path.
     import hermes_cli.profiles as profiles_mod
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
-    assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
+    assert kt.live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
 
 
 def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env, tmp_path):
