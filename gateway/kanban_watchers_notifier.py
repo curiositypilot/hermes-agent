@@ -893,8 +893,14 @@ class _KanbanNotification:
         return [(plan.text, False, set(plan.kinds))]
 
     async def _record_origin(self) -> None:
-        """After an accepted wake: stamp the batch/failure wake times the planner decided."""
+        """After an accepted wake: stamp the batch/failure wake times the planner decided, then
+        write ``origin_woken`` on every card the wake covered."""
         plan = self.d.get("origin")
-        for ref, patch in (plan.records if plan is not None else ()):
+        if plan is None:
+            return
+        for ref, patch in plan.records:
             await _to_thread_process_service(partial(
                 self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))
+        for ref, payload in plan.covered.values():
+            await _to_thread_process_service(partial(
+                self.runner._kanban_sub_op, self.board_slug, "record_origin_woken", ref, payload=payload))

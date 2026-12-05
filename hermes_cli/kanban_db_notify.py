@@ -441,6 +441,16 @@ def merge_notify_delivery_metadata(
         )
 
 
+def record_origin_woken(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str,
+    thread_id: Optional[str] = None, payload: Mapping[str, Any],
+) -> None:
+    """Append ``origin_woken`` to *task_id* after an origin wake covering it was accepted.
+    The sub key arguments match the notifier's sub-op calling shape; only *task_id* is used."""
+    with _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, "origin_woken", dict(payload))
+
+
 def rewind_notify_cursor(
     conn: sqlite3.Connection,
     *,

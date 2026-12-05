@@ -32,6 +32,12 @@ KANBAN_DEFAULTS = {
             "progress_min_open_minutes": 30,
             # ... and at least this long since the batch's previous wake.
             "progress_interval_minutes": 45,
+            # Stall wakes (dispatcher tick): a chat card ready and unclaimed this long ...
+            "stall_ready_minutes": 30,
+            # ... or running this long with no comment, noted heartbeat or child card for
+            # stall_quiet_minutes. Bare heartbeats are automatic and never count as progress.
+            "stall_running_minutes": 60,
+            "stall_quiet_minutes": 30,
         },
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.

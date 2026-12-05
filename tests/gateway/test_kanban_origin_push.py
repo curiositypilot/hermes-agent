@@ -14,8 +14,23 @@ from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli.kanban_db_origin_stall import detect_origin_stalls
 
 CHAT = "chat-1"
+
+
+class RefusingAdapter:
+    """Push-capable adapter whose turn queue never admits the wake."""
+
+    def __init__(self):
+        self.sent = []
+        self.handled = []
+
+    async def send(self, chat_id, text, metadata=None):
+        self.sent.append(text)
+
+    async def handle_message(self, event):
+        self.handled.append(event)
 
 
 class RecordingAdapter:
@@ -212,3 +227,70 @@ def test_disabled_origin_push_never_wakes(tmp_path, monkeypatch):
     monkeypatch.setattr(wn, "effective_user_config", lambda: {"kanban": {"origin_push": {"enabled": False}}})
     adapter, wakes, _ = _replay(tmp_path, monkeypatch, MERGE_1203[:1])
     assert wakes == [] and adapter.sent == []
+
+
+def _woken(conn, tid):
+    import json
+    return [json.loads(r["payload"]) for r in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'origin_woken' ORDER BY id", (tid,))]
+
+
+def _stalled_batch(conn, titles):
+    """Cards of one batch held in ready; the real detector writes their stall events."""
+    ids = [_origin_card(conn, title, int(time.time())) for title in titles]
+    found = detect_origin_stalls(conn, now=time.time() + 31 * 60, cfg={})
+    assert sorted(found) == sorted((tid, "ready") for tid in ids)
+    return ids
+
+
+def test_stalls_of_one_batch_share_one_wake_and_record_origin_woken(tmp_path, monkeypatch):
+    _board(tmp_path, monkeypatch)
+    adapter = RecordingAdapter()
+    conn = kbc.connect()
+    try:
+        ids = _stalled_batch(conn, ["Fix the lidar bracket", "QA: lidar bracket", "Print the bracket"])
+        _tick(monkeypatch, adapter)
+        assert len(adapter.handled) == 1, "three stalls of one batch in one tick -> one wake"
+        text = adapter.handled[0].text
+        for title in ("Fix the lidar bracket", "QA: lidar bracket", "Print the bracket"):
+            assert f"Stalled: {title} — waiting to start for 31 min" in text
+        assert not any(tid in text for tid in ids)
+        for tid in ids:
+            stall_id = conn.execute("SELECT id FROM task_events WHERE task_id = ? AND kind = 'origin_stalled'",
+                                    (tid,)).fetchone()["id"]
+            assert _woken(conn, tid) == [{"reason": "origin_stalled", "event_ids": [stall_id], "batch": "msg-1"}]
+        _tick(monkeypatch, adapter)
+        assert len(adapter.handled) == 1, "a delivered stall never repeats"
+    finally:
+        conn.close()
+    assert adapter.sent == []
+
+
+def test_batch_wake_records_origin_woken_for_the_cards_it_reports(tmp_path, monkeypatch):
+    adapter, _, ids = _replay(tmp_path, monkeypatch, MERGE_1203[:2])
+    conn = kbc.connect()
+    try:
+        first, second = ids["Project merge"], ids["QA: project merge"]
+        done_id = conn.execute("SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'completed'",
+                               (second,)).fetchone()["id"]
+        assert _woken(conn, second)[-1] == {"reason": "all_done", "event_ids": [done_id], "batch": "msg-1"}
+        assert [w["reason"] for w in _woken(conn, first)] == ["progress", "all_done"]
+    finally:
+        conn.close()
+    assert len(adapter.handled) == 2
+
+
+def test_refused_wake_writes_no_origin_woken_and_retries(tmp_path, monkeypatch):
+    _board(tmp_path, monkeypatch)
+    conn = kbc.connect()
+    try:
+        (tid,) = _stalled_batch(conn, ["Fix the lidar bracket"])
+        refusing = RefusingAdapter()
+        _tick(monkeypatch, refusing)
+        assert len(refusing.handled) == 1 and _woken(conn, tid) == [], "no origin_woken without an accepted wake"
+        adapter = RecordingAdapter()
+        _tick(monkeypatch, adapter)
+        assert len(adapter.handled) == 1, "the refused stall is delivered on the next tick"
+        assert [w["reason"] for w in _woken(conn, tid)] == ["origin_stalled"]
+    finally:
+        conn.close()
