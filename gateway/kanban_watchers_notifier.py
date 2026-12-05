@@ -339,7 +339,8 @@ class _Collector:
                 claimed["origin"] = self._plan_origin(conn, sub, task, events)
             except BaseException:
                 # Undo the claim so the next tick re-plans instead of losing the events; the
-                # caller logs the error per subscription.
+                # caller's per-subscription handler keeps the rest of the tick going.
+                logger.warning("kanban notifier: origin plan for %s failed", sub["task_id"], exc_info=True)
                 _kbn().rewind_notify_cursor(
                     conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                     thread_id=sub.get("thread_id") or "", claimed_cursor=cursor, old_cursor=old_cursor)
@@ -372,7 +373,7 @@ class _Collector:
                 except Exception as sub_exc:
                     # One bad subscription must not block the rest of the tick.
                     logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
-                                   sub.get("task_id"), slug, sub_exc, exc_info=True)
+                                   sub.get("task_id"), slug, sub_exc)
         finally:
             conn.close()
 
