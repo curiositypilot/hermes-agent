@@ -939,6 +939,18 @@ tool_output:
   max_lines: 500
 ```
 
+### Kanban worker budget
+
+Kanban workers run long unattended sessions, and every big tool result rides along on all of the worker's later API calls. Two optional keys give dispatcher-spawned workers a smaller inline budget; chat, cron and delegated subagents keep the limits above:
+
+```yaml
+tool_output:
+  worker_max_bytes: 10000          # terminal + execute_code inline cap for workers (unset = max_bytes / 50KB)
+worker_file_read_max_chars: 16000  # read_file cap for workers (unset = file_read_max_chars)
+```
+
+When a worker's `terminal` or `execute_code` output exceeds `worker_max_bytes` and the full text was saved to a file, only a 4,000-char head+tail preview stays inline, with the file path (`full_output_path` / `stdout_spill_path`) and a note to search or page that file instead of re-running the command. Without a saved file the output is cut to `worker_max_bytes`.
+
 ### Tool-Result Spillover Budget
 
 Separately from truncation, oversized tool *results* are spilled to disk rather than cut: the full output is saved under `$HERMES_HOME/cache/spillover/` and the in-context content is replaced by a preview plus the saved file's path (readable with `read_file` using `offset`/`limit`, or processable with `execute_code`). The generic per-result spillover threshold is 100,000 chars, scaled down automatically for small-context models. A spill file is kept as long as any session's transcript still points at it, and leaves with its session when that session is deleted or pruned; the gateway's hourly housekeeping and the first spill of each process only sweep unreferenced files older than the session retention window (`sessions.retention_days`, default 90 days, never less than 24 hours), so a session resumed later still finds what its transcript points at.

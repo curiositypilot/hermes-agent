@@ -54,16 +54,24 @@ _EXPECTED_WRITE_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
 # ~25-35K tokens across typical tokenisers. Configurable: file_read_max_chars.
 _DEFAULT_MAX_READ_CHARS = 100_000
 def _get_max_read_chars() -> int:
-    """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid). No module
+    """Return ``file_read_max_chars`` from config.yaml (default on missing/invalid), or
+    ``worker_file_read_max_chars`` when set and this run is a Kanban worker. No module
     cache: ``load_config_readonly`` is already mtime+path cached, and a process-lifetime slot
     would pin the launch profile's value under the multiplexed gateway."""
     try:
         from hermes_cli.config import load_config_readonly
-        val = load_config_readonly().get("file_read_max_chars")
+        cfg = load_config_readonly()
     except Exception:
-        val = None
-    valid = isinstance(val, (int, float)) and val > 0
-    return int(val) if valid else _DEFAULT_MAX_READ_CHARS
+        cfg = {}
+    def _chars(key: str) -> int:
+        val = cfg.get(key)
+        return int(val) if isinstance(val, (int, float)) and val > 0 else 0
+    worker_chars = _chars("worker_file_read_max_chars")
+    if worker_chars:
+        from tools.tool_output_limits import is_kanban_worker
+        if is_kanban_worker():
+            return worker_chars
+    return _chars("file_read_max_chars") or _DEFAULT_MAX_READ_CHARS
 
 
 def _render_char_budget(n: int) -> str:

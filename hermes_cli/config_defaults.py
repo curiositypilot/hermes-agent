@@ -511,9 +511,9 @@ DEFAULT_CONFIG = {
     # Seconds to wait for a single context file read before skipping it with a warning. Guards startup
     # against network-backed filesystems (iCloud Drive, OneDrive, NFS) that can block a cold read.
     "context_file_read_timeout": 5.0,
-    # Max chars per read_file call; larger reads are rejected with offset+limit guidance. 100K chars
-    # ≈ 25–35K tokens.
-    "file_read_max_chars": 100_000,
+    # Max chars per read_file call (100K ≈ 25–35K tokens); larger reads get offset+limit guidance.
+    # worker_*: the cap in a dispatcher-owned Kanban worker run instead (null = same as chat).
+    "file_read_max_chars": 100_000, "worker_file_read_max_chars": None,
     # Seconds the first agent build waits for background MCP discovery before snapshotting its tool
     # list. Returns the instant discovery completes (no MCP servers → ~0s); the bound only bites
     # when a server is still connecting. Turn-1 latency knob only: a server that misses it is picked
@@ -537,10 +537,10 @@ DEFAULT_CONFIG = {
         # multi-profile fleets). 0 = unlimited.
         "discovery_concurrency": 4,
     },
-    # Tool-output truncation. max_bytes: terminal_tool output cap in chars (head+tail kept; 50_000 ≈
-    # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
-    # max_line_length: per-line cap in read_file's line-numbered view (chars).
-    "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
+    # Tool-output truncation. max_bytes: terminal cap in chars (head+tail; 50_000 ≈ 12-15K tokens).
+    # max_lines: read_file `limit` clamp. max_line_length: per-line read_file cap. worker_max_bytes:
+    # Kanban-worker terminal+execute_code cap; over it a 4K preview + saved-output path (null = chat).
+    "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000, "worker_max_bytes": None},
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.
     "tool_loop_guardrails": {

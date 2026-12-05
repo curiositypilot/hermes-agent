@@ -53,30 +53,41 @@ MAX_STDERR_BYTES = 10_000    # 10 KB
 MAX_SPILLED_STDOUT_BYTES = 5_000_000
 
 
+def _stdout_budget() -> tuple[int, int]:
+    """``(cap, preview)`` for stdout: ``MAX_STDOUT_BYTES`` for chat, cron and children; the
+    ``tool_output.worker_max_bytes`` budget in a Kanban worker (``worker_budget``)."""
+    from tools.tool_output_limits import worker_budget
+    return worker_budget(MAX_STDOUT_BYTES)
+
+
 def _truncate_stdout_text(stdout_text: str) -> tuple[str, dict[str, Any]]:
     """Cap stdout by bytes (40% head / 60% tail) with explicit truncation metadata: byte counts
     ride alongside the textual marker because a client layer can miss or re-truncate it. The
-    omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun)."""
+    omitted middle is spilled to cache/exec and the result carries the path (recover-don't-rerun);
+    only with a spill file does the inline part shrink to the budget's preview."""
+    cap, preview = _stdout_budget()
     stdout_bytes = stdout_text.encode("utf-8", errors="replace")
     total = len(stdout_bytes)
-    captured = min(total, MAX_STDOUT_BYTES)
-    metadata: dict[str, Any] = {"stdout_truncated": total > captured, "stdout_bytes_captured": captured,
+    if total <= cap:
+        return stdout_bytes.decode("utf-8", errors="replace"), {
+            "stdout_truncated": False, "stdout_bytes_captured": total,
+            "stdout_bytes_total": total, "stdout_bytes_omitted": 0}
+    spill_path = _spill_full_stdout(stdout_text)
+    captured = preview if spill_path else cap
+    metadata: dict[str, Any] = {"stdout_truncated": True, "stdout_bytes_captured": captured,
                                 "stdout_bytes_total": total, "stdout_bytes_omitted": total - captured}
-    if total <= MAX_STDOUT_BYTES:
-        return stdout_bytes.decode("utf-8", errors="replace"), metadata
-    head_bytes, tail_bytes = head_tail_split(MAX_STDOUT_BYTES)
+    head_bytes, tail_bytes = head_tail_split(captured)
     text = (stdout_bytes[:head_bytes].decode("utf-8", errors="replace")
             + truncation_notice(total - captured, total, unit="bytes")
             + stdout_bytes[-tail_bytes:].decode("utf-8", errors="replace"))
     metadata["warning"] = ("execute_code stdout was truncated; the script did run, but only "
                            "the captured head/tail output is included. Re-run only with "
                            "narrower output if the omitted data is required.")
-    spill_path = _spill_full_stdout(stdout_text)
     if spill_path:
         metadata["stdout_spill_path"] = spill_path
         metadata["warning"] = ("execute_code stdout was truncated (head/tail shown); the "
-                               f"script did run. FULL output saved to {spill_path} — page it "
-                               f'with read_file(path="{spill_path}", offset=...) instead of re-running.')
+                               f"script did run. FULL output saved to {spill_path} — search it with search_files or "
+                               f'page it with read_file(path="{spill_path}", offset=...) instead of re-running.')
     return text, metadata
 
 
@@ -915,14 +926,15 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     if mode is None:
         mode = _get_execution_mode()
     tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
-    # terminal() is cut by tool_output.max_bytes (same cache as truncation).
-    # Stdout's 50KB is MAX_STDOUT_BYTES, a constant — leave that sentence.
+    # terminal() is cut by tool_output.max_bytes (same cache as truncation); stdout by
+    # MAX_STDOUT_BYTES, or the worker budget in a Kanban worker (fixed for the process).
     from tools.tool_output_limits import DEFAULT_MAX_BYTES, get_max_bytes
     cap_bytes = get_max_bytes()
     if cap_bytes != DEFAULT_MAX_BYTES:
         tool_lines = tool_lines.replace(
             "Over 50KB", f"Over {_render_output_bytes(cap_bytes)}", 1
         )
+    stdout_cap = _stdout_budget()[0]
     import_examples = [n for n in ("web_search", "terminal") if n in enabled_sandbox_tools]
     import_examples = import_examples or sorted(enabled_sandbox_tools)[:2]
     import_str = ", ".join(import_examples) + ", ..." if import_examples else "..."
@@ -956,7 +968,7 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         f"Available via `from hermes_tools import ...`:\n\n"
         f"{tool_lines}\n\n"
         "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
-        "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
+        f"{_render_output_bytes(stdout_cap)} shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
         "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
         "json_parse(text) — tolerant "

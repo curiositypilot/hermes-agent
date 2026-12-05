@@ -29,13 +29,16 @@ _SPILL_MAX_AGE_S = 7 * 86400
 class _BoundedOutputCollector:
     """Retain a bounded 40/60 head-tail window of streamed text. When ``spill_path`` is set,
     the FULL stream is also teed to that file once eviction begins (up to ``_SPILL_CAP_CHARS``)
-    so a truncated foreground result is recoverable without re-running."""
+    so a truncated foreground result is recoverable without re-running. ``preview_chars`` (default
+    ``max_chars``) is the size rendered once the stream overflowed into a spill file: the Kanban
+    worker budget keeps a short preview inline because the full text is on disk."""
 
     # Hard ceiling on spill file size; protects disk from runaway output.
     _SPILL_CAP_CHARS = 5_000_000
 
-    def __init__(self, max_chars: int, spill_path: Path | None = None):
+    def __init__(self, max_chars: int, spill_path: Path | None = None, preview_chars: int | None = None):
         self.max_chars = max(1, int(max_chars))
+        self.preview_chars = self.max_chars if preview_chars is None else max(1, min(int(preview_chars), self.max_chars))
         self._head_limit = int(self.max_chars * 0.4)
         self._tail_limit = self.max_chars - self._head_limit
         self._head: list[str] = []
@@ -149,6 +152,8 @@ class _BoundedOutputCollector:
             available = self.max_chars - len(suffix)
             if self._total_chars <= available:
                 return head + tail + suffix
+            if self._spill_fh is not None or self._spill_chars:
+                available = max(0, self.preview_chars - len(suffix))
 
             # The notice length depends on the omitted count, which depends on
             # the notice length; iterate to a fixed point (converges quickly).
@@ -175,10 +180,10 @@ def _new_output_collector(proc, bounded_capture: bool) -> _BoundedOutputCollecto
     if not bounded_capture:
         return _BoundedOutputCollector(_UNBOUNDED_CAPTURE_CHARS)
     try:
-        from tools.tool_output_limits import get_max_bytes
-        capture_limit = get_max_bytes()
+        from tools.tool_output_limits import get_output_budget
+        capture_limit, preview = get_output_budget()
     except Exception:
-        capture_limit = 50_000
+        capture_limit = preview = 50_000
     spill_path = None
     try:
         spill_dir = get_hermes_home() / "cache" / "terminal-output"
@@ -193,7 +198,7 @@ def _new_output_collector(proc, bounded_capture: bool) -> _BoundedOutputCollecto
                     pass
     except Exception:
         spill_path = None
-    return _BoundedOutputCollector(capture_limit, spill_path=spill_path)
+    return _BoundedOutputCollector(capture_limit, spill_path=spill_path, preview_chars=preview)
 
 
 def _finalize_wait_result(collector: _BoundedOutputCollector, rendered: str, returncode: int | None) -> dict:
