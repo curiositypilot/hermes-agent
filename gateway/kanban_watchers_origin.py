@@ -78,6 +78,8 @@ class OriginWake:
     records: list = field(default_factory=list)
     # task_id -> (sub key dict, ``origin_woken`` payload) for ``record_origin_woken``.
     covered: dict = field(default_factory=dict)
+    # Claims of the stall subs this wake absorbed: they ride on it and rewind with it.
+    riders: list = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -142,6 +144,8 @@ class OriginPlanner:
         self._batches_planned: set = set()
         # (platform, chat, thread, batch) -> the wake this tick's stall lines of that batch join.
         self._stall_wakes: dict = {}
+        # The wake the last ``plan`` call folded its sub into (None = not absorbed).
+        self.absorbed_into: Optional[OriginWake] = None
 
     # -- reads --
 
@@ -188,7 +192,9 @@ class OriginPlanner:
     # -- decisions --
 
     def plan(self, sub: dict, task: Any, events: list) -> Optional[OriginWake]:
-        """The wake this subscription's claimed *events* earn, or None (cursor just advances)."""
+        """The wake this subscription's claimed *events* earn, or None (cursor just advances, or
+        the sub rode on an earlier wake: ``absorbed_into``)."""
+        self.absorbed_into = None
         if not self.settings.enabled:
             return None
         meta = sub.get("delivery_metadata") or {}
@@ -203,7 +209,8 @@ class OriginPlanner:
         wake.parts = [p for p in (*wake.parts, *fail_lines) if p]
         group = (sub["platform"], sub["chat_id"], sub.get("thread_id") or "", batch)
         if wake.kinds == {"origin_stalled"} and batch and group in self._stall_wakes:
-            self._stall_wakes[group].absorb(wake)
+            self.absorbed_into = self._stall_wakes[group]
+            self.absorbed_into.absorb(wake)
             return None  # this card's stall rides on the batch's wake planned earlier this tick
         if "origin_stalled" in wake.kinds and batch:
             self._stall_wakes.setdefault(group, wake)

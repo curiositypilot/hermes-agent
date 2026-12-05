@@ -345,6 +345,11 @@ class _Collector:
                     conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                     thread_id=sub.get("thread_id") or "", claimed_cursor=cursor, old_cursor=old_cursor)
                 raise
+            lead = self._origin_planner.absorbed_into
+            if lead is not None:
+                # Its stall line rides on the batch's wake: delivered, or rewound, with that wake.
+                lead.riders.append(claimed)
+                return None
         return claimed
 
     def collect_board(self, slug: str) -> None:
@@ -558,9 +563,11 @@ class _KanbanNotification:
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
     async def rewind(self) -> None:
-        await _to_thread_process_service(
-            self.runner._kanban_rewind, self.sub, self.d["cursor"], self.d.get("old_cursor", 0), self.board_slug,
-        )
+        plan = self.d.get("origin")
+        for claim in [self.d, *(plan.riders if plan is not None else ())]:
+            await _to_thread_process_service(
+                self.runner._kanban_rewind, claim["sub"], claim["cursor"], claim.get("old_cursor", 0), claim.get("board"),
+            )
 
     async def advance(self) -> None:
         await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)

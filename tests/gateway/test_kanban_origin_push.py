@@ -294,3 +294,23 @@ def test_refused_wake_writes_no_origin_woken_and_retries(tmp_path, monkeypatch):
         assert [w["reason"] for w in _woken(conn, tid)] == ["origin_stalled"]
     finally:
         conn.close()
+
+
+def test_refused_batch_stall_wake_redelivers_every_absorbed_stall(tmp_path, monkeypatch):
+    _board(tmp_path, monkeypatch)
+    conn = kbc.connect()
+    titles = ["Fix the lidar bracket", "QA: lidar bracket", "Print the bracket"]
+    try:
+        ids = _stalled_batch(conn, titles)
+        refusing = RefusingAdapter()
+        _tick(monkeypatch, refusing)
+        assert len(refusing.handled) == 1
+        adapter = RecordingAdapter()
+        _tick(monkeypatch, adapter)
+        assert len(adapter.handled) == 1, "the refused batch wake is retried as one wake"
+        text = adapter.handled[0].text
+        for title in titles:
+            assert f"Stalled: {title}" in text, "a stall absorbed into the refused wake is not lost"
+        assert all([w["reason"] for w in _woken(conn, tid)] == ["origin_stalled"] for tid in ids)
+    finally:
+        conn.close()
