@@ -2573,6 +2573,57 @@ class TestInboundMediaLocalisation:
         assert event.media_urls == []
         assert calls == []
 
+    @pytest.mark.asyncio
+    async def test_angle_link_document_is_localised_and_label_kept(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+        adapter = _make_adapter()
+        captured, calls = self._capture_dispatch(adapter)
+        media_url = f"https://test.relay/media/{'f' * 64}.pdf"
+
+        await adapter._dispatch_message(
+            text=f"Read this [report.pdf](<{media_url}>)", chat_id=CHANNEL, chat_type="dm",
+            user_id=OTHER_PUBKEY, user_name="Joel", message_id="angle-link-event", created_at=1003,
+        )
+
+        event = captured[0]
+        assert event.text == "Read this report.pdf"
+        assert event.message_type == MessageType.DOCUMENT
+        assert [call[-1] for call in calls] == [media_url]
+
+
+_SHELL_U = f"https://test.relay/media/{'b' * 64}"
+_SHELL_OTHER = f"https://other.relay/media/{'b' * 64}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "localised"),
+    [
+        (f"look\n\n![photo.png](<{_SHELL_U}.png>)", "look\n\nphoto.png", True),
+        (f"see [report.pdf](<{_SHELL_U}.pdf>)", "see report.pdf", True),
+        (f"\n[report.pdf]({_SHELL_U}.pdf)", "report.pdf", True),
+        (f"![image]({_SHELL_U}.png)", "image", True),
+        (f'![shot](<{_SHELL_U}.png> "title")', "shot", True),
+        (f"![voice-note-1796313600000.mp4](<{_SHELL_U}.mp4>)", "", True),
+        (f"\n[voice-note-1796313600000.mp4]({_SHELL_U}.mp4)", "", True),
+        (f"hi {_SHELL_U}.png", "hi", True),
+        (f"[voice-notes-agenda.pdf](<{_SHELL_U}.pdf>)", "voice-notes-agenda.pdf", True),
+        (f"[x](https://cdn.example/media/{'b' * 64}.png)", None, False),
+        ("[docs](https://test.relay/docs)", None, False),
+        (f"[voice-notes-agenda.pdf]({_SHELL_OTHER}.pdf)", None, False),
+    ],
+)
+def test_relay_media_refs_leave_no_markdown_shell(text, expected, localised):
+    urls, replacements = _buzz_mod._find_relay_media_refs(text, "https://test.relay")
+    output = _buzz_mod._replace_media_refs(text, replacements)
+
+    if localised:
+        assert len(urls) == 1 and urls[0].startswith(_SHELL_U) and "<" not in urls[0]
+        assert output == expected
+    else:
+        assert urls == [] and replacements == []
+    assert "]()" not in output and "](<>)" not in output
+
+
 class TestInboundMediaAuthorizationGate:
     """Authenticated retrieval must never run for an unauthorized sender.
 
@@ -2854,6 +2905,7 @@ class TestVoiceNotes:
         assert event.media_types == ["audio/mp4"]
         assert len(media_calls) == 1
         assert "could not be downloaded" not in event.text
+        assert event.text == "(attachment)"
         _images, stt, audio_files, videos = GatewayInboundMixin._classify_inbound_media(event, False)
         assert (len(stt), len(videos), len(audio_files)) == (1, 0, 0)
 
@@ -2910,6 +2962,7 @@ class TestVoiceNotes:
         assert event.message_type == MessageType.PHOTO
         assert len(event.media_urls) == 1
         assert len(media_calls) == 1
+        assert event.text == "photo.png"
 
 class TestBuzzAdapterLifecycle:
 

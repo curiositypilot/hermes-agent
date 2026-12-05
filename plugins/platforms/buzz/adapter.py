@@ -164,8 +164,11 @@ _WS_MEMBERSHIP_SUB_ID = "hermes-buzz-membership"
 _DEFAULT_CREDENTIALS_DIR = Path("~/.config/buzz").expanduser()
 # Buzz-hosted media is private to the community: same-relay URLs must be authenticated + localised for vision.
 _MEDIA_URL_PATTERN = r"https?://[^\s<>\[\]()]+/media/[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?(?:\?[^\s<>\[\]()]*)?"
+# Image ``![alt](url)`` and link ``[name](url)`` forms, URL plain or ``<url>`` (buzz-app writes the angle form).
 _MARKDOWN_MEDIA_RE = re.compile(
-    rf"!\[(?P<alt>[^\]]*)\]\(\s*(?P<url>{_MEDIA_URL_PATTERN})(?:\s+[\"'][^\"']*[\"'])?\s*\)", re.IGNORECASE
+    rf"!?\[(?P<alt>[^\]\n]*)\]\(\s*(?:<(?P<angle_url>{_MEDIA_URL_PATTERN})>|(?P<url>{_MEDIA_URL_PATTERN}))"
+    rf"(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    re.IGNORECASE,
 )
 _BARE_MEDIA_RE = re.compile(_MEDIA_URL_PATTERN, re.IGNORECASE)
 _MEDIA_PATH_RE = re.compile(r"^/media/(?P<sha>[0-9a-f]{64})(?P<ext>\.[a-z0-9]{1,10})?/?$", re.IGNORECASE)
@@ -203,11 +206,15 @@ def _find_relay_media_refs(text: str, relay_url: str) -> tuple[list[str], list[t
     replacements: list[tuple[int, int, str]] = []
     markdown_spans: list[tuple[int, int]] = []
     for match in _MARKDOWN_MEDIA_RE.finditer(text):
-        url = match.group("url")
+        url = match.group("angle_url") or match.group("url")
         if not _is_relay_media_url(url, relay_url):
             continue
         markdown_spans.append(match.span())
-        replacements.append((*match.span(), match.group("alt").strip()))
+        label = match.group("alt").strip()
+        # A voice note's transcript stands in for it; its filename would only be noise next to it.
+        if _is_buzz_voice_note(label, mimetypes.guess_type(label)[0] or ""):
+            label = ""
+        replacements.append((*match.span(), label))
         if url not in urls:
             urls.append(url)
     for match in _BARE_MEDIA_RE.finditer(text):
