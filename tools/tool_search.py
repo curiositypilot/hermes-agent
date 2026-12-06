@@ -56,6 +56,18 @@ class ToolSearchConfig:
     # Extra tools deferred only inside a dispatcher-owned worker (kanban.worker_defer_tools).
     # Empty unless _config_from_loader filled it; direct construction stays empty.
     worker_defer_tools: frozenset = frozenset()
+    # Listing form inside a dispatcher-owned worker (kanban.worker_tool_listing): "names" or
+    # "auto". Direct construction keeps "auto", the chat listing.
+    worker_listing: str = "auto"
+
+    @property
+    def names_only_listing(self) -> bool:
+        """Worker listing: names only, no connected-apps sentence. Same owned-worker gate as
+        ``effective_defer_tools``, so chat, cron and delegate children keep their bytes."""
+        if self.worker_listing != "names":
+            return False
+        from agent.delegation_context import owned_kanban_task
+        return bool(owned_kanban_task())
 
     @property
     def effective_defer_tools(self) -> frozenset:
@@ -146,6 +158,25 @@ def _worker_defer_tools_from(config: Any) -> frozenset:
     return frozenset(n for n in names if n)
 
 
+_WORKER_LISTING_FORMS = ("names", "auto")
+
+
+def _worker_listing_from(config: Any) -> str:
+    """``kanban.worker_tool_listing``: absent → the DEFAULT_CONFIG form; an unknown value → a
+    warning plus that default."""
+    default = DEFAULT_CONFIG["kanban"]["worker_tool_listing"]
+    kanban_cfg = config.get("kanban") if isinstance(config, dict) else None
+    if not isinstance(kanban_cfg, dict) or "worker_tool_listing" not in kanban_cfg:
+        return default
+    raw = kanban_cfg.get("worker_tool_listing")
+    form = str(raw).strip().lower()
+    if form not in _WORKER_LISTING_FORMS:
+        logger.warning("kanban.worker_tool_listing is %r, expected one of %s - using %r.",
+                       raw, "/".join(_WORKER_LISTING_FORMS), default)
+        return default
+    return form
+
+
 def _config_from_loader(loader_name: str) -> ToolSearchConfig:
     """Tool-search config via ``hermes_cli.config.<loader_name>`` (defaults on any failure)."""
     try:
@@ -154,7 +185,8 @@ def _config_from_loader(loader_name: str) -> ToolSearchConfig:
         tools_cfg = loaded.get("tools") if isinstance(loaded, dict) else None
         tools_cfg = tools_cfg if isinstance(tools_cfg, dict) else {}
         config = ToolSearchConfig.from_raw(tools_cfg.get("tool_search"))
-        return dataclass_replace(config, worker_defer_tools=_worker_defer_tools_from(loaded))
+        return dataclass_replace(config, worker_defer_tools=_worker_defer_tools_from(loaded),
+                                 worker_listing=_worker_listing_from(loaded))
     except Exception as e:
         logger.debug("Failed to load tool-search config: %s", e)
         return ToolSearchConfig.from_raw(None)
@@ -402,11 +434,13 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
             threshold_tokens=int((context_length or 0) * (config.threshold_pct / 100.0)), tier=0)
     listing, listing_form = None, "none"
     listing_budget = listing_token_budget(config, context_length)
+    names_only = config.names_only_listing
     if config.listing != "off":
         listing, listing_form = build_catalog_listing_with_form(
-            deferrable, max_tokens=listing_budget)
+            deferrable, max_tokens=listing_budget, names_only=names_only)
+    # A worker searches connectors the same way; it only skips the sentence advertising them.
     bridge = bridge_tool_schemas(len(deferrable), listing=listing, listing_form=listing_form,
-                                 connections_granted=connections_granted)
+                                 connections_granted=connections_granted and not names_only)
     tier = 1 if listing_form in ("full", "names", "mixed") else 2
     logger.info(
         "tool_search activated (tier %d): %d core/visible tools kept, %d deferred "

@@ -104,6 +104,27 @@ def owned_kanban_task() -> str:
     return (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
 
 
+# (task id, run id) -> claimed from review. A run's claim never changes, so one board read per run.
+_REVIEW_RUN_MEMO: dict[tuple[str, int], bool] = {}
+
+
+def owned_kanban_review_run() -> bool:
+    """Whether the run this worker owns was claimed from the ``review`` column (the run's
+    ``claimed`` event, ``kanban_db._retry_status_for_run``). False outside an owned worker or
+    without ``HERMES_KANBAN_RUN_ID``. A board read failure raises; callers pick the fallback."""
+    task = owned_kanban_task()
+    raw_run = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    if not task or not raw_run.isdigit():
+        return False
+    key = (task, int(raw_run))
+    if key not in _REVIEW_RUN_MEMO:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        with connect_closing() as conn:
+            _REVIEW_RUN_MEMO[key] = kb._retry_status_for_run(conn, task, key[1]) == "review"
+    return _REVIEW_RUN_MEMO[key]
+
+
 def is_delegated_child_process_context() -> bool:
     """Return True in this process or a subprocess spawned by a child."""
     return bool(_DELEGATED_CHILD_CONTEXT.get()) or bool(os.environ.get(DELEGATED_CHILD_ENV_MARKER))
