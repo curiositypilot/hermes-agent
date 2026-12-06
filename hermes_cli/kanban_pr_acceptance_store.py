@@ -34,7 +34,7 @@ def stage_contract_edit(conn, task_id, status, contract):
 
 def _run_test_gate(conn, task_id, snapshot):
     row = conn.execute("SELECT workspace_path FROM tasks WHERE id=?", (task_id,)).fetchone()
-    return snapshot, run_test_contract(snapshot[2], row["workspace_path"] if row else None)
+    return snapshot, run_test_contract(snapshot[2], row["workspace_path"] if row else None, task_id)
 
 
 def prepare_acceptance(conn, task_id, expected_run_id, metadata):

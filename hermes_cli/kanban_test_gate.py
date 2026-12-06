@@ -86,8 +86,12 @@ def _read(path: Path) -> str:
         return ""
 
 
-def run_test_contract(contract: str, workspace: Optional[str]) -> dict:
+def run_test_contract(contract: str, workspace: Optional[str], task_id: Optional[str] = None) -> dict:
     """Run the contract's command in ``workspace``; return the receipt.
+
+    ``task_id`` is exported as ``HERMES_KANBAN_TASK`` so a command can find the
+    card's own state (the repo gate finds its post-merge trial worktree) even
+    when a CLI or orchestrator, not the worker, completes the card.
 
     The receipt is what lands in run metadata ``tests`` and the ``test_gate``
     event: command, cwd, exit_code (None when it never ran or timed out),
@@ -112,7 +116,8 @@ def run_test_contract(contract: str, workspace: Optional[str]) -> dict:
     try:
         proc = subprocess.Popen(
             command, shell=True, cwd=str(wp), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **group_kw,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**os.environ, "HERMES_KANBAN_TASK": task_id} if task_id else None, **group_kw,
         )
     except OSError as exc:
         receipt["tail"] = f"could not start test command: {exc}"

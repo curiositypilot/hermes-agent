@@ -195,3 +195,11 @@ def test_repo_workspace_defaults_to_resolved_test_contract(board, tmp_path):
     assert kb.get_task(conn, explicit).completion_contract == "local-only"
     assert kb.get_task(conn, scratch).completion_contract == "local-only"
     assert kb.get_task(conn, unresolved).completion_contract == "local-only"
+
+
+def test_task_id_is_exported_to_the_command(tmp_path):
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract("test:echo id=$HERMES_KANBAN_TASK", str(tmp_path),
+                                                 task_id="t_abc")
+    assert receipt["ok"] and "id=t_abc" in receipt["tail"]

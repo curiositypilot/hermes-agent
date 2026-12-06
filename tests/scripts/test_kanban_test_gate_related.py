@@ -5,6 +5,7 @@ Regression for intake t_5401508c: a change to ``pm/install.py`` selected every
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -187,3 +188,155 @@ def test_incident_t_edada6ea_replay():
         "tests/gateway/test_managed_worker_sandbox_safe_path.py",
     })
     assert "tests/gateway/test_managed_worker_sandbox.py" in selected
+
+
+
+# --- tool-surface rule (t_3a3a676c) -------------------------------------------------------------
+
+REGISTRY_TEST = "tests/tools/test_registry_walk.py"
+
+
+@pytest.fixture
+def registry_repo(repo):
+    _write(repo, {
+        REGISTRY_TEST: "from tools.registry import discover_builtin_tools\n\ndef test_x():\n"
+                       "    for entry in discover_builtin_tools():\n        pass\n",
+        "tests/gateway/test_far_away.py": "import tools.registry as r\nr.discover_builtin_tools()\n",
+        "tests/tools/test_import_only.py": "from tools.registry import discover_builtin_tools\n",
+        "tests/e2e/x/test_registry_e2e.py": "discover_builtin_tools()\n",
+    })
+    return repo
+
+
+@pytest.mark.parametrize("changed", [
+    "tools/kanban_tools_slim.py", "tools/registry.py", "toolsets.py", "model_tools.py",
+])
+def test_tool_surface_selects_registry_walkers(registry_repo, changed):
+    selected = gate.related_tests({changed})
+    assert REGISTRY_TEST in selected
+    assert "tests/gateway/test_far_away.py" in selected
+    assert "tests/tools/test_import_only.py" not in selected
+    assert "tests/e2e/x/test_registry_e2e.py" not in selected
+
+
+@pytest.mark.parametrize("changed", [
+    "tests/tools/test_x.py", "agent/foo.py", "plugins/x/tools/y.py", "scripts/tools_helper.py",
+    "tools/README.md",
+])
+def test_tool_surface_not_selected_for_other_paths(registry_repo, changed):
+    assert REGISTRY_TEST not in gate.related_tests({changed})
+
+
+def test_incident_t_3a3a676c_replay():
+    """Real repo: the landed kanban tool changes must select the registry-wide catalog test."""
+    selected = gate.related_tests({
+        "agent/agent_init.py", "agent/kanban_worker_protocol.py", "agent/session_client_env.py",
+        "agent/system_prompt.py", "hermes_cli/kanban_db_context.py",
+        "tests/agent/test_kanban_worker_protocol.py", "tests/agent/test_system_prompt.py",
+        "tests/tools/test_kanban_show_other_card.py", "tests/tools/test_kanban_tools_slim.py",
+        "tests/tools/test_session_tool_env.py", "tools/kanban_tools.py", "tools/kanban_tools_slim.py",
+    })
+    assert "tests/tools/test_tool_search.py" in selected
+
+
+# --- diff base and post-merge runs (t_3a3a676c) ---------------------------------------------------
+
+def _g(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+         "-c", "init.defaultBranch=main", *args],
+        cwd=cwd, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,
+    ).stdout.strip()
+
+
+def _commit(cwd: Path, files: dict[str, str], msg: str) -> None:
+    _write(cwd, files)
+    _g(cwd, "add", "-A")
+    _g(cwd, "commit", "-qm", msg)
+
+
+@pytest.fixture
+def landed(tmp_path):
+    """main H0; branches ``a``/``b`` off H0; a detached trial merges them, then main merges them."""
+    root = tmp_path / "live"
+    root.mkdir()
+    _g(root, "init", "-q")
+    _commit(root, {"base.py": "0\n", ".gitignore": ".worktrees/\n"}, "H0")
+    h0 = _g(root, "rev-parse", "HEAD")
+    for name in ("a", "b"):
+        _g(root, "checkout", "-qb", name, h0)
+        _commit(root, {f"{name}.py": "1\n"}, name)
+    _g(root, "checkout", "-q", "main")
+    trial = root / ".worktrees" / "t_x-trial"
+    _g(root, "worktree", "add", "-q", "--detach", str(trial), h0)
+    return root, trial
+
+
+def _merge(cwd: Path, branches: list[str], tag: str) -> None:
+    for name in branches:
+        _g(cwd, "merge", "-q", "--no-ff", "-m", f"{tag} {name}", name)
+
+
+@pytest.mark.parametrize("branches", [["a"], ["a", "b"]])
+def test_post_merge_trial_diffs_against_pre_merge_main(landed, monkeypatch, branches):
+    root, trial = landed
+    _merge(trial, branches, "trial")
+    _merge(root, branches, "land")
+    assert _g(trial, "rev-parse", "HEAD") != _g(root, "rev-parse", "main")
+    monkeypatch.setattr(gate, "ROOT", trial)
+    assert gate.changed_files("main") == {f"{b}.py" for b in branches}
+
+
+def test_ordinary_branch_keeps_its_merge_base(landed, monkeypatch):
+    root, trial = landed
+    _commit(root, {"main_only.py": "1\n"}, "main moves on")
+    _g(trial, "checkout", "-q", "a")
+    _commit(trial, {"a2.py": "1\n"}, "a2")
+    monkeypatch.setattr(gate, "ROOT", trial)
+    assert gate.changed_files("main") == {"a.py", "a2.py"}
+
+
+def test_post_merge_run_delegates_to_trial(landed, monkeypatch, capsys):
+    root, trial = landed
+    (trial / "scripts").mkdir()
+    script = trial / "scripts" / "kanban_test_gate_related.py"
+    script.write_text("")
+    monkeypatch.setattr(gate, "ROOT", root)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    calls = []
+    real_run = subprocess.run
+    for code in (0, 3):
+        def fake_run(cmd, code=code, **kw):
+            if cmd[0] == "git":
+                return real_run(cmd, **kw)
+            calls.append((cmd, kw.get("cwd")))
+            return subprocess.CompletedProcess(cmd, code)
+        monkeypatch.setattr(gate.subprocess, "run", fake_run)
+        assert gate.main() == code
+    assert calls == [([sys.executable, str(script)], trial)] * 2
+    assert "re-running in .worktrees/t_x-trial" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("task", [None, "t_other"])
+def test_post_merge_run_without_trial_is_not_reported_as_docs_only(landed, monkeypatch, capsys, task):
+    root, _ = landed
+    monkeypatch.setattr(gate, "ROOT", root)
+    if task:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", task)
+    else:
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    assert gate.main() == 0
+    out = capsys.readouterr().out
+    assert "post-merge run" in out
+    assert "nothing to run" not in out
+
+
+def test_uncommitted_edits_on_base_are_gated_not_post_merge(landed, monkeypatch, capsys):
+    root, _ = landed
+    (root / "base.py").write_text("edited\n")
+    monkeypatch.setattr(gate, "ROOT", root)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    assert gate.main() == 0
+    out = capsys.readouterr().out
+    assert "post-merge" not in out
+    assert "no tests relate to the diff against main" in out
