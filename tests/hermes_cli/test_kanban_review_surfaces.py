@@ -92,22 +92,36 @@ def test_review_tools_redact_handoff_and_route_changes(
 
 def test_review_tools_are_gated_and_visible_to_kanban_workers(
     review_worker: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import tools.kanban_tools
     from tools.registry import invalidate_check_fn_cache, registry
     from toolsets import resolve_toolset
 
-    invalidate_check_fn_cache()
-    definitions = registry.get_definitions(
-        set(resolve_toolset("hermes-cli")), quiet=True
-    )
-    names = {
-        definition["function"]["name"]
-        for definition in definitions
-        if "function" in definition
-    }
-    assert "kanban_request_review" in names
-    assert "kanban_request_changes" in names
+    def names() -> set[str]:
+        invalidate_check_fn_cache()
+        return {
+            definition["function"]["name"]
+            for definition in registry.get_definitions(
+                set(resolve_toolset("hermes-cli")), quiet=True
+            )
+            if "function" in definition
+        }
+
+    # Implementation run: it can hand off for review but cannot request changes.
+    implementation = names()
+    assert "kanban_request_review" in implementation
+    assert "kanban_request_changes" not in implementation
+
+    with kbc.connect() as conn:
+        run = kb.latest_run(conn, review_worker)
+        assert run is not None
+        assert kb.request_review(conn, review_worker, summary="ready",
+                                 expected_run_id=run.id)
+        review = kb.claim_review_task(conn, review_worker, claimer="builder:2")
+        assert review is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(review.current_run_id))
+    assert "kanban_request_changes" in names()
 
     from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS
 
