@@ -60,11 +60,14 @@ def _captured_context_cwd(agent):
     return captured["cwd"]
 
 
+# The protocol text itself is covered in tests/agent/test_kanban_worker_protocol.py.
+PROTOCOL_HEADER = "# Kanban task execution protocol"
+
+
 @pytest.mark.parametrize("task_id, expected", [(None, False), ("t_worker", True)])
 def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id, expected):
     """A profile can expose kanban tools without making the session a worker."""
     from agent.agent_init import _load_tools
-    from agent.prompt_builder import KANBAN_GUIDANCE
     import model_tools
 
     if task_id is None:
@@ -81,7 +84,7 @@ def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id
 
     _load_tools(agent, enabled_toolsets=["kanban"], disabled_toolsets=None)
 
-    assert (agent._kanban_worker_guidance == KANBAN_GUIDANCE) is expected
+    assert agent._kanban_worker_guidance.startswith(PROTOCOL_HEADER) is expected
 
 
 @pytest.mark.parametrize("task_id, owner, expected", [
@@ -95,7 +98,6 @@ def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_i
     from contextlib import nullcontext
 
     from agent.delegation_context import non_dispatcher_owned_context
-    from agent.prompt_builder import KANBAN_GUIDANCE
     from agent.system_prompt import _tool_guidance_block
 
     if task_id is None:
@@ -106,53 +108,7 @@ def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_i
     delattr(agent, "_kanban_worker_guidance")
 
     with nullcontext() if owner else non_dispatcher_owned_context():
-        assert (_tool_guidance_block(agent) == KANBAN_GUIDANCE) is expected
-
-
-def test_kanban_guidance_says_background_work_ends_with_the_run():
-    """The run-scope reaper kills persisted jobs too; workers must be told the
-    sanctioned escape (intake t_1af94ae5)."""
-    from agent.prompt_builder import KANBAN_GUIDANCE
-
-    assert "systemd-run --user" in KANBAN_GUIDANCE
-    assert "persist_on_release" in KANBAN_GUIDANCE
-
-
-def test_kanban_guidance_card_is_first_message_but_reread_stays():
-    """The dispatcher puts the card in the first message; the guidance must not order a
-    redundant opening call, yet still name the re-read cases (compaction, truncation
-    markers the card shows, events/runs)."""
-    from agent.prompt_builder import KANBAN_GUIDANCE
-
-    assert "first message is the card" in KANBAN_GUIDANCE
-    assert "`kanban_show()` first" not in KANBAN_GUIDANCE
-    assert "kanban_show()" in KANBAN_GUIDANCE and "compaction" in KANBAN_GUIDANCE
-    for marker in ("[truncated", "earlier comments omitted", "(+N more)"):
-        assert marker in KANBAN_GUIDANCE
-
-
-def test_kanban_guidance_keeps_rules_no_other_text_carries():
-    """The protocol is the only copy for profiles without the kanban-orchestrator skill,
-    and each Do NOT bullet must stand on its own (intake t_125e8cdc, QA row 7)."""
-    from agent.prompt_builder import KANBAN_GUIDANCE
-
-    for rule in ("## Orchestrator mode", "**Decision ownership.**", "BOTH card bodies",
-                 "workers cannot see sibling context", "git worktree add",
-                 "your implementation phase is done",
-                 "so the task surfaces on the board as needing input"):
-        assert rule in KANBAN_GUIDANCE, rule
-    bullets = [ln for ln in KANBAN_GUIDANCE.split("## Do NOT", 1)[1].splitlines() if ln.startswith("- ")]
-    assert bullets and all(ln.startswith("- Do not ") for ln in bullets), bullets
-
-
-def test_kanban_guidance_comment_bullet_says_done_cards_never_respawn():
-    """The comment bullet promises a 'next spawn'; a done card has none, so the
-    bullet itself must route hand-offs to kanban_create (intake t_178afeba)."""
-    from agent.prompt_builder import KANBAN_GUIDANCE
-
-    bullet = next(ln for ln in KANBAN_GUIDANCE.splitlines()
-                  if "Comments are the inter-agent protocol" in ln)
-    assert "done or archived" in bullet and "kanban_create" in bullet
+        assert (_tool_guidance_block(agent) or "").startswith(PROTOCOL_HEADER) is expected
 
 
 @pytest.mark.parametrize("stores", [(True, True), (False, True), (True, False), (False, False)])

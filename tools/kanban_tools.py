@@ -769,6 +769,32 @@ def _dedup_show_payload(payload: dict, full: set[str]) -> None:
         payload["deduped"] = deduped
 
 
+_SHOW_OTHER_CAP = 6000  # chars of JSON for a worker's show of another card
+_SHOW_OTHER_BODY = 2000
+_SHOW_OTHER_NOTE = ("Another worker's card, summarized: events, runs, earlier attempts, parent "
+                    "handoffs and older comments are omitted. Pass raw=true for the full card.")
+
+
+def _other_card_summary(conn, task, payload: dict, comment_rows: list, run_rows: list) -> dict:
+    """kanban_show of a card that is not the caller's own (t_b0d3e66a): the worker needs the
+    card text, not its event log. Task row without body/result/empty fields, plus
+    ``build_card_summary`` text; the body shrinks first to keep the JSON within ~6k chars."""
+    from hermes_cli.kanban_db_context import build_card_summary
+    payload["task"] = {k: v for k, v in payload["task"].items()
+                       if v is not None and k not in ("body", "result")}
+    payload["summary_note"] = _SHOW_OTHER_NOTE
+    payload["card"] = build_card_summary(conn, task, comment_rows, run_rows, _SHOW_OTHER_BODY)
+    over = len(json.dumps(payload)) - _SHOW_OTHER_CAP
+    if over > 0:
+        body_cap = max(200, _SHOW_OTHER_BODY - over)
+        payload["card"] = build_card_summary(conn, task, comment_rows, run_rows, body_cap)
+        over = len(json.dumps(payload)) - _SHOW_OTHER_CAP
+    if over > 0:  # still over with a short body: cut the tail (JSON escapes only add chars)
+        card = payload["card"]
+        payload["card"] = card[:max(0, len(card) - over - 60)] + "\n… [cut; pass raw=true for the full card]"
+    return payload
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
     """Full task state: row, parents, children, comments, runs, last 50 events."""
@@ -798,12 +824,16 @@ def _handle_show(args: dict, **kw) -> str:
             # gate is not holding it and kanban_complete will refuse.
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
-            "children": kb.child_ids(conn, tid),
+            "children": kb.child_ids(conn, tid)}
+        own = _default_task_id(None)
+        if own and tid != own and not args.get("raw"):
+            return json.dumps(_other_card_summary(conn, task, payload, comment_rows, run_rows))
+        payload.update({
             "comments": [_fields(c, _COMMENT_FIELDS) for c in comment_rows],
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)],
             "runs": [_fields(r, _RUN_FIELDS) for r in run_rows],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)}
+            "worker_context": kb.build_worker_context(conn, tid)})
         if args.get("raw"):
             payload["events"] = payload["events"][-_SHOW_EVENT_CAP:]  # capped; full log via CLI
         else:
@@ -1459,7 +1489,10 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
+# Fork: the registered schemas carry the fork's description text (tools/kanban_tools_slim.py).
+from tools.kanban_tools_slim import slim as _slim
+
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
+    registry.register(name=_name, toolset="kanban", schema=_slim(_sch), handler=_handler, emoji=_emoji,
                       check_fn=_gate)

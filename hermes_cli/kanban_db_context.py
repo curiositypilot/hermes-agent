@@ -134,7 +134,8 @@ def ctx_renders_in_full(task: Task, comments: list, runs: list) -> set[str]:
     return full
 
 
-def _ctx_header(lines: list[str], task: Task, conn: sqlite3.Connection) -> None:
+def _ctx_header(lines: list[str], task: Task, conn: sqlite3.Connection,
+                body_cap: int = _CTX_MAX_BODY_BYTES) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
     lines.append("")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
@@ -160,7 +161,7 @@ def _ctx_header(lines: list[str], task: Task, conn: sqlite3.Connection) -> None:
     lines.append("")
     if task.body and task.body.strip():
         lines.append("## Body")
-        lines.append(_ctx_cap(task.body, _CTX_MAX_BODY_BYTES))
+        lines.append(_ctx_cap(task.body, body_cap))
         lines.append("")
 
 
@@ -249,12 +250,13 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
-    """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
+def _ctx_comments(lines: list[str], comments: list[Comment], now: int,
+                  cap: int = _CTX_MAX_COMMENTS, body_cap: int = _CTX_MAX_COMMENT_BYTES) -> None:
+    """Newest ``cap`` comments (default ``_CTX_MAX_COMMENTS``). The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
     attacker-influenceable body (defense-in-depth)."""
-    shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
+    shown, omitted_note = _ctx_tail(comments, cap, "comment")
     if not shown:
         return
     lines.append("## Comment thread")
@@ -267,8 +269,47 @@ def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
         # author-forgery surface was already closed in #22435. See #22452.
         safe_author = (c.author or "").replace("`", "")
         lines.append(f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:")
-        lines.append(_ctx_cap(c.body, _CTX_MAX_COMMENT_BYTES))
+        lines.append(_ctx_cap(c.body, body_cap))
         lines.append("")
+
+
+# Summary of a card that is not the reader's own (kanban_show from another worker).
+_SUM_COMMENTS = 5
+_SUM_COMMENT_BYTES = 500
+_SUM_FIELD_BYTES = 1200   # handoff summary / error
+_SUM_META_BYTES = 800
+
+
+def build_card_summary(conn: sqlite3.Connection, task: Task, comments: list, runs: list,
+                       body_cap: int) -> str:
+    """What a worker needs from someone else's card: header + body (capped at ``body_cap``),
+    the latest attempt's outcome line, the latest handoff (summary + metadata) and the last
+    ``_SUM_COMMENTS`` comments. No events, run list, attempt history, parent handoffs or
+    principles: those serve the card's own worker (``build_worker_context``)."""
+    now = int(time.time())
+    lines: list[str] = []
+    _ctx_header(lines, task, conn, body_cap=body_cap)
+    ended = [r for r in runs if r.ended_at is not None]
+    if ended:
+        last = ended[-1]
+        lines.append(f"## Latest attempt (#{len(ended)}): {last.outcome or last.status} "
+                     f"({last.profile or '(unknown)'}, {_ctx_stamp(last.started_at, now)})")
+        handoff = next((r for r in reversed(ended) if (r.summary or "").strip()), None)
+        if handoff is not None:
+            if handoff is not last:
+                lines.append(f"Latest handoff, from attempt {ended.index(handoff) + 1} ({handoff.outcome}):")
+            lines.append(_ctx_cap(handoff.summary, _SUM_FIELD_BYTES))
+            if handoff.metadata:
+                lines.append(f"_metadata_: `{_ctx_cap(json.dumps(handoff.metadata, ensure_ascii=False, sort_keys=True), _SUM_META_BYTES)}`")
+        if (last.error or "").strip():
+            lines.append(f"_error_: {_ctx_cap(last.error, _SUM_FIELD_BYTES)}")
+        lines.append("")
+    elif (task.result or "").strip():
+        lines.append("## Result")
+        lines.append(_ctx_cap(task.result, _SUM_FIELD_BYTES))
+        lines.append("")
+    _ctx_comments(lines, comments, now, cap=_SUM_COMMENTS, body_cap=_SUM_COMMENT_BYTES)
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _ctx_principles(lines: list[str], task: Task) -> None:
