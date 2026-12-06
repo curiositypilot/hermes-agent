@@ -59,6 +59,7 @@ class TestOverrides:
             "max_bytes": 100_000,
             "max_lines": 5000,
             "max_line_length": 4096,
+            "worker_max_bytes": 0,
         }
 
 
