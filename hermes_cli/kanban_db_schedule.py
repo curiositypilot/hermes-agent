@@ -26,12 +26,13 @@ resets. They wake in ``start`` mode whatever their ``then``.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 VALID_SCHEDULE_THEN = ("start", "ask")
 DEFAULT_SCHEDULE_THEN = "ask"
@@ -327,3 +328,25 @@ def wake_quota_parks(
             if status:
                 woke.append((s.task_id, status))
     return woke
+
+
+def tick_wake_scheduled(conn: sqlite3.Connection, *, dry_run: bool) -> list[tuple[str, str]]:
+    """Dispatcher-tick dated-schedule wake pass; a failure is logged, never costs the tick."""
+    try:
+        return wake_due_scheduled(conn, dry_run=dry_run)
+    except (sqlite3.Error, ValueError):  # board busy/locked or a malformed schedule: next tick retries
+        logging.getLogger(__name__).exception("kanban dispatcher: scheduled wake pass failed")
+        return []
+
+
+def tick_wake_quota_parks(conn: sqlite3.Connection, routing: Any, *, dry_run: bool) -> list[tuple[str, str]]:
+    """In Anthropic quota mode ``open`` (``routing.spend_down()``), start cards parked for quota
+    (:func:`wake_quota_parks`). *routing* is the tick's ``RoutingContext`` or None. A failure is
+    logged, never costs the tick."""
+    if routing is None or not routing.spend_down():
+        return []
+    try:
+        return wake_quota_parks(conn, resets_at=routing.quota_mode().resets_at, now=routing.now, dry_run=dry_run)
+    except (sqlite3.Error, OSError, ValueError):  # board busy, quota state unreadable: next tick retries
+        logging.getLogger(__name__).exception("kanban dispatcher: quota park wake failed")
+        return []

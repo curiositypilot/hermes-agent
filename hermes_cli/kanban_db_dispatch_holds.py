@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 _HOLD_STREAK_NOISE = frozenset({
     "commented", "heartbeat", "linked", "unlinked", "attached", "edited",
     "terminal_worker_reaped",
+    # Origin push bookkeeping (stall detector, notifier): a stall must not end the hold it reports.
+    "origin_stalled", "origin_woken",
 })
 
 

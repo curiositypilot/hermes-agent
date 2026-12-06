@@ -1337,13 +1337,27 @@ Subscriptions created from inside the chat (`/kanban create`, `kanban_create`) r
 
 ### Delivery modes
 
-`--delivery-mode` controls **how** the notifier reacts to a terminal event. Every subscription is in one of three modes (`notify` is the default and the original behavior):
+`--delivery-mode` controls **how** the notifier reacts to a terminal event. Every subscription is in one of five modes (`notify` is the default and the original behavior):
 
 | Mode | Passive message | Wakes the agent | Use it when |
 |------|-----------------|-----------------|-------------|
 | `notify` | yes | no | You just want a heads-up message in the chat (default). |
 | `notify+wake` | yes | yes | You also want the destination agent to take a real turn — read the board context and reply in its own voice. Chat-originated auto-subscribes use this. |
 | `wake` | no | yes | You only want the agent to act on the event, with no separate ping. |
+| `origin` | no | batched | Written automatically by `hermes kanban create` run from a gateway chat turn (see [Origin push](#origin-push)). |
+| `origin_fail` | no | on failure only | Inherited by children of an `origin` card. |
+
+### Origin push
+
+When an agent runs `hermes kanban create` from inside a gateway chat turn (its terminal inherits the turn's `HERMES_SESSION_*`), the card records that chat as its origin: `session_id` is stamped and one `origin` subscription is written, grouped into a batch by the chat message that started it (or the session key plus a 10-minute bucket). Cron runs, dispatched workers and plain CLI runs write nothing. The notifier never sends the per-card ping for these; it wakes the origin chat:
+
+- once when every card of the batch is done (the wake lists each card's first handoff line);
+- with a progress update when a batch card completes, the batch has been open at least `progress_min_open_minutes` and the last wake was at least `progress_interval_minutes` ago;
+- at once on `gave_up`, `block_loop_detected`, `blocked` or `origin_stalled` of a batch card or an `origin_fail` child, at most once per card and kind per 24 hours. `crashed` and `timed_out` stay silent: the dispatcher retries them.
+
+The dispatcher tick writes `origin_stalled` once per stall episode of an `origin` card: when it sits `ready` and unclaimed for `stall_ready_minutes` (also inside a quota hold; the wake names the hold), or a run is `stall_running_minutes` old with no comment, noted heartbeat, review request or child card for `stall_quiet_minutes`. Bare heartbeats are automatic and never count as progress. Stalls of one batch noticed in the same tick share one wake. After every accepted origin wake, each card it covered gets an `origin_woken` event (`reason`, `event_ids`, `batch`).
+
+The woken agent writes the user one or two plain lines, or replies `[SILENT]` when there is nothing new. Configure under `kanban.origin_push` (`enabled`, `progress_min_open_minutes`, `progress_interval_minutes`, `stall_ready_minutes`, `stall_running_minutes`, `stall_quiet_minutes`); it is independent of `auto_subscribe_on_create`.
 
 For `notify+wake`, delivery completes only once the wake is admitted to the adapter's turn queue as well as the passive ping being sent. Missing handlers, rejected routes, and full queues are retried on later notifier ticks without expiring the subscription. Sent pings are checkpointed separately in SQLite, so a rejected wake does not repeat an already checkpointed ping. `notify` remains passive and never starts a turn. Admission is not a guarantee of model execution or a successful reply; normal turn gates still apply. This is not exactly-once delivery: a process crash between a send and its checkpoint can repeat the ping, and the existing claim-before-delivery cursor is not a crash-recoverable queue.
 

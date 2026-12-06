@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_origin import ORIGIN_MODES, OriginPlanner, origin_settings
 from gateway.wake import session_owned_by_profile
 
 
@@ -44,7 +45,8 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+# ``origin_stalled`` (stall detector) is claimed by every sub but only origin-mode subs act on it.
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "origin_stalled")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
@@ -248,6 +250,17 @@ class _Collector:
         # and again at delivery, rewinding if the route or adapter changed.
         self.active_platforms = _platform_names(runner.adapters).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
+        self._origin_settings = None
+        self._origin_planner: Optional[OriginPlanner] = None
+
+    def _plan_origin(self, conn: Any, sub: dict, task: Any, events: list) -> Any:
+        """Origin-push decision for an origin/origin_fail sub (``kanban.origin_push``, read once a tick)."""
+        if self._origin_settings is None:
+            from gateway.warning_notifications import effective_user_config
+            self._origin_settings = origin_settings(effective_user_config())
+        if self._origin_planner is None or self._origin_planner.conn is not conn:
+            self._origin_planner = OriginPlanner(self.kb, conn, self._origin_settings)
+        return self._origin_planner.plan(sub, task, events)
 
     def collect(self) -> list[dict]:
         if not self.active_platforms:
@@ -320,7 +333,24 @@ class _Collector:
         task = self.kb.get_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        claimed = {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
+        if sub.get("delivery_mode") in ORIGIN_MODES:
+            try:
+                claimed["origin"] = self._plan_origin(conn, sub, task, events)
+            except BaseException:
+                # Undo the claim so the next tick re-plans instead of losing the events; the
+                # caller's per-subscription handler keeps the rest of the tick going.
+                logger.warning("kanban notifier: origin plan for %s failed", sub["task_id"], exc_info=True)
+                _kbn().rewind_notify_cursor(
+                    conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "", claimed_cursor=cursor, old_cursor=old_cursor)
+                raise
+            lead = self._origin_planner.absorbed_into
+            if lead is not None:
+                # Its stall line rides on the batch's wake: delivered, or rewound, with that wake.
+                lead.riders.append(claimed)
+                return None
+        return claimed
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -518,8 +548,10 @@ class _KanbanNotification:
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
+        # Origin modes never ping and wake only on the planner's decision (``d["origin"]``).
+        self.origin_mode = mode in ORIGIN_MODES
         self.wake_agent = mode in ("notify+wake", "wake")
-        self.send_passive = mode != "wake"
+        self.send_passive = mode not in ("wake", *ORIGIN_MODES)
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
         self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
@@ -531,9 +563,11 @@ class _KanbanNotification:
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
     async def rewind(self) -> None:
-        await _to_thread_process_service(
-            self.runner._kanban_rewind, self.sub, self.d["cursor"], self.d.get("old_cursor", 0), self.board_slug,
-        )
+        plan = self.d.get("origin")
+        for claim in [self.d, *(plan.riders if plan is not None else ())]:
+            await _to_thread_process_service(
+                self.runner._kanban_rewind, claim["sub"], claim["cursor"], claim.get("old_cursor", 0), claim.get("board"),
+            )
 
     async def advance(self) -> None:
         await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)
@@ -750,14 +784,15 @@ class _KanbanNotification:
                     "on wake self-post instead", self.platform_str, self.task_id,
                 )
                 continue
-            if not self.send_passive:
+            if not self.send_passive and not self.origin_mode:
                 # Wake-only: the wake path is the sole delivery and resolves the counter.
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
                 # A card owns it (cron.failure_route) or the ping went out; both settle the cursor.
-                if not (await self._card_owns_event(ev) or await self._send_event(ev, msg)):
+                # Origin subs never ping, but ``gave_up`` still goes to the failure route first.
+                if not (await self._card_owns_event(ev) or (self.send_passive and await self._send_event(ev, msg))):
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
@@ -791,7 +826,6 @@ class _KanbanNotification:
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
-
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
         async with self._owner_scope():
@@ -806,7 +840,7 @@ class _KanbanNotification:
                 [ev for ev in original_events if not diagnostic_event(ev)],
             ])
             wake_payloads = []
-            for events in wake_groups:
+            for events in ([] if self.origin_mode else wake_groups):
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
@@ -817,6 +851,8 @@ class _KanbanNotification:
                 if self.wake_kinds:
                     wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
+            if self.origin_mode:
+                wake_payloads = self._origin_payloads()
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
 
@@ -838,7 +874,12 @@ class _KanbanNotification:
                     _wk_err,
                 )
                 return
+        if self.origin_mode:
+            await self._record_origin()
 
+        await self._settle(is_push)
+
+    async def _settle(self, is_push: bool) -> None:
         # Delivery complete: advance the cursor (the dedup mechanism).
         await self.advance()
         if not is_push:
@@ -846,3 +887,27 @@ class _KanbanNotification:
         # Unsubscribe only on archive; ``done`` is reversible.
         if self.task and self.task.status == "archived":
             await self.unsub()
+
+    def _origin_payloads(self) -> list:
+        """The planner's wake for an origin sub as a wake payload (no passive ping ever)."""
+        plan = self.d.get("origin")
+        if plan is None:
+            return []
+        task = self.task
+        self.session_key = ((getattr(task, "session_id", None) or "") if self.is_push_adapter
+                            else (self.sub["chat_id"] or getattr(task, "session_id", None) or ""))
+        # Status the user asked for: never muted as a diagnostic.
+        return [(plan.text, False, set(plan.kinds))]
+
+    async def _record_origin(self) -> None:
+        """After an accepted wake: stamp the batch/failure wake times the planner decided, then
+        write ``origin_woken`` on every card the wake covered."""
+        plan = self.d.get("origin")
+        if plan is None:
+            return
+        for ref, patch in plan.records:
+            await _to_thread_process_service(partial(
+                self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))
+        for ref, payload in plan.covered.values():
+            await _to_thread_process_service(partial(
+                self.runner._kanban_sub_op, self.board_slug, "record_origin_woken", ref, payload=payload))
