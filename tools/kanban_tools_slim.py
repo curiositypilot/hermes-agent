@@ -56,8 +56,8 @@ TEXT: dict[str, tuple[str, dict[str, str]]] = {
         },
     ),
     "kanban_request_review": (
-        "Move a finished, self-verified task to the review column and notify the subscriber. Not a "
-        "block: review cycles never count toward unblock-loop escalation.",
+        "Move a finished, self-verified task to review and notify the subscriber. Not a block: review "
+        "cycles never count toward unblock-loop escalation.",
         {
             "summary": "What was done and how it was verified, in one or two sentences, for the reviewer.",
             "metadata": "Handoff facts for the reviewer (changed_files, tests_run, commit, decisions).",

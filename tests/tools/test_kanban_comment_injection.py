@@ -6,7 +6,8 @@ via the agent's OUT-OF-BAND steer channel — so a user can talk to a running
 task without the block→comment→unblock dance or a restart.
 
 Verifies: no-op off a worker, watermark seeding (history isn't re-injected),
-new comments steer, own-authored comments are skipped, and notes stop once the
+new comments steer, comments this worker wrote are skipped while same-profile
+comments from other writers are delivered, and notes stop once the
 worker's own run has ended (its handoff gave the card to the next owner).
 """
 
@@ -51,6 +52,7 @@ def worker_home(tmp_path, monkeypatch):
     kb._INITIALIZED_PATHS.clear()
     # Reset module-level poll state so tests don't leak into each other.
     kt._comment_watermark.clear()
+    kt._own_comment_ids.clear()
     kt._comment_poll_last_attempt = 0.0
     return home
 
@@ -115,15 +117,41 @@ def test_skips_own_authored_comments(worker_home, monkeypatch):
     _unthrottle()
     kt.inject_new_comments_from_env(agent)  # seed
 
-    conn = kbc.connect()
-    try:
-        kb.add_comment(conn, tid, author="worker-bot", body="i did a thing")
-    finally:
-        conn.close()
+    kt._handle_comment({"task_id": tid, "body": "i did a thing"})
 
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False
     assert agent.steers == []
+
+
+def test_same_profile_comment_from_another_writer_is_injected(worker_home, monkeypatch):
+    """Incident t_acc5c920: the orchestrator (profile ``default``) posted a guard on a
+    running ``default`` worker's card; the author-name filter dropped it while the later
+    postflight comment got through. Both must reach the worker, guard first."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="replay t_acc5c920")
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    agent = FakeAgent()
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is False  # seed
+
+    guard = ("guard from the parent card: never edit hermes-agent core; "
+             "file an intake instead")
+    _comment(tid, "default", guard)
+    _comment(tid, "postflight_gate", "postflight: pass=20 warn=1 fail=0")
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is True
+    assert len(agent.steers) == 1
+    note = agent.steers[0]
+    assert "never edit hermes-agent core" in note and "postflight: pass=20" in note
+    assert note.index("never edit hermes-agent core") < note.index("postflight: pass=20")
 
 
 def test_delegated_child_in_worker_process_neither_receives_nor_consumes_notes(worker_home, monkeypatch):
@@ -162,10 +190,9 @@ def test_delegated_child_in_worker_process_neither_receives_nor_consumes_notes(w
 
 
 def test_skips_own_authored_comments_without_env_profile(worker_home, monkeypatch):
-    """Own comments are skipped even when ``HERMES_PROFILE`` is absent: the
-    injection filter resolves the worker's identity the same way the persisted
-    write side does (env → ``HERMES_HOME``-derived active profile), so a worker's
-    own notes can never steer its live turn as fake operator messages."""
+    """Own comments are skipped even when ``HERMES_PROFILE`` is absent: the skip keys
+    on the comment ids this process wrote, not on a resolved profile name, so a
+    worker's own notes can never steer its live turn as fake operator messages."""
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="identity echo guard")
@@ -180,14 +207,7 @@ def test_skips_own_authored_comments_without_env_profile(worker_home, monkeypatc
     _unthrottle()
     kt.inject_new_comments_from_env(agent)  # seed
 
-    identity = kt._persisted_identity()
-    assert identity != "worker"  # resolved from HERMES_HOME, not the generic label
-
-    conn = kbc.connect()
-    try:
-        kb.add_comment(conn, tid, author=identity, body="note to self")
-    finally:
-        conn.close()
+    kt._handle_comment({"task_id": tid, "body": "note to self"})
 
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False

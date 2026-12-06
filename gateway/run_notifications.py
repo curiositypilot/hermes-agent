@@ -1335,10 +1335,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     def _format_coalesced_process_completions(entries: list[tuple[str, dict, asyncio.Future]]) -> str:
         """Build one bounded synthetic event from several redacted completions."""
         from gateway.run import _redact_gateway_user_facing_secrets
+        from tools.process_registry_notifications import RELAY_NOTE
         lines = [
             f"[IMPORTANT: {len(entries)} background processes completed for this session.",
             "Treat these results as one completion batch and send at most one "
-            "consolidated user-facing response.",
+            "consolidated user-facing response. " + RELAY_NOTE,
         ]
         shown = entries[:10]
         for _text, evt, _future in shown:
@@ -1632,6 +1633,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         await asyncio.sleep(3)  # let platforms finish connecting
         from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
         from tools.process_registry import process_registry as _pr
+        from gateway.completion_fold import hold_for_siblings
         last_orphan_sweep = None
         while self._running:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
@@ -1662,7 +1664,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._enrich_async_delegation_routing(evt)
                     groups.setdefault(self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS), []).append(evt)
                 for group in groups.values():
-                    if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
+                    # Held while siblings still run: one relay per burst, not one per unit.
+                    if (any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group)
+                            or hold_for_siblings(group)):
                         for evt in group:
                             _pr.completion_queue.put(evt)
                         continue

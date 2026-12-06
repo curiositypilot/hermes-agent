@@ -27,6 +27,7 @@ from gateway.display_config import resolve_display_setting
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
+from gateway.response_filters import is_machinery_display_kind
 from gateway.turn_context import TurnContext
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -256,7 +257,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # A loaded ``hold_stream`` transform rewrites this session's reply before the user may see it:
         # no drafts, edits, native stream or commentary bubbles; the rewrite goes out as one plain
         # final while the typing indicator runs (the agent also withholds every delta).
-        held = stream_held()
+        # A self-injected relay turn (background result, process notice) on a chat platform sends its
+        # final only: nobody is waiting on it live, and its commentary ("Verify visually before
+        # sending.") would land as extra messages around the result (attention audit 2026-11:
+        # 5 of 9 relay bursts). The local viewer keeps its live stream.
+        held = stream_held() or (is_machinery_display_kind(getattr(ctx, "persist_user_display_kind", None))
+                                 and getattr(ctx.source, "platform", None) != Platform.LOCAL)
         want_stream_deltas = not held and not ctx.scheduled_heartbeat and scfg.enabled_for(plat_streaming)
         # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a

@@ -23,7 +23,10 @@ if TYPE_CHECKING:
 
 # Notifier reaction to a terminal event: "notify" = passive adapter.send only
 # (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
-_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
+# "origin" = the chat that created the card (CLI create from a chat turn): batch status
+# wakes only, never a passive ping; "origin_fail" = inherited by an origin card's children:
+# wakes only on failure kinds (gateway/kanban_watchers_origin.py owns both policies).
+_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake", "origin", "origin_fail")
 
 _SCALAR_TYPES = (str, int, float, bool)
 
@@ -416,6 +419,36 @@ def record_notify_ping(
             + _SUB_KEY_WHERE,
             (int(event_id), *_sub_key(task_id, platform, chat_id, thread_id)),
         )
+
+
+def merge_notify_delivery_metadata(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str,
+    thread_id: Optional[str] = None, patch: Mapping[str, Any],
+) -> None:
+    """Merge scalar *patch* keys into one subscription's delivery metadata (origin-push
+    wake bookkeeping); a missing row is a no-op."""
+    key = _sub_key(task_id, platform, chat_id, thread_id)
+    with _kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT delivery_metadata FROM kanban_notify_subs " + _SUB_KEY_WHERE, key,
+        ).fetchone()
+        if row is None:
+            return
+        merged = {**_decode_notify_delivery_metadata(row["delivery_metadata"]), **dict(patch)}
+        conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_metadata = ? " + _SUB_KEY_WHERE,
+            (_encode_notify_delivery_metadata(merged), *key),
+        )
+
+
+def record_origin_woken(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str,
+    thread_id: Optional[str] = None, payload: Mapping[str, Any],
+) -> None:
+    """Append ``origin_woken`` to *task_id* after an origin wake covering it was accepted.
+    The sub key arguments match the notifier's sub-op calling shape; only *task_id* is used."""
+    with _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, "origin_woken", dict(payload))
 
 
 def rewind_notify_cursor(

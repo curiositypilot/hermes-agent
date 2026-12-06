@@ -176,7 +176,7 @@ def test_first_turn_recall_bounds_its_call_timeout(make_first_turn):
     p = make_first_turn(recall_kanban_first_turn=True, recall_kanban_recall_timeout_s=4)
     seen = []
     p._run_sync = lambda coro: None
-    p._do_recall = lambda q, *_: (seen.append(getattr(p._call_timeout, "value", None)), ("x", 1))[1]
+    p._do_recall = lambda q, *_, **_kw: (seen.append(getattr(p._call_timeout, "value", None)), ("x", 1))[1]
     p.prefetch("turn 1")
     assert seen == [4]
     assert p._call_timeout.value is None
@@ -232,7 +232,7 @@ def test_burst_replay_serializes(make_first_turn, tmp_path, first_turn):
         cfg["recall_kanban_first_turn"] = True
     intervals, lock = [], threading.Lock()
 
-    def fake_recall(query, *_):
+    def fake_recall(query, *_, **_kw):
         start = time.monotonic()
         time.sleep(0.3)
         with lock:
@@ -268,3 +268,25 @@ def test_kanban_prefetch_timeout_override(monkeypatch):
     assert _external_prefetch_timeout(cfg) == 30
     assert _external_prefetch_timeout({**cfg, "kanban_external_prefetch_timeout_seconds": 0}) == 8
     assert _external_prefetch_timeout({"external_prefetch_timeout_seconds": 8}) == 8
+
+
+# -- recall_kanban_max_tokens (t_3709ebba) -----------------------------------------
+def _capture_max_tokens(p):
+    sent = []
+
+    def arecall(**kw):
+        sent.append(kw["max_tokens"])
+        return SimpleNamespace(results=[SimpleNamespace(text="fact", mentioned_at=None)])
+    p._run_hindsight_operation = lambda fn, **_kw: fn(SimpleNamespace(arecall=arecall))
+    return sent
+
+
+@pytest.mark.parametrize("cap,expected", [(700, 700), ("", 2048), (0, 2048)])
+def test_kanban_max_tokens_caps_only_first_turn(make_first_turn, cap, expected):
+    p = make_first_turn(recall_kanban_first_turn=True, recall_sync=True,
+                        recall_max_tokens=2048, recall_kanban_max_tokens=cap)
+    sent = _capture_max_tokens(p)
+    assert "fact" in p.prefetch("work kanban task t_first_turn")
+    p._do_recall("chat query")  # every other recall keeps recall_max_tokens
+    p._recall("tool query")
+    assert sent == [expected, 2048, 2048]

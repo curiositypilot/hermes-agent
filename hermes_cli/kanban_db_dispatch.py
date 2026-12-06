@@ -33,6 +33,8 @@ from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_db_dispatch_argv import _absolute_hermes_path, _is_windows_batch_shim, _module_hermes_argv
 from hermes_cli.kanban_db_dispatch_holds import _record_respawn_guard, _record_routing_hold
+from hermes_cli.kanban_db_origin_stall import tick_origin_stalls
+from hermes_cli.kanban_db_schedule import tick_wake_quota_parks, tick_wake_scheduled
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -167,6 +169,8 @@ class DispatchResult:
     """``(task_id, new_status)`` for dated ``scheduled`` cards woken this tick
     (``kanban_db_schedule``): ``ready``/``todo`` for then=start, ``blocked`` for
     then=ask. On a dry run: what WOULD wake (nothing written)."""
+    origin_stalled: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, "ready"|"running")`` chat-started cards that got an ``origin_stalled`` event."""
     memory_pressure: Optional[str] = None
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
@@ -2335,35 +2339,8 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.woke_scheduled = _wake_scheduled(conn, dry_run=dry_run)
+    result.woke_scheduled = tick_wake_scheduled(conn, dry_run=dry_run)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
-
-
-def _wake_scheduled(conn: sqlite3.Connection, *, dry_run: bool) -> list[tuple[str, str]]:
-    """Dated-schedule wake pass; a failure is logged, never costs the tick."""
-    try:
-        from hermes_cli.kanban_db_schedule import wake_due_scheduled
-        return wake_due_scheduled(conn, dry_run=dry_run)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).exception("kanban dispatcher: scheduled wake pass failed")
-        return []
-
-
-def _wake_quota_parks(
-    conn: sqlite3.Connection, routing: Optional[_kbr.RoutingContext], *, dry_run: bool,
-) -> list[tuple[str, str]]:
-    """In Anthropic quota mode ``open``, start cards parked for quota (see
-    ``kanban_db_schedule.wake_quota_parks``). A failure is logged, never costs the tick."""
-    if routing is None or not routing.spend_down():
-        return []
-    try:
-        from hermes_cli.kanban_db_schedule import wake_quota_parks
-        return wake_quota_parks(conn, resets_at=routing.quota_mode().resets_at, now=routing.now, dry_run=dry_run)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).exception("kanban dispatcher: quota park wake failed")
-        return []
 
 
 def _tick_spawn_budget(
@@ -2529,6 +2506,8 @@ def _dispatch_once_locked(
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
         dry_run=dry_run,
     )
+    # Before the may_spawn return: a full board is exactly when chat cards stall.
+    result.origin_stalled = tick_origin_stalls(conn, dry_run=dry_run)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
@@ -2537,7 +2516,7 @@ def _dispatch_once_locked(
 
     routing = _routing_context(conn)
     # Quota mode open (spend-down): start quota-parked cards before the ready lane is read.
-    result.woke_scheduled.extend(_wake_quota_parks(conn, routing, dry_run=dry_run))
+    result.woke_scheduled.extend(tick_wake_quota_parks(conn, routing, dry_run=dry_run))
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.

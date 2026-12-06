@@ -17,6 +17,7 @@ import time
 
 from agent.thread_scoped_output import thread_scoped_silence
 from tools.registry import tool_error
+from tools.tool_output_limits import sandbox_rpc_scope
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -102,7 +103,7 @@ def _handle_rpc_request(request: dict, *, allowed_tools: frozenset, tool_call_co
             tool_args.pop(param, None)
     # Silence handler status prints so they don't leak into the CLI spinner.
     try:
-        with thread_scoped_silence():
+        with thread_scoped_silence(), sandbox_rpc_scope():
             result = dispatch(tool_name, tool_args)
     except Exception as exc:
         logger.error("Tool call failed in %s: %s", where, exc, exc_info=True)

@@ -377,6 +377,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    from hermes_cli.kanban_origin import cli_origin, subscribe_origin
+    # Run from a gateway chat's terminal: record the chat as the card's origin so the
+    # notifier can push batch status back to it (cron, workers and plain CLI get None).
+    origin = cli_origin()
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -399,7 +403,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             scheduled_until=getattr(args, "until", None),
             scheduled_then=getattr(args, "then", None),
             allow_shared=bool(getattr(args, "allow_shared", False)),
+            session_id=origin["session_id"] if origin else None,
         )
+        if origin:
+            subscribe_origin(conn, task_id, origin)
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))

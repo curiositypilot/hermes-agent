@@ -699,11 +699,16 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+# (task_id, comment_id) of every comment this process wrote via ``kanban_comment``. The
+# profile name cannot mark "mine": the orchestrator cron, other workers and the user's CLI
+# share it, and an author filter dropped their mid-run notes (t_601c5b54).
+_own_comment_ids: set[tuple[str, int]] = set()
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
-    steer was injected; never raises. Own comments (``_persisted_identity``) are skipped.
+    steer was injected; never raises. Comments this process wrote (``_own_comment_ids``)
+    are skipped; same-profile comments from other writers are delivered.
     Notes are injected only while this worker's run is open; after a handoff they belong
     to the next owner (a refused handoff leaves the run open, so its receipt still lands)."""
     global _comment_poll_last_attempt
@@ -734,11 +739,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     _comment_watermark[tid] = max(c.id for c in rows)
     if run_ended:
         return False
-    # Same resolution the write side used, so a worker skips its OWN comments even
-    # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
-    # re-enter the live turn as fake operator steering).
-    own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
+    # Skip only comments this process wrote (echoes would re-enter the live turn as fake
+    # operator steering). Matching by id, not author: the author is the profile name,
+    # shared with the orchestrator and the user's CLI, whose notes must get through.
+    fresh = [c for c in rows if (tid, c.id) not in _own_comment_ids and (c.body or "").strip()]
     if not fresh:
         return False
     lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
@@ -1157,6 +1161,7 @@ def _handle_comment(args: dict, **kw) -> str:
     author = _persisted_identity()
     with _board(args.get("board")) as (kb, conn):
         cid = kb.add_comment(conn, tid, author=author, body=str(body))
+        _own_comment_ids.add((tid, int(cid)))
         # A done/archived card never spawns again, so a hand-off comment there is
         # read by nobody. Warn, never refuse: record-only notes on done cards are legit.
         status = kb.get_task(conn, tid).status
@@ -1268,24 +1273,6 @@ def _handle_attachments(args: dict, **kw) -> str:
                 _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
 
 
-def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
-    """Return a session id only when it is present in this profile's state.db."""
-    if not session_id:
-        return None
-    try:
-        from hermes_state import SessionDB
-        from hermes_constants import get_hermes_home
-
-        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:  # state.db may not exist for a CLI/dashboard invocation
-        logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
-        return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    finally:
-        state.close()
-
-
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1311,6 +1298,7 @@ def _handle_create(args: dict, **kw) -> str:
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
+        from hermes_cli.kanban_origin import persisted_session_id as _persisted_session_id
         from tools.async_delegation import _current_origin_session_id
         self_tid = (os.environ.get("HERMES_KANBAN_TASK")
                     if _is_dispatcher_owned_worker() else None)
@@ -1352,78 +1340,6 @@ def _handle_create(args: dict, **kw) -> str:
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
 
 
-def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
-    """Re-resolve a TUI session key at subscribe time: the inherited ``HERMES_SESSION_KEY``
-    can name a session already superseded by a compaction fork, and a subscription bound to
-    the dead key silently drops every later completion notification (#110068). Maps the key
-    to its continuation tip via the session store's lineage walk. Best-effort, fail-open:
-    any error (or an unresolvable key) returns *session_key* unchanged."""
-    db_path = None
-    if profile and profile != "default":
-        try:
-            from pathlib import Path
-            from hermes_cli.profiles import get_profile_dir, profile_exists
-            if profile_exists(profile):
-                db_path = Path(get_profile_dir(profile)) / "state.db"
-        except Exception:
-            db_path = None
-    try:
-        from hermes_state_registry import acquire, release_or_close
-        db = acquire(db_path)
-        try:
-            return db.resolve_resume_session_id(session_key) or session_key
-        finally:
-            release_or_close(db)
-    except Exception:
-        return session_key
-
-
-def _resolve_notify_target() -> Optional[dict[str, Any]]:
-    """``kanban_db.add_notify_sub`` kwargs for the calling session, or None (CLI/cron/tests).
-    Gateway sessions: ``HERMES_SESSION_PLATFORM``/``CHAT_ID`` ContextVars. TUI/desktop:
-    those are cleared but the subprocess inherits ``HERMES_SESSION_KEY`` -> ``platform="tui"``
-    for the TUI poller. ``HERMES_SESSION_ID`` is deliberately NOT a fallback: it is set for
-    every CLI/ACP invocation and would auto-subscribe every CLI run."""
-    from gateway.session_context import get_session_env as env
-    platform, chat_id = env("HERMES_SESSION_PLATFORM", ""), env("HERMES_SESSION_CHAT_ID", "")
-    if not platform or not chat_id:
-        session_key = env("HERMES_SESSION_KEY", "") or os.environ.get("HERMES_SESSION_KEY", "")
-        if not session_key:
-            return None
-        platform, chat_id = "tui", session_key
-    chat_type = env("HERMES_SESSION_CHAT_TYPE", "") or None
-    thread_id = env("HERMES_SESSION_THREAD_ID", "") or None
-    message_id = env("HERMES_SESSION_MESSAGE_ID", "") or ""
-    notifier_profile = env("HERMES_SESSION_PROFILE", "")
-    if not notifier_profile:
-        from hermes_cli.profiles import current_profile_name
-        notifier_profile = current_profile_name("default")
-    if platform == "tui":
-        # The inherited key can be stale after a compaction fork (#110068): bind the
-        # subscription to the live continuation tip, not the key the process started with.
-        chat_id = _live_tui_session_key(chat_id, notifier_profile)
-    delivery_metadata: dict[str, Any] = {
-        k: v for k, v in (
-            ("thread_id", thread_id), ("chat_type", chat_type),
-            ("scope_id", env("HERMES_SESSION_SCOPE_ID", "")),
-            ("parent_chat_id", env("HERMES_SESSION_PARENT_CHAT_ID", "")),
-        ) if v}
-    if (platform.lower() == "telegram" and thread_id
-            and (chat_type or "").lower() in {"dm", "direct", "private"}):
-        delivery_metadata["telegram_dm_topic_reply_fallback"] = True
-        if str(thread_id) not in {"", "1"}:
-            delivery_metadata["direct_messages_topic_id"] = str(thread_id)
-        if message_id:
-            delivery_metadata["telegram_reply_to_message_id"] = str(message_id)
-    return dict(
-        platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
-        user_id=env("HERMES_SESSION_USER_ID", "") or None,
-        user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
-        notifier_profile=notifier_profile,
-        delivery_mode="notify+wake" if platform != "tui" else None,
-        delivery_metadata=delivery_metadata or None)
-
-
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1436,7 +1352,8 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         pass  # unreadable config keeps the user-friendly default (True)
     target = None
     try:
-        target = _resolve_notify_target()
+        from hermes_cli.kanban_origin import resolve_notify_target
+        target = resolve_notify_target()
         if target is None:
             return False  # CLI / cron / test — no persistent channel
         from hermes_cli import kanban_db_notify as _kbn
