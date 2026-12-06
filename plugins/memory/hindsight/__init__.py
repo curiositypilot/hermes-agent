@@ -58,7 +58,7 @@ from .settings import (
     _normalize_observation_scopes, _normalize_project_aliases, _normalize_retain_contexts,
     _normalize_retain_tags, _normalize_skip_sources, _observation_scope_tag_groups, _parse_bool_setting,
     _parse_int_setting,
-    _parse_score_floor, _reranker_score, _resolve_bank_id_template,
+    _apply_relative_floor, _parse_score_floor, _resolve_bank_id_template,
     _DATED_RECALL_HEADER, _format_recall_lines, _format_tool_recall,
 )
 
@@ -714,6 +714,7 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "prefetch_retain_drain_timeout", "description": "Max seconds the background prefetch waits for the retain to become recall-visible (queue drain + server-side completion) before recalling anyway", "default": 10.0},
             {"key": "retain_context", "description": "Context label for retained memories", "default": "conversation between Hermes Agent and the User"},
             {"key": "recall_max_tokens", "description": "Maximum tokens for recall results", "default": 4096},
+            {"key": "recall_kanban_max_tokens", "description": "Maximum tokens for the Kanban first-turn recall only (recall_kanban_first_turn), so a worker's one recall stays small while chat keeps recall_max_tokens. Blank or 0 uses recall_max_tokens", "default": ""},
             {"key": "recall_max_input_chars", "description": "Maximum input query length for auto-recall", "default": 800},
             {"key": "recall_prompt_preamble", "description": "Custom preamble for recalled memories in context"},
             {"key": "recall_min_reranker", "description": "Auto-recall relevance floor (0-1): drop results whose normalized reranker score is below it, so an off-topic turn injects nothing. Blank applies no floor. The explicit hindsight_recall tool is not filtered.", "default": ""},
@@ -1193,6 +1194,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._recall_kanban_slot_wait_s = _parse_float_setting(cfg.get("recall_kanban_slot_wait_s"), 20.0)
         self._recall_kanban_recall_timeout_s = _parse_float_setting(
             cfg.get("recall_kanban_recall_timeout_s"), 10.0)
+        self._recall_kanban_max_tokens = max(0, _parse_int_setting(cfg.get("recall_kanban_max_tokens"), 0))
         # Tool-call tag hygiene: renamed project slugs, and the bank's project label values
         # (fetched lazily on the first tagged tool call, cached; None = unknown -> no check).
         self._recall_project_aliases = _normalize_project_aliases(cfg.get("recall_project_aliases"))
@@ -1388,19 +1390,20 @@ class HindsightMemoryProvider(MemoryProvider):
             # hung request would otherwise hold the slot for the full API timeout (120 s).
             self._call_timeout.value = self._recall_kanban_recall_timeout_s or None
             try:
-                return self._do_recall(query, "kanban_first")
+                return self._do_recall(query, "kanban_first", max_tokens=self._recall_kanban_max_tokens)
             finally:
                 self._call_timeout.value = None
 
-    def _recall(self, query: str, *, auto: bool = False, overrides: dict | None = None) -> list:
+    def _recall(self, query: str, *, auto: bool = False, overrides: dict | None = None, max_tokens: int = 0) -> list:
         """One recall. *auto* marks the injected auto-recall path, the only one the
         ``recall_min_reranker`` floor applies to: an explicit hindsight_recall is a
         deliberate search whose relevance the model judges itself, and the reranker's
         absolute scores are not calibrated across queries (the tool's opt-in relative
-        floor, ``recall_tool_relative_floor``, runs in ``_tool_recall``)."""
+        floor, ``recall_tool_relative_floor``, runs in ``_tool_recall``). *max_tokens* (0 = the
+        configured ``recall_max_tokens``) is the Kanban first-turn cap."""
         if self._policy_egress_block("recall", log="Recall"):
             return []
-        kwargs: dict = {"bank_id": self._bank_id, "query": query, "budget": self._budget, "max_tokens": self._recall_max_tokens}
+        kwargs: dict = {"bank_id": self._bank_id, "query": query, "budget": self._budget, "max_tokens": max_tokens or self._recall_max_tokens}
         kanban_tags = self._kanban_recall_context()[1] if auto else []
         if kanban_tags:
             kwargs.update(tags=kanban_tags, tags_match=self._recall_kanban_tags_match)
@@ -1423,22 +1426,10 @@ class HindsightMemoryProvider(MemoryProvider):
         resp = self._run_hindsight_operation(lambda client: client.arecall(**kwargs))
         results = resp.results or []
         if auto and self._recall_min_relative_reranker:
-            results = self._apply_relative_floor(results, self._recall_min_relative_reranker)
+            results = _apply_relative_floor(results, self._recall_min_relative_reranker)
         # Fail-open append of the surfaced ids; the nightly dream's age review reads them (recall_log.py).
         log_recalled(results, query)
         return results
-
-    @staticmethod
-    def _apply_relative_floor(results: list, ratio: float) -> list:
-        """Keep results scoring >= ratio x the best reranker score, in server order.
-        Fail-open: no scored result or a non-positive top keeps everything, and an
-        unscored result is always kept."""
-        scored = [s for s in (_reranker_score(r) for r in results) if s is not None]
-        top = max(scored) if scored else None
-        if top is None or top <= 0:
-            return results
-        cut = ratio * top
-        return [r for r in results if (s := _reranker_score(r)) is None or s >= cut]
 
     def _reflect(self, query: str, overrides: dict | None = None) -> str | None:
         if self._policy_egress_block("reflect", log="Prefetch"):  # the reflect tool is refused earlier
@@ -1450,7 +1441,7 @@ class HindsightMemoryProvider(MemoryProvider):
         )
         return resp.text
 
-    def _do_recall(self, query: str, where: str = "auto") -> tuple[str, int]:
+    def _do_recall(self, query: str, where: str = "auto", max_tokens: int = 0) -> tuple[str, int]:
         """One recall/reflect for *query* (background prefetch and ``recall_sync`` paths)
         -> (text, memory count); the count is 0 for reflect (synthesis) and on error.
         *where* labels the block for ``recall_state_lines`` (auto | kanban_first)."""
@@ -1464,7 +1455,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 return self._reflect(query) or "", 0
             logger.debug("Recall: calling recall (bank=%s, query_len=%d, budget=%s)",
                          self._bank_id, len(query), self._budget)
-            results = self._recall(query, auto=True)
+            results = self._recall(query, auto=True, max_tokens=max_tokens)
             logger.debug("Recall: returned %d results", len(results))
             served = [r for r in results if getattr(r, "text", None)]
             text = state_lines.decorate(self._recall_state_lines, where, query, served, lambda marks: (
@@ -1861,7 +1852,7 @@ class HindsightMemoryProvider(MemoryProvider):
         logger.debug("Tool hindsight_recall: %d results", len(results))
         kept = results
         if self._recall_tool_relative_floor and self._recall_min_relative_reranker:
-            kept = self._apply_relative_floor(results, self._recall_min_relative_reranker)
+            kept = _apply_relative_floor(results, self._recall_min_relative_reranker)
         remember_ids(self._recall_ids, kept)
         text = state_lines.decorate(self._recall_state_lines, "tool", query, kept, lambda marks: (
             _format_tool_recall(kept, self._recall_show_dates, len(results) - len(kept), marks)))
