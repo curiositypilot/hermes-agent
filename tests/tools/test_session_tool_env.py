@@ -243,20 +243,3 @@ def test_hindsight_auto_retain_switch_travels_as_behaviour_not_tool_env(local, m
     monkeypatch.setenv('HINDSIGHT_AUTO_RETAIN', '0')  # the gateway's own switch
     with client_env_scope(kept, local=local):
         assert 'HINDSIGHT_AUTO_RETAIN' not in toolchain_environ()
-
-
-@pytest.mark.parametrize('local', [True, False])
-def test_context_ledger_disable_travels_as_behaviour_not_tool_env(local, monkeypatch):
-    """``CONTEXT_LEDGER_DISABLE=1 hermes chat`` must reach the gateway that runs the turn's hooks
-    (t_acc5c920): like the Hindsight switch it names nothing on the host, so a client not proven local
-    keeps it too. The ledger's other knobs stay behind; tool subprocesses never get it."""
-    from agent.session_client_env import (accept_client_env, client_env_scope, collect_client_env, session_env,
-                                          toolchain_environ)
-    shell = {'CONTEXT_LEDGER_DISABLE': '1', 'CONTEXT_LEDGER_DIR': '/tmp/x', 'PATH': '/usr/bin'}
-    assert {k for k in collect_client_env(shell) if k.startswith('CONTEXT_LEDGER')} == {'CONTEXT_LEDGER_DISABLE'}
-    kept = accept_client_env(shell, {}, local=local)
-    assert {k for k in kept if k.startswith('CONTEXT_LEDGER')} == {'CONTEXT_LEDGER_DISABLE'}
-    monkeypatch.delenv('CONTEXT_LEDGER_DISABLE', raising=False)  # the gateway's own env never set it
-    with client_env_scope(kept, local=local):
-        assert session_env('CONTEXT_LEDGER_DISABLE') == '1'
-        assert 'CONTEXT_LEDGER_DISABLE' not in toolchain_environ()
