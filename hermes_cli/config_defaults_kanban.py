@@ -66,6 +66,11 @@ KANBAN_DEFAULTS = {
         # Extra tools deferred only inside a dispatcher-owned worker
         # (tool_search.py effective_defer_tools, gated on owned_kanban_task()); [] turns it off.
         "worker_defer_tools": ["delegate_task", "session_search"],
+        # How a dispatcher-owned worker's tool_search lists its deferred tools: "names" lists
+        # names only and drops the connected-apps sentence (workers call tool_describe by exact
+        # name; descriptions cost ~800 tok per run); "auto" keeps the chat listing (full lines,
+        # degrading to names past the budget). Chat and cron sessions always use "auto".
+        "worker_tool_listing": "names",
         # Skill categories a dispatcher-owned worker sees with descriptions in the skills index
         # (agent/system_prompt.py _skills_prompt, gated on owned_kanban_task()); every other
         # category becomes one names-only line, so each skill stays loadable by name. These are
