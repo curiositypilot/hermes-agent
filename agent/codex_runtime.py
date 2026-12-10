@@ -19,6 +19,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.stream_diag import buffer_connect_exhausted_notice
+from agent.run_budget import run_budget_expired
 from agent.usage_anchor import set_usage_anchor
 
 logger = logging.getLogger(__name__)
@@ -1189,6 +1190,20 @@ def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dic
     return sanitized
 
 
+def _codex_budget_cut_response(budget: Any, final: Any, model: Any) -> Any:
+    """The --run-budget cut of a live Codex stream: the text streamed so far, marked so the length path
+    ends the turn on it. Cut before any output it gets one empty assistant message, as ``mark_cut`` does
+    for Anthropic: an empty ``output`` reads as an invalid response and would be retried past the deadline."""
+    if final is None:
+        final = SimpleNamespace(output=[], output_text="", usage=None, status=None, id=None, model=model,
+                                incomplete_details=None, error=None, service_tier=None)
+    if not any(_event_field(item, "type", "") == "message" for item in (final.output or [])):
+        final.output = [SimpleNamespace(type="message", role="assistant", status="completed",
+                                        content=[SimpleNamespace(type="output_text", text=final.output_text or "")]),
+                        *(final.output or [])]
+    return budget.mark(final)
+
+
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):
     """One streaming Responses API request over raw ``responses.create(stream=True)`` events."""
     import httpx as _httpx
@@ -1212,6 +1227,11 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
     writer_token = {"value": None, "raw_stream": None, "superseded_logged": False}
+    from agent.turn_preflight_gate import StreamBudgetCut  # late: the gate imports the turn modules
+
+    # The --run-budget deadline as seen by the current physical attempt (#127773), rebuilt per attempt.
+    budget = StreamBudgetCut(agent)
+    last_transport_error: BaseException | None = None
 
     def _request_is_current() -> bool:
         return request_token is None or getattr(agent, "_active_codex_stream_request_token", None) is request_token
@@ -1271,7 +1291,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # status "completed"); raise so the watchdog's TimeoutError is seen.
         if not _request_is_current():
             raise TimeoutError("Codex Responses stream request retired before terminal response")
-        return bool(agent._interrupt_requested)
+        return bool(agent._interrupt_requested) or budget.reached()
 
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
         from hermes_cli.providers import is_actual_route
@@ -1393,6 +1413,13 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             raise TimeoutError("Codex Responses stream request retired before retry")
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
+        if attempt > 0 and last_transport_error is not None and run_budget_expired(agent):
+            # Past the deadline no new request starts: a reopened stream would not be cut.
+            logger.info("Codex stream dropped past the run-budget deadline; not retrying. %s",
+                        agent._client_log_context())
+            _log_failure(last_transport_error)
+            raise last_transport_error
+        budget = StreamBudgetCut(agent)
         if attempt > 0 and watchdog_state is not None and watchdog_state.phase_aware:
             # One origin for the whole physical attempt: lifecycle frames may change
             # diagnostics, but cannot restart the first-progress budget.
@@ -1436,12 +1463,15 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 )
                 if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
                     api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
+                last_transport_error = exc
                 continue
             except RuntimeError:
                 # "No terminal response"; Relay may still hold a finalizer-assembled response.
                 if event_stream is not None and event_stream.final_response is not None:
                     return event_stream.final_response
-                raise
+                if not budget.spent:
+                    raise
+                final = None  # cut at the deadline before any output arrived
             except _APIConnectionError as exc:
                 # The SDK wraps every connect/receive failure (``raise APIConnectionError from err``), so the
                 # raw ``transport_errors`` branch above never sees a pre-stream failure. Before the stream
@@ -1453,9 +1483,13 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         "Codex Responses pre-stream connect failed (attempt %s/%s); retrying. %s error=%s",
                         attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                     )
+                    last_transport_error = exc
                     continue
                 _log_failure(exc)
                 raise
+            if budget.spent:
+                # The stream is still live: no finalizer drain, the finally below closes it.
+                return _codex_budget_cut_response(budget, final, model)
             if not agent._interrupt_requested:
                 _drain_for_finalizer(event_stream)
             if final.status in {"incomplete", "failed"}:

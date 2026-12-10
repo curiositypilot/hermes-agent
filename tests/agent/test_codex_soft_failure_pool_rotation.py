@@ -35,6 +35,7 @@ class _Agent:
     _fallback_chain = ()
     _fallback_index = 0
     _credential_pool_revert_id = None
+    run_budget_seconds = None  # no --run-budget; __getattr__ below would hand the backoff a lambda
 
     def __init__(self, pool: CredentialPool) -> None:
         self._credential_pool = pool
