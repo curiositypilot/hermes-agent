@@ -87,13 +87,19 @@ def _rewrite_bare_pytest(command: str, workspace: Path) -> tuple[str, Optional[s
         or argv[1:3] != ["-m", "pytest"]
     ):
         return command, None
+    # Swap only the interpreter token and keep the original remainder: the
+    # shell must still expand ~, globs and $VAR (re-quoting would freeze them).
+    stripped = command.lstrip()
+    remainder = stripped[len(argv[0]):]
+    if not stripped.startswith(argv[0]) or not remainder[:1].isspace():
+        return command, None
     venv_python = _workspace_venv_python(workspace)
     if venv_python:
-        return shlex.join([venv_python, *argv[1:]]), None
+        return shlex.quote(venv_python) + remainder, None
     uv = _resolve_uv()
     if not uv:
         return command, _NO_PYTEST_LAUNCHER
-    return shlex.join([uv, *_UV_PYTEST_ARGS, *argv[1:]]), None
+    return " ".join([shlex.quote(uv), *_UV_PYTEST_ARGS]) + remainder, None
 
 
 def is_test_contract(value: Optional[str]) -> bool:

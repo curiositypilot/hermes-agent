@@ -363,3 +363,48 @@ def test_resolve_test_command_uses_absolute_venv_python(tmp_path):
         path.write_text("")
     expected = str(tmp_path.resolve() / ".venv" / "bin" / "python")
     assert resolve_test_command(tmp_path) == f"{expected} -m pytest -q"
+
+
+def _argv_recorder(path: Path, out: Path) -> Path:
+    return _sh(path, f"printf '%s\\n' \"$@\" > {shlex.quote(str(out))}\nexit 0\n")
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("launcher", ["uv", "venv"])
+def test_rewrite_keeps_shell_expansion_of_tilde_glob_and_var(tmp_path, monkeypatch, launcher):
+    # Re-quoting the arguments froze ~, globs and $VAR: pytest got literal
+    # '~/suite' and exited 4 "no tests ran".
+    home = tmp_path / "home"
+    (home / "suite").mkdir(parents=True)
+    workspace = tmp_path / "ws"
+    for name in ("test_a.py", "test_b.py"):
+        _exe(workspace / "tests" / name, "")
+    argv_out = tmp_path / "argv"
+    bin_dir = tmp_path / "bin"
+    if launcher == "uv":
+        _argv_recorder(bin_dir / "uv", argv_out)
+        prefix = ["run", "--no-project", "--with", "pytest", "python"]
+    else:
+        _argv_recorder(workspace / ".venv" / "bin" / "python", argv_out)
+        prefix = []
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SUITE_DIR", str(home / "suite"))
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract(
+        "test:python3 -m pytest ~/suite tests/test_*.py $SUITE_DIR -q", str(workspace),
+    )
+    assert receipt["ok"] is True, receipt["tail"]
+    assert argv_out.read_text().splitlines() == [
+        *prefix, "-m", "pytest", str(home / "suite"),
+        "tests/test_a.py", "tests/test_b.py", str(home / "suite"), "-q",
+    ]
+    assert receipt["command"].endswith(" -m pytest ~/suite tests/test_*.py $SUITE_DIR -q")
+
+
+def test_quoted_interpreter_token_is_left_unchanged(tmp_path):
+    from hermes_cli.kanban_test_gate import _rewrite_bare_pytest
+
+    for command in ('"python3" -m pytest tests -q', "python3'' -m pytest tests -q"):
+        assert _rewrite_bare_pytest(command, tmp_path) == (command, None)
