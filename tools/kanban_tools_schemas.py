@@ -492,7 +492,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Skill names to force-load into the worker (the kanban "
                 "lifecycle is injected already), e.g. ['translation'] or "
                 "['github-code-review']. Must be installed on the "
-                "assignee's profile."
+                "assignee's profile; an uninstalled name is refused at create."
             ),
         },
         "goal_mode": _prop("boolean", (
