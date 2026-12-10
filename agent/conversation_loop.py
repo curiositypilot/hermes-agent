@@ -42,7 +42,7 @@ from agent.turn_retry_state import TurnRetryState
 from agent.turn_scripted_prelude import Prelude, play_prelude
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
-from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
+from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, failed_turn_notice, site_copy
@@ -1577,7 +1577,16 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from agent.run_budget import run_budget_expired
+    first_attempt = True
     while s.retry_count < s.max_retries:
+        # --run-budget: no retry starts past the deadline (ports #139234's retry bound). The first
+        # attempt is the preflight gate's call, which keeps #127780's one grace call.
+        if not first_attempt and run_budget_expired(agent):
+            from agent.turn_truncation import end_turn_at_run_budget
+            s.thinking_spinner = stop_thinking_spinner(agent, s.thinking_spinner)
+            return end_turn_at_run_budget(agent, s.messages, s.conversation_history, s.api_call_count, s.effective_task_id)
+        first_attempt = False
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result

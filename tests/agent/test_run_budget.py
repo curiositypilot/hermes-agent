@@ -374,3 +374,90 @@ def test_gemini_long_decode_scales_implicit_stale_timeout_by_hops(monkeypatch, t
     assert agent._compute_non_stream_stale_timeout(long_decode) == 600.0 * 8
     monkeypatch.setenv("HERMES_API_CALL_STALE_TIMEOUT", "120")
     assert agent._compute_non_stream_stale_timeout(long_decode) == 120.0
+
+
+# ── deadline bounds retries and the Codex TTFB watchdog (t_b891e002) ───────
+
+class _ErrorThenAnswerEndpoint:
+    """Local chat-completions endpoint: request 1 waits ``first_delay`` then fails with HTTP 429,
+    every later request answers. Counts the requests it received."""
+
+    def __init__(self, first_delay: float) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.requests = 0
+        endpoint = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _send(self, status: int, payload: dict) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):  # model metadata probes
+                self._send(200, {"object": "list", "data": [
+                    {"id": "fixture-local", "object": "model", "context_length": 131072}]})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                endpoint.requests += 1
+                if endpoint.requests == 1:
+                    time.sleep(first_delay)  # health: allow HX013 -- the run deadline must pass inside the call
+                    self._send(429, {"error": {"message": "rate limited", "type": "rate_limit_error"}})
+                    return
+                frames = "".join("data: " + json.dumps({
+                    "id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 0, "model": "fixture-local",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
+                    for delta, finish in (({"content": "All steps are drafted."}, None), ({}, "stop")))
+                body = (frames + "data: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self._server.server_port}/v1"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.mark.parametrize("budget,first_delay,expect_retry", [
+    (1.0, 1.5, False),   # the error lands past the deadline: no retry starts
+    (600.0, 0.0, True),  # control: the same error inside the budget still retries
+])
+def test_retry_after_deadline_does_not_start(monkeypatch, tmp_path, budget, first_delay, expect_retry):
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    server = _ErrorThenAnswerEndpoint(first_delay)
+    try:
+        agent = _make_agent(tmp_path, monkeypatch, model="fixture-local", provider="custom", base_url=server.url,
+                            api_key="fixture", api_mode="chat_completions", enabled_toolsets=[],
+                            run_budget_seconds=budget)
+        result = agent.run_conversation("Draft the migration plan.")
+    finally:
+        server.close()
+
+    if expect_retry:
+        assert server.requests == 2
+        assert result["final_response"] == "All steps are drafted."
+    else:
+        assert server.requests == 1
+        assert (result["completed"], result["failure_reason"]) == (False, "truncated")
+        assert "Run budget reached" in result["final_response"]
+
