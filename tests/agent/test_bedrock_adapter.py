@@ -1516,7 +1516,7 @@ class TestStreamingAccessDeniedDetection:
 
 
 class TestAgentBedrockStreamRecovery:
-    """The agent loop streams through ``chat_completion_helpers._bedrock_converse_call``;
+    """The agent loop streams through ``chat_completion_helpers_bedrock._bedrock_converse_call``;
     pin the recovery ladder on that live path:
     IAM streaming denial → ``_BedrockStream._fall_back_to_converse`` (non-streaming
     converse, streaming disabled for the session, client kept), stale connection →
@@ -1562,7 +1562,7 @@ class TestAgentBedrockStreamRecovery:
     @pytest.mark.parametrize("retry_fails", [False, True])
     def test_redacted_reasoning_recovery_on_agent_call_path(self, stream, retry_fails):
         from copy import deepcopy
-        from agent.chat_completion_helpers import _bedrock_converse_call
+        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
 
         kwargs = deepcopy(self._KW)
         kept_blocks = [
@@ -1606,7 +1606,7 @@ class TestAgentBedrockStreamRecovery:
 
     def test_unrelated_validation_error_is_not_retried_on_agent_stream_path(self):
         from copy import deepcopy
-        from agent.chat_completion_helpers import _bedrock_converse_call
+        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
 
         client = MagicMock()
         error = RuntimeError("ValidationException: invalid model identifier")
@@ -1621,7 +1621,7 @@ class TestAgentBedrockStreamRecovery:
     def test_stale_connection_evicts_client_on_agent_stream_path(self):
         pytest.importorskip("botocore.exceptions", reason="botocore (with working exceptions module) required")
         from agent.bedrock_adapter import _bedrock_runtime_client_cache, reset_client_cache
-        from agent.chat_completion_helpers import _bedrock_converse_call
+        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
         from botocore.exceptions import ConnectionClosedError
 
         reset_client_cache()

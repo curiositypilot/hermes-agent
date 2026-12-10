@@ -30,6 +30,8 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.chat_completion_helpers_bedrock import (_bedrock_budget_cut_response, _bedrock_converse_call,
+    _finalize_bedrock_relay_events)
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
@@ -728,35 +730,6 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
         form for cand in base_candidates
         for form in (cand, re.sub(r"(?<=\d)-(?=\d)", ".", cand), re.sub(r"(?<=\d)\.(?=\d)", "-", cand)))
     return next((f for f in map(get_reasoning_stale_timeout_floor, candidates) if f is not None), None)
-
-
-def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=None):
-    """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3 directly) with the
-    adapter's shared recovery: a cachePoint rejection (Nova: toolConfig.tools, #97281) or a replayed sealed
-    reasoning rejection resends once without the offending blocks inside the same attempt; a streaming IAM
-    denial hands off to ``on_stream_denied(client, kwargs, exc)``; a stale connection evicts the cached
-    client so the outer retry builds a fresh pool. Streaming returns the event stream; else a SimpleNamespace."""
-    from agent.bedrock_adapter import (_get_bedrock_runtime_client, invalidate_runtime_client,
-        is_stale_connection_error, is_streaming_access_denied_error, normalize_converse_response,
-        recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection)
-    region = api_kwargs.pop("__bedrock_region__", "us-east-1")
-    api_kwargs.pop("__bedrock_converse__", None)
-    client = _get_bedrock_runtime_client(region, api_kwargs.get("modelId"))  # the active model's timeout
-    method = client.converse_stream if stream else client.converse
-    finish = (lambda raw: raw.get("stream", [])) if stream else normalize_converse_response
-    try:
-        raw_response = method(**api_kwargs)
-    except Exception as exc:
-        retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
-                        or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
-        if retry_kwargs is not None:
-            return finish(method(**retry_kwargs))
-        if on_stream_denied is not None and is_streaming_access_denied_error(exc):
-            return on_stream_denied(client, api_kwargs, exc)
-        if is_stale_connection_error(exc):
-            invalidate_runtime_client(region)
-        raise
-    return finish(raw_response)
 
 
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
@@ -2526,16 +2499,6 @@ def _stream_codex_passthrough(agent, api_kwargs: dict, on_first_delta):
         agent._codex_on_first_delta = None
 
 
-def _finalize_bedrock_relay_events(events):
-    """Relay finalizer for Bedrock: a stream without messageStop has no complete
-    response to record, so return None and let the live consumer raise (#109988)."""
-    from agent.bedrock_adapter import stream_converse_with_callbacks
-    try:
-        return stream_converse_with_callbacks({"stream": list(events)})
-    except EmptyStreamError:
-        return None
-
-
 class _BedrockStream:
     """Bedrock Converse streaming: boto3 ``converse_stream()`` on a worker thread
     with real-time delta callbacks, polled by an interrupt / stale-event watchdog
@@ -2624,17 +2587,29 @@ class _BedrockStream:
                 completed_response_predicate=lambda response: bool(getattr(response, "choices", None)),
                 metadata=_relay_stream_metadata(agent, "custom"), defer_logical_completion=True)
             wants_reasoning = agent.reasoning_callback or agent.stream_delta_callback or plugin_reasoning_observer
+            # The --run-budget deadline (#127773): the adapter's interrupt break is the only clean
+            # stop, since boto3's event loop has no external cancel.
+            budget, seen = StreamBudgetCut(agent), {"message_stop": False}
+
+            def _watch_message_stop(events):
+                for event in events:
+                    seen["message_stop"] = seen["message_stop"] or "messageStop" in event
+                    yield event
+
             try:
-                streamed_response = stream_converse_with_callbacks({"stream": stream},
+                streamed_response = stream_converse_with_callbacks({"stream": _watch_message_stop(stream)},
                     on_text_delta=self._after_first(agent._fire_stream_delta) if agent._has_stream_consumers() else None,
                     on_tool_start=self._after_first(agent._fire_tool_gen_started),
                     on_reasoning_delta=self._after_first(agent._fire_reasoning_delta) if wants_reasoning else None,
-                    on_interrupt_check=lambda: agent._interrupt_requested, on_event=_stamp_event)
+                    on_interrupt_check=lambda: agent._interrupt_requested or budget.reached(), on_event=_stamp_event)
             except EmptyStreamError:
                 # IAM-denied fallback: no stream events, but converse() already completed.
                 if stream.final_response is None:
                     raise
                 streamed_response = None
+            if budget.spent and not seen["message_stop"]:
+                self.result["response"] = _bedrock_budget_cut_response(budget, streamed_response)
+                return
             self.result["response"] = stream.final_response or streamed_response
         except Exception as e:
             self.result["error"] = e
