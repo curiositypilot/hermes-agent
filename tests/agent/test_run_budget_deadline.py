@@ -181,3 +181,33 @@ def test_one_grace_call_after_the_deadline_then_no_call_starts(endpoint):
     assert (result["completed"], result["failure_reason"]) == (False, "truncated")
     assert "Run budget reached" in result["final_response"]
     assert [m["role"] for m in result["messages"][-2:]] == ["tool", "assistant"]
+
+
+def _silent_then_drop(stop, *, anthropic):
+    """A stream that sends nothing until past the deadline, then closes: an empty-stream drop."""
+    stop.wait(_BUDGET_S + 0.5)
+    yield from ()
+
+
+def _drop_at_once(stop, *, anthropic):
+    yield from ()
+
+
+def test_a_drop_after_the_deadline_is_not_retried(endpoint):
+    server = endpoint(_silent_then_drop, _final_answer)
+
+    result = _run_turn(server)
+
+    assert len(server.bodies) == 1  # the in-call stream retry would open a stream nothing cuts
+    assert (result["completed"], result["failure_reason"]) == (False, "truncated")
+    assert "Run budget reached" in result["final_response"]
+
+
+def test_a_drop_before_the_deadline_is_still_retried(endpoint):
+    server = endpoint(_drop_at_once, _final_answer)
+
+    result = _run_turn(server)
+
+    assert len(server.bodies) == 2
+    assert result["completed"] is True
+    assert result["final_response"] == "All steps are drafted."

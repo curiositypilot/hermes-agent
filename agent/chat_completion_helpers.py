@@ -52,6 +52,7 @@ from agent.reasoning_summaries import (
     append_streamed_reasoning_detail, separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.run_budget import run_budget_expired
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.turn_preflight_gate import StreamBudgetCut
 from tools.terminal_tool_lifecycle import is_persistent_env
@@ -3601,11 +3602,11 @@ class _StreamingCall(StreamingWaitMonitor):
 
         _partial_tool_in_flight = self._forget_invisible_deltas(e)
         if self.deltas_were_sent["yes"]:
-            # Died AFTER tokens were delivered: normally no retry (would duplicate
-            # text). Exception: a tool call in flight — aborting discards it, so
-            # retry TRANSIENT errors (a "reconnecting" marker + duplicated
-            # preamble beats a failed action; no tool has executed yet).
-            if not (_partial_tool_in_flight and _is_transient and attempt < max_retries):
+            # Died AFTER tokens were delivered: no retry (would duplicate text), unless a tool call is in
+            # flight and the error is TRANSIENT (a "reconnecting" marker + duplicated preamble beats a lost
+            # action; no tool has executed yet). Never past the --run-budget deadline (#139234): the
+            # reopened stream's StreamBudgetCut would take it for the grace call and not cut it.
+            if not (_partial_tool_in_flight and _is_transient and attempt < max_retries) or run_budget_expired(self.agent):
                 logger.warning("Streaming failed after partial delivery, not retrying: %s", e)
                 self.result["error"] = e
                 return False
@@ -3619,7 +3620,9 @@ class _StreamingCall(StreamingWaitMonitor):
             self._retry_after_drop(e, attempt, max_retries, mid_tool_call=True, reason="stream_mid_tool_retry_cleanup")
             return True
 
-        if _is_transient or _is_empty_stream:
+        if (_is_transient or _is_empty_stream) and run_budget_expired(self.agent):
+            logger.info("Stream dropped past the run-budget deadline; not reopening it: %s", e)
+        elif _is_transient or _is_empty_stream:
             # Transient network / timeout error: retry with a fresh connection first.
             if attempt < max_retries:
                 self._retry_after_drop(e, attempt, max_retries, mid_tool_call=False, reason="stream_retry_cleanup")
@@ -3648,24 +3651,20 @@ class _StreamingCall(StreamingWaitMonitor):
     def _unmask_server_error_with_nonstreaming(self, e: Exception) -> bool:
         """One non-streaming re-issue when a 5xx killed the stream before any delta.
 
-        Some gateways validate the request only on their non-streaming path and crash
-        opaquely ("500 something went wrong") when streaming — the real 4xx, with its
-        actionable message, never reaches the user through stream retries. One
-        non-streaming probe per 60s window (timestamped on the agent: each outer retry
-        builds a fresh _StreamingCall, so an instance flag would re-probe every attempt)
-        surfaces it: on success the response is delivered for this turn WITHOUT latching
-        non-streaming (a transient gateway 500 must not permanently disable streaming);
-        on a probe 4xx that error REPLACES the opaque 5xx; any other probe failure keeps
-        the original error. The successful delivery is bracketed by its own stream
-        start/end pair (the failed attempt already emitted a terminal end), and a response
-        that cannot be replayed propagates ``e``. The probe runs on this worker thread while
-        the stream monitor still polls, so its stale check is suspended for the probe's
-        duration (the probe has its own non-streaming watchdog). Interrupts re-raise (the outer handler routes them), and a /stop that arrived before
-        this point suppresses the probe entirely — the loop's pre-retry interrupt check owns
-        that decision, so a pending stop must not buy one more request.
+        Some gateways validate the request only on their non-streaming path and crash opaquely ("500 something
+        went wrong") when streaming — the real 4xx, with its actionable message, never reaches the user through
+        stream retries. One non-streaming probe per 60s window (timestamped on the agent: each outer retry
+        builds a fresh _StreamingCall, so an instance flag would re-probe every attempt) surfaces it: on success
+        the response is delivered for this turn WITHOUT latching non-streaming (a transient gateway 500 must not
+        permanently disable streaming); on a probe 4xx that error REPLACES the opaque 5xx; any other probe
+        failure keeps the original error. The successful delivery is bracketed by its own stream start/end pair
+        (the failed attempt already emitted a terminal end), and a response that cannot be replayed propagates
+        ``e``. The probe runs on this worker thread while the stream monitor still polls, so its stale check is
+        suspended for the probe's duration (the probe has its own non-streaming watchdog). Interrupts re-raise;
+        a pending /stop or a spent --run-budget suppresses the probe: neither may buy one more request.
         True = handled (caller must not overwrite result); False = propagate ``e``.
         """
-        if getattr(self.agent, "_interrupt_requested", False):
+        if getattr(self.agent, "_interrupt_requested", False) or run_budget_expired(self.agent):
             return False
         if _streams_llamacpp(self.agent):
             # Same error either way, and the router can't cancel this probe once its watchdog gives up.

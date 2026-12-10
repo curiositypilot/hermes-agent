@@ -17,7 +17,10 @@ Gating invariants (from cross-vendor review):
   see deltas after the failed attempt's terminal on_stream_end)
 - user interrupts re-raise; never swallowed
 """
+import time
 from types import SimpleNamespace
+
+import pytest
 
 from agent import chat_completion_helpers as h
 
@@ -102,3 +105,27 @@ def test_stream_5xx_unmasked_by_probe_4xx(monkeypatch):
     assert not handled  # loop stops, error propagates
     assert call.result["error"] is real  # the REAL validation error replaces the opaque 500
     assert call.result["response"] is None
+
+
+@pytest.mark.parametrize(("started_ago", "probes"), [(60.0, 0), (0.0, 1)])
+def test_stream_5xx_probe_skipped_past_run_budget(monkeypatch, started_ago, probes):
+    """Past the --run-budget deadline the probe would be one more request after it; with time left it runs."""
+    call = _make_call({"model": "m", "messages": []})
+    call.agent.run_budget_seconds, call.agent._run_budget_started_at = 10.0 if started_ago else 300.0, time.time() - started_ago
+    sent = []
+
+    def fake_probe(agent, kwargs):
+        sent.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", reasoning_content=None))])
+
+    monkeypatch.setattr(h, "interruptible_api_call", fake_probe)
+    opaque = _StreamErr(500)
+
+    handled = not _run_handle_stream_error(call, opaque)
+
+    assert len(sent) == probes
+    if probes:
+        assert handled and call.result["response"] is not None
+    else:
+        assert call.result["error"] is opaque
+        assert call.agent._stream_5xx_probe_ts is None
