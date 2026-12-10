@@ -122,7 +122,8 @@ def test_final_staged_batch_never_reaches_wire_all_provider_prefixed(shape, monk
             messages=[], conversation_history=[], api_call_count=1, effective_task_id="t", user_message="read",
             system_message="", active_system_prompt="", compression_attempts=0, max_compression_attempts=1,
             final_response=None, failed=False, _turn_exit_reason=None, truncated_tool_call_retries=0,
-            current_turn_user_idx=0,
+            current_turn_user_idx=0, _pending_verification_response=None,
+            _pending_verification_response_previewed=False,
         )
     rows = [_assistant_tool_call_dict(agent, tc, i) for i, tc in enumerate(staged)]
     wire = ChatCompletionsTransport().convert_messages([

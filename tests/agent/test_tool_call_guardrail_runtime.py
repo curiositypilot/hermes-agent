@@ -1,5 +1,6 @@
 """Runtime tests for tool-call loop guardrails."""
 
+import itertools
 import json
 import uuid
 from pathlib import Path
@@ -510,3 +511,104 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
     assert halt_text in text_deltas, (
         f"halt message was never streamed; callback only saw {deltas!r}"
     )
+
+
+@pytest.fixture
+def kanban_worker_env(monkeypatch):
+    """A dispatcher-owned Kanban worker: ``owned_kanban_task()`` is the task id."""
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+
+    monkeypatch.delenv(DELEGATED_CHILD_ENV_MARKER, raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_STOP_NUDGE", raising=False)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_guardrail")
+    # The dispatcher hands every worker its resolved data class; without it the provider
+    # policy looks the task up on the board.
+    monkeypatch.setenv("HERMES_DATA_CLASS", "internal")
+    return monkeypatch
+
+
+def _repeated_failing_search_responses(count: int, start: int = 1) -> list:
+    same_args = json.dumps({"query": "same"})
+    return [
+        _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[_mock_tool_call("web_search", same_args, f"c{i}")],
+        )
+        for i in range(start, start + count)
+    ]
+
+
+def _run_guardrail_conversation(agent: AIAgent, calls: list) -> dict:
+    def fake_handle(name, args, task_id, **kwargs):
+        del args, task_id, kwargs
+        calls.append(name)
+        if name == "web_search":
+            return json.dumps({"error": "boom"})
+        return json.dumps({"ok": True})
+
+    with (
+        patch("model_tools.handle_function_call", side_effect=fake_handle),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        return agent.run_conversation("do the kanban task")
+
+
+def test_guardrail_halt_nudges_kanban_worker_to_terminal_tool_instead_of_halting(kanban_worker_env):
+    """A guardrail halt must not leave a Kanban worker in a clean protocol violation."""
+    agent = _make_agent("web_search", "kanban_complete", config=_hard_stop_config())
+    responses = _repeated_failing_search_responses(3)
+    responses += [
+        _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[
+                _mock_tool_call("kanban_complete", json.dumps({"summary": "done"}), "c-complete")
+            ],
+        ),
+        _mock_response(content="Task finished.", finish_reason="stop", tool_calls=None),
+    ]
+    agent.client.chat.completions.create.side_effect = responses
+    calls: list = []
+
+    result = _run_guardrail_conversation(agent, calls)
+
+    assert calls == ["web_search", "web_search", "kanban_complete"]
+    assert result["turn_exit_reason"] != "guardrail_halt"
+    assert result["final_response"] == "Task finished."
+    assert agent._kanban_stop_nudges == 1
+    roles = [m["role"] for m in result["messages"] if m.get("role") != "system"]
+    assert all(a != b for a, b in itertools.pairwise(roles) if a != "tool"), roles
+
+
+def test_guardrail_halt_without_kanban_task_keeps_canned_halt(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    agent = _make_agent("web_search", "kanban_complete", config=_hard_stop_config())
+    agent.client.chat.completions.create.side_effect = _repeated_failing_search_responses(9)
+    calls: list = []
+
+    result = _run_guardrail_conversation(agent, calls)
+
+    assert result["turn_exit_reason"] == "guardrail_halt"
+    assert result["final_response"].startswith("I stopped retrying because I kept running web_search")
+    assert "send `continue`" in result["final_response"]
+    assert getattr(agent, "_kanban_stop_nudges", 0) == 0
+    assert agent.client.chat.completions.create.call_count == 3
+
+
+def test_guardrail_halt_kanban_nudge_is_bounded(kanban_worker_env):
+    """A worker that keeps calling the halted tool gets at most 2 nudges, then the canned halt."""
+    agent = _make_agent("web_search", "kanban_complete", config=_hard_stop_config())
+    agent.client.chat.completions.create.side_effect = _repeated_failing_search_responses(9)
+    calls: list = []
+
+    result = _run_guardrail_conversation(agent, calls)
+
+    assert result["turn_exit_reason"] == "guardrail_halt"
+    assert result["final_response"].startswith("I stopped retrying because")
+    assert agent._kanban_stop_nudges == 2
+    assert calls == ["web_search", "web_search"]
+    # 3 calls to the first halt, then one per nudge.
+    assert agent.client.chat.completions.create.call_count == 5
