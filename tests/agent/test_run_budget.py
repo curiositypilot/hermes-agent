@@ -461,3 +461,27 @@ def test_retry_after_deadline_does_not_start(monkeypatch, tmp_path, budget, firs
         assert (result["completed"], result["failure_reason"]) == (False, "truncated")
         assert "Run budget reached" in result["final_response"]
 
+
+def test_codex_ttfb_capped_by_run_budget(monkeypatch, tmp_path):
+    """The implicit Codex no-event TTFB watchdog yields to the run budget like the stale timeout;
+    an explicit HERMES_CODEX_TTFB_TIMEOUT_SECONDS still wins."""
+    from agent.chat_completion_helpers import _resolve_nonstream_watchdogs
+
+    for var in ("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "HERMES_CODEX_TTFB_MAX_SECONDS",
+                "HERMES_CODEX_TTFB_STRICT", "HERMES_CODEX_TTFB_DISABLE_ABOVE_TOKENS"):
+        monkeypatch.delenv(var, raising=False)
+    agent = _make_agent(tmp_path, monkeypatch, provider="openai-codex",
+                        base_url="https://chatgpt.com/backend-api/codex")
+    agent.api_mode = "codex_responses"
+    agent.reasoning_config = {"enabled": True, "effort": "medium"}
+    large = {"model": "gpt-5.5", "input": [{"role": "user", "content": "word " * 130_000}]}
+
+    scaled = _resolve_nonstream_watchdogs(agent, large).ttfb_timeout
+    assert scaled > 120.0  # no budget: the large-request scale-up stands
+
+    agent.run_budget_seconds = 300
+    agent._run_budget_started_at = time.time() - 250  # the incident: 50 s left
+    assert _resolve_nonstream_watchdogs(agent, large).ttfb_timeout == 60.0
+
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "300")
+    assert _resolve_nonstream_watchdogs(agent, large).ttfb_timeout == 300.0

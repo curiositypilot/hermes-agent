@@ -1232,8 +1232,9 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
                 base_url, ttfb_timeout, local_ceiling)
             ttfb_timeout = local_ceiling
     if ttfb_enabled and not ttfb_explicit:
-        # High-effort thinking precedes the first event; the floor outranks the cap.
+        # High-effort thinking precedes the first event (floor beats TTFB_MAX); hosted calls obey --run-budget.
         ttfb_timeout = max(ttfb_timeout, effort_floor)
+        ttfb_timeout = ttfb_timeout if local else cap_to_run_budget(agent, ttfb_timeout)
 
     # An operator-set idle timeout keeps first-event semantics; only the implicit
     # default defers arming until model progress. Sentinel: env_float returns the
