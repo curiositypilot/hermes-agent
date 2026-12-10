@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import TimeoutError as FuturesTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -133,24 +135,17 @@ def _run_turn(server: _FakeEndpoint, *, api_mode: str = "chat_completions", tool
         quiet_mode=True, skip_memory=True, skip_context_files=True, enabled_toolsets=list(toolsets),
         max_iterations=10, run_budget_seconds=_BUDGET_S,
     )
-    outcome: dict = {}
-
-    def run():
-        try:
-            outcome["result"] = agent.run_conversation("Draft the migration plan.")
-        except BaseException as exc:  # surfaced below, on the test thread
-            outcome["error"] = exc
-
-    turn = threading.Thread(target=run, daemon=True)
-    turn.start()
-    turn.join(_TURN_BOUND_S)
-    if turn.is_alive():
+    # The future re-raises the turn's own exception on the test thread.
+    pool = ThreadPoolExecutor(max_workers=1)
+    turn = pool.submit(agent.run_conversation, "Draft the migration plan.")
+    try:
+        return turn.result(timeout=_TURN_BOUND_S)
+    except FuturesTimeout:
         agent.interrupt("test bound reached")
-        turn.join(10)
+        wait([turn], timeout=10)
         pytest.fail(f"turn still running after {_TURN_BOUND_S:.0f}s with a {_BUDGET_S:.0f}s run budget")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["result"]
+    finally:
+        pool.shutdown(wait=False)
 
 
 @pytest.mark.parametrize("api_mode", ["chat_completions", "anthropic_messages"])
