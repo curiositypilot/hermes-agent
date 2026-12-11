@@ -7,6 +7,8 @@ command exits 0 in that card's workspace, and the receipt rides the run.
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -174,7 +176,13 @@ def test_resolve_test_command_order(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "vitest run"}}))
     assert resolve_test_command(tmp_path) == "npm test"
     (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
-    assert resolve_test_command(tmp_path).endswith("-m pytest -q")
+    resolved = resolve_test_command(tmp_path)
+    assert resolved is not None
+    assert resolved.endswith("-m pytest -q")
+    # A bare-interpreter fallback (python3 -m pytest -q) fails this assertion.
+    head = shlex.split(resolved)[0]
+    assert "/" in head or not re.fullmatch(r"python3(?:\.\d+)?|python", head)
+    assert resolved == "uv run --no-project --with pytest python -m pytest -q"
     (tmp_path / "Makefile").write_text("build:\n\ttrue\ntest: build\n\ttrue\n")
     assert resolve_test_command(tmp_path) == "make test"
     (tmp_path / ".hermes-test").write_text("# comment\n\nscripts/run_tests.sh tests/x\n")
@@ -203,3 +211,200 @@ def test_task_id_is_exported_to_the_command(tmp_path):
     receipt = kanban_test_gate.run_test_contract("test:echo id=$HERMES_KANBAN_TASK", str(tmp_path),
                                                  task_id="t_abc")
     assert receipt["ok"] and "id=t_abc" in receipt["tail"]
+
+
+# The recorded failure: python3 -m pytest … in a venv with no pytest.
+_BARE_PYTEST = (
+    "python3 -m pytest /home/humansimulacrum/.hermes/workspace/dashboards/tests -q"
+)
+
+
+def _exe(path: Path, script: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script)
+    path.chmod(0o755)
+    return path
+
+
+def _sh(path: Path, body: str) -> Path:
+    return _exe(path, "#!/bin/sh\n" + body)
+
+
+@pytest.mark.platforms("linux")
+def test_bare_pytest_rewrites_to_uv_not_the_runtime_interpreter(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    py_marker = tmp_path / "python3.ran"
+    uv_argv = tmp_path / "uv.argv"
+    _sh(
+        bin_dir / "python3",
+        "echo 'No module named pytest' >&2\n"
+        f"printf ran > {shlex.quote(str(py_marker))}\n"
+        "exit 1\n",
+    )
+    _sh(
+        bin_dir / "uv",
+        f"printf '%s\\n' \"$@\" > {shlex.quote(str(uv_argv))}\nexit 0\n",
+    )
+    monkeypatch.setenv("PATH", str(bin_dir))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract("test:" + _BARE_PYTEST, str(workspace))
+    assert receipt["ok"] is True
+    assert not py_marker.exists()
+    argv = uv_argv.read_text().splitlines()
+    assert argv[:7] == [
+        "run", "--no-project", "--with", "pytest", "python", "-m", "pytest",
+    ]
+    assert argv[7:] == [
+        "/home/humansimulacrum/.hermes/workspace/dashboards/tests",
+        "-q",
+    ]
+    assert "run --no-project --with pytest python -m pytest" in receipt["command"]
+    assert "No module named pytest" not in receipt["tail"]
+
+
+@pytest.mark.platforms("linux")
+def test_absolute_interpreter_is_not_rewritten(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    uv_marker = tmp_path / "uv.ran"
+    interp_marker = tmp_path / "interp.ran"
+    interp = _sh(
+        tmp_path / "abs-python",
+        f"printf ran > {shlex.quote(str(interp_marker))}\nexit 0\n",
+    )
+    _sh(bin_dir / "uv", f"printf ran > {shlex.quote(str(uv_marker))}\nexit 0\n")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    command = f"{interp} -m pytest tests -q"
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract("test:" + command, str(workspace))
+    assert receipt["ok"] is True
+    assert interp_marker.is_file()
+    assert not uv_marker.exists()
+    assert receipt["command"] == command
+
+
+@pytest.mark.platforms("linux")
+def test_workspace_venv_python_is_used_instead_of_uv(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    uv_marker = tmp_path / "uv.ran"
+    venv_marker = tmp_path / "venv.ran"
+    _sh(bin_dir / "uv", f"printf ran > {shlex.quote(str(uv_marker))}\nexit 0\n")
+    _sh(bin_dir / "python3", "echo 'No module named pytest' >&2\nexit 1\n")
+    workspace = tmp_path / "ws"
+    _sh(
+        workspace / "venv" / "bin" / "python",
+        f"printf ran > {shlex.quote(str(venv_marker))}\nexit 0\n",
+    )
+    monkeypatch.setenv("PATH", str(bin_dir))
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract(
+        "test:python3 -m pytest tests -q", str(workspace),
+    )
+    expected = str(workspace.resolve() / "venv" / "bin" / "python")
+    assert receipt["ok"] is True
+    assert receipt["command"] == f"{expected} -m pytest tests -q"
+    assert venv_marker.is_file()
+    assert not uv_marker.exists()
+
+
+@pytest.mark.platforms("linux")
+def test_bare_pytest_without_launcher_does_not_run_interpreter(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    py_marker = tmp_path / "python3.ran"
+    _sh(
+        bin_dir / "python3",
+        "echo 'No module named pytest' >&2\n"
+        f"printf ran > {shlex.quote(str(py_marker))}\n"
+        "exit 1\n",
+    )
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract(
+        "test:python3 -m pytest tests -q", str(workspace),
+    )
+    assert receipt["ok"] is False
+    assert receipt["exit_code"] is None
+    assert "uv" in receipt["tail"] and "launcher" in receipt["tail"]
+    assert "No module named pytest" not in receipt["tail"]
+    assert not py_marker.exists()
+
+
+def test_non_pytest_python_is_not_rewritten(tmp_path):
+    from hermes_cli.kanban_test_gate import _rewrite_bare_pytest
+
+    for command in (
+        "python3 -c 'import sys'",
+        "python3 tests/run.py",
+        "python script.py",
+        "cd tests && python3 -m pytest -q",
+        "python3 -m pytest tests -q | cat",
+        "python3 -m pytest 'unterminated",
+    ):
+        rewritten, refusal = _rewrite_bare_pytest(command, tmp_path)
+        assert rewritten == command
+        assert refusal is None
+
+
+def test_resolve_test_command_uses_absolute_venv_python(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    for name in (".venv", "venv"):
+        path = tmp_path / name / "bin" / "python"
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+    expected = str(tmp_path.resolve() / ".venv" / "bin" / "python")
+    assert resolve_test_command(tmp_path) == f"{expected} -m pytest -q"
+
+
+def _argv_recorder(path: Path, out: Path) -> Path:
+    return _sh(path, f"printf '%s\\n' \"$@\" > {shlex.quote(str(out))}\nexit 0\n")
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("launcher", ["uv", "venv"])
+def test_rewrite_keeps_shell_expansion_of_tilde_glob_and_var(tmp_path, monkeypatch, launcher):
+    # Re-quoting the arguments froze ~, globs and $VAR: pytest got literal
+    # '~/suite' and exited 4 "no tests ran".
+    home = tmp_path / "home"
+    (home / "suite").mkdir(parents=True)
+    workspace = tmp_path / "ws"
+    for name in ("test_a.py", "test_b.py"):
+        _exe(workspace / "tests" / name, "")
+    argv_out = tmp_path / "argv"
+    bin_dir = tmp_path / "bin"
+    if launcher == "uv":
+        _argv_recorder(bin_dir / "uv", argv_out)
+        prefix = ["run", "--no-project", "--with", "pytest", "python"]
+    else:
+        _argv_recorder(workspace / ".venv" / "bin" / "python", argv_out)
+        prefix = []
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SUITE_DIR", str(home / "suite"))
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract(
+        "test:python3 -m pytest ~/suite tests/test_*.py $SUITE_DIR -q", str(workspace),
+    )
+    assert receipt["ok"] is True, receipt["tail"]
+    assert argv_out.read_text().splitlines() == [
+        *prefix, "-m", "pytest", str(home / "suite"),
+        "tests/test_a.py", "tests/test_b.py", str(home / "suite"), "-q",
+    ]
+    assert receipt["command"].endswith(" -m pytest ~/suite tests/test_*.py $SUITE_DIR -q")
+
+
+def test_quoted_interpreter_token_is_left_unchanged(tmp_path):
+    from hermes_cli.kanban_test_gate import _rewrite_bare_pytest
+
+    for command in ('"python3" -m pytest tests -q', "python3'' -m pytest tests -q"):
+        assert _rewrite_bare_pytest(command, tmp_path) == (command, None)

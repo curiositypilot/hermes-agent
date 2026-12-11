@@ -9,12 +9,17 @@ same ownership snapshot as the terminal write
 :func:`resolve_test_command` is the create-time default for repo workspaces
 (``dir:``/``worktree:`` with no explicit contract). It is stdlib-only so the
 filing preflight script can import it without pulling in the kanban DB.
+
+A bare ``python``/``python3 -m pytest`` is rewritten before spawn. The worker's
+runtime venv has no pytest, so that command fails before a test starts.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -26,6 +31,75 @@ TIMEOUT_SECONDS = 3600
 HERMES_TEST_FILE = ".hermes-test"
 _NPM_PLACEHOLDER = 'echo "Error: no test specified"'
 _MAKE_TEST = re.compile(r"^test\s*:(?!=)", re.MULTILINE)
+# argv[0] with no slash: python, python3, or python3.N. Not python3.N.M.
+_BARE_PYTHON = re.compile(r"^(?:python|python3(?:\.\d+)?)$")
+# Compound shell and redirects stay unchanged; shlex would hide them.
+_SHELL_META = ("&&", "||", ";", "|", ">", "<", "`", "$(")
+_UV_PYTEST_ARGS = ("run", "--no-project", "--with", "pytest", "python")
+_UV_PYTEST_FORM = "uv " + " ".join(_UV_PYTEST_ARGS)
+_NO_PYTEST_LAUNCHER = (
+    "bare pytest command was not run: no workspace venv python "
+    "(.venv/bin/python or venv/bin/python) and no uv launcher"
+)
+
+
+def _workspace_venv_python(root: Path) -> Optional[str]:
+    """Absolute ``.venv`` then ``venv`` python, or None.
+
+    Absolute: the command runs in a linked worktree, which has no venv of its own.
+    """
+    return next(
+        (
+            str(root.resolve() / name / "bin" / "python")
+            for name in (".venv", "venv")
+            if (root / name / "bin" / "python").exists()
+        ),
+        None,
+    )
+
+
+def _resolve_uv() -> Optional[str]:
+    found = shutil.which("uv")
+    if found:
+        return str(Path(found).resolve())
+    local = Path.home() / ".local" / "bin" / "uv"
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return None
+
+
+def _rewrite_bare_pytest(command: str, workspace: Path) -> tuple[str, Optional[str]]:
+    """Rewrite a bare ``python -m pytest``, or leave ``command`` unchanged.
+
+    Returns ``(command, refusal)``. ``refusal`` is set only when the command
+    is a bare pytest invocation and neither a workspace venv nor uv exists;
+    the caller must not spawn the runtime interpreter.
+    """
+    if any(token in command for token in _SHELL_META):
+        return command, None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return command, None
+    if (
+        len(argv) < 3
+        or not _BARE_PYTHON.fullmatch(argv[0])
+        or argv[1:3] != ["-m", "pytest"]
+    ):
+        return command, None
+    # Swap only the interpreter token and keep the original remainder: the
+    # shell must still expand ~, globs and $VAR (re-quoting would freeze them).
+    stripped = command.lstrip()
+    remainder = stripped[len(argv[0]):]
+    if not stripped.startswith(argv[0]) or not remainder[:1].isspace():
+        return command, None
+    venv_python = _workspace_venv_python(workspace)
+    if venv_python:
+        return shlex.quote(venv_python) + remainder, None
+    uv = _resolve_uv()
+    if not uv:
+        return command, _NO_PYTEST_LAUNCHER
+    return " ".join([shlex.quote(uv), *_UV_PYTEST_ARGS]) + remainder, None
 
 
 def is_test_contract(value: Optional[str]) -> bool:
@@ -56,10 +130,9 @@ def resolve_test_command(repo: Optional[str | os.PathLike]) -> Optional[str]:
             return "make test"
     pyproject = root / "pyproject.toml"
     if pyproject.is_file() and "[tool.pytest" in _read(pyproject):
-        # Absolute: the command runs in a linked worktree, which has no venv of its own.
-        venv_python = next((str(root.resolve() / d / "bin" / "python") for d in (".venv", "venv")
-                            if (root / d / "bin" / "python").exists()), None)
-        return f"{venv_python or 'python3'} -m pytest -q"
+        # Runtime venv has no pytest; a bare interpreter is the failing command.
+        venv_python = _workspace_venv_python(root)
+        return f"{venv_python or _UV_PYTEST_FORM} -m pytest -q"
     package = root / "package.json"
     if package.is_file():
         try:
@@ -106,6 +179,12 @@ def run_test_contract(contract: str, workspace: Optional[str], task_id: Optional
     wp = Path(workspace).expanduser() if workspace else None
     if wp is None or not wp.is_dir():
         receipt["tail"] = f"workspace {workspace or '(none)'} does not exist; the test gate needs the worker's checkout"
+        return receipt
+    # Bare python -m pytest hits the runtime venv, which has no pytest.
+    command, refusal = _rewrite_bare_pytest(command, wp)
+    receipt["command"] = command
+    if refusal:
+        receipt["tail"] = refusal
         return receipt
     from hermes_cli._subprocess_compat import IS_WINDOWS, windows_hide_flags
 
