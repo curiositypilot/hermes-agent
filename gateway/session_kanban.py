@@ -490,11 +490,43 @@ def worker_exit_code(path, params):
 KANBAN_TURN_AUTHOR = {'id': 'kanban:dispatcher', 'name': 'Kanban dispatcher', 'is_bot': True}
 
 
-def _run_task_turns(agent, frame, history, context):
-    from agent.skill_commands import build_preloaded_skills_prompt
+def _record_missing_skills(context, loaded, missing):
+    """Book a run-scoped ``skills_missing`` event: a pin that resolved at create but not at spawn
+    (removed, renamed or disabled since) is otherwise invisible on the card. Never raises: a board
+    write must not kill the turn."""
+    import logging
+    try:
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_db as kb
+        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            if _bound_worker_matches(conn, context):
+                kb._append_event(conn, context['task_id'], 'skills_missing',
+                                 {'missing': list(missing), 'loaded': list(loaded)}, run_id=context['run_id'])
+    except (sqlite3.Error, OSError):
+        logging.getLogger(__name__).exception('kanban skills_missing record failed')
+
+
+def _preloaded_skills_text(agent, context):
+    """The pinned skills' prompt blocks. A partial miss is booked on the card and announced to the
+    worker (fail-soft: it can block instead of guessing); a total miss raises naming the skills."""
+    import logging
+    from agent.skill_commands import build_preloaded_skills_prompt, format_missing_skills
     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
-    if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+    if not missing:
+        return skills
+    _record_missing_skills(context, loaded, missing)
+    logging.getLogger(__name__).warning('kanban task %s: pinned skill(s) %s did not load; loaded: %s',
+                                        context['task_id'], missing, loaded)
+    if not loaded:
+        raise ValueError(f'kanban_skills_unavailable: {format_missing_skills(missing)}')
+    notice = (f"[Kanban: pinned skill(s) {', '.join(missing)} did not load on this profile (not installed or "
+              f"disabled); loaded: {', '.join(loaded)}. If this task needs a missing skill, kanban_block naming "
+              f"it instead of guessing its procedure.]")
+    return '\n\n'.join(p for p in (notice, skills) if p)
+
+
+def _run_task_turns(agent, frame, history, context):
+    skills = _preloaded_skills_text(agent, context)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = agent.run_conversation(prompt, conversation_history=history, turn_author=KANBAN_TURN_AUTHOR)
 

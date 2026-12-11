@@ -2,6 +2,8 @@
 import json
 import os
 
+import pytest
+
 from agent import kanban_turn_recovery as rec
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
@@ -78,3 +80,53 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
 
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+def _skill_events(path, context):
+    with connect_closing(path) as conn:
+        rows = conn.execute("SELECT run_id, payload FROM task_events WHERE task_id=? AND kind='skills_missing'",
+                            (context["task_id"],)).fetchall()
+    return [(run_id, json.loads(payload)) for run_id, payload in rows]
+
+
+def _stub_skills(monkeypatch, result):
+    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt", lambda *a, **k: result)
+
+
+def test_partial_skill_pin_is_recorded_and_announced(tmp_path, monkeypatch):
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch)
+    _stub_skills(monkeypatch, ("SKILL-A-BODY", ["good-skill"], ["gone-skill"]))
+    agent = _Agent([{"completed": True, "final_response": "done"}])
+
+    session_kanban.run_worker_turns(agent, frame, [])
+
+    assert len(agent.calls) == 1
+    prompt = agent.calls[0][0]
+    assert "gone-skill" in prompt and "kanban_block" in prompt and "SKILL-A-BODY" in prompt
+    assert _skill_events(path, context) == [(context["run_id"], {"missing": ["gone-skill"], "loaded": ["good-skill"]})]
+    assert session_kanban.worker_exit_code(path, context) == 0
+
+
+def test_all_missing_pins_name_the_skills(tmp_path, monkeypatch):
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch)
+    _stub_skills(monkeypatch, ("", [], ["gone-skill"]))
+    agent = _Agent([])
+
+    with pytest.raises(ValueError):
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.calls == []
+    last_output = session_kanban.worker_result(path, context)["last_output"]
+    assert "kanban_skills_unavailable" in last_output and "gone-skill" in last_output
+    assert len(_skill_events(path, context)) == 1
+
+
+def test_resolved_pins_record_nothing(tmp_path, monkeypatch):
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch)
+    _stub_skills(monkeypatch, ("SKILL-A-BODY", ["good-skill"], []))
+    agent = _Agent([{"completed": True, "final_response": "done"}])
+
+    session_kanban.run_worker_turns(agent, frame, [])
+
+    assert _skill_events(path, context) == []
+    assert agent.calls[0][0] == "SKILL-A-BODY\n\nwork"
