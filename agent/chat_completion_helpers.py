@@ -30,6 +30,8 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.chat_completion_helpers_bedrock import (_bedrock_budget_cut_response, _bedrock_converse_call,
+    _finalize_bedrock_relay_events)
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
@@ -52,7 +54,9 @@ from agent.reasoning_summaries import (
     append_streamed_reasoning_detail, separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.run_budget import run_budget_expired
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
+from agent.turn_preflight_gate import StreamBudgetCut
 from tools.terminal_tool_lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 
@@ -439,17 +443,18 @@ def openai_codex_stale_timeout_floor(est_tokens: int) -> float:
     return 0.0
 
 
-def _bound_openai_codex_stale_timeout(stale_timeout: float, est_tokens: int) -> float:
-    """Apply the openai-codex stale bounds: raise to ``openai_codex_stale_timeout_floor``
-    so healthy gateway-scale requests aren't aborted mid-prefill, then clamp to the flat
-    HERMES_CODEX_HARD_TIMEOUT_SECONDS ceiling (#64507, default 1500s — above the max
-    floor, a backstop for a request that emits SOME events then wedges; 0 disables).
-    Shared by the worker watchdogs and the inline cron path (#69734)."""
+def _bound_openai_codex_stale_timeout(stale_timeout: float, est_tokens: int, *, agent=None) -> float:
+    """Apply openai-codex bounds: context floor, HERMES_CODEX_HARD_TIMEOUT_SECONDS (#64507),
+    then ``cap_to_run_budget`` for implicit timeouts so the floor never outlives ``run_budget_seconds``."""
     floor = openai_codex_stale_timeout_floor(est_tokens)
     if floor:
         stale_timeout = max(stale_timeout, floor)
     hard_timeout = env_float("HERMES_CODEX_HARD_TIMEOUT_SECONDS", 1500.0)
-    return min(stale_timeout, hard_timeout) if hard_timeout > 0 else stale_timeout
+    stale_timeout = min(stale_timeout, hard_timeout) if hard_timeout > 0 else stale_timeout
+    is_explicit = getattr(agent, "_stale_timeout_is_explicit", None) if agent is not None else None
+    if agent is not None and not (callable(is_explicit) and is_explicit() is True):
+        return cap_to_run_budget(agent, stale_timeout)
+    return stale_timeout
 
 
 def _validated_openrouter_provider_sort(raw_sort: Any) -> Optional[str]:
@@ -679,12 +684,11 @@ def cap_to_run_budget(agent, timeout: float) -> float:
     """Cap an IMPLICIT stale timeout at half the remaining --run-budget (>= 60s), so one hung
     call can't outlive the run and the wrap-up notice stays reachable (#97968). Shared by the
     streaming and non-streaming resolvers; callers skip it for explicit user settings."""
-    run_budget = getattr(agent, "run_budget_seconds", None)
-    started = getattr(agent, "_run_budget_started_at", None)
-    if not run_budget or not started:
+    run_budget, started = getattr(agent, "run_budget_seconds", None), getattr(agent, "_run_budget_started_at", None)
+    if (isinstance(run_budget, bool) or not isinstance(run_budget, (int, float)) or not (run_budget > 0)
+            or isinstance(started, bool) or not isinstance(started, (int, float)) or not (started > 0)):
         return timeout
-    remaining = float(run_budget) - (time.time() - float(started))
-    return min(timeout, max(60.0, remaining * 0.5))
+    return min(timeout, max(60.0, (float(run_budget) - (time.time() - float(started))) * 0.5))
 
 
 def _cloud_stale_timeout_for(agent, api_kwargs: dict) -> float:
@@ -726,35 +730,6 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
         form for cand in base_candidates
         for form in (cand, re.sub(r"(?<=\d)-(?=\d)", ".", cand), re.sub(r"(?<=\d)\.(?=\d)", "-", cand)))
     return next((f for f in map(get_reasoning_stale_timeout_floor, candidates) if f is not None), None)
-
-
-def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=None):
-    """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3 directly) with the
-    adapter's shared recovery: a cachePoint rejection (Nova: toolConfig.tools, #97281) or a replayed sealed
-    reasoning rejection resends once without the offending blocks inside the same attempt; a streaming IAM
-    denial hands off to ``on_stream_denied(client, kwargs, exc)``; a stale connection evicts the cached
-    client so the outer retry builds a fresh pool. Streaming returns the event stream; else a SimpleNamespace."""
-    from agent.bedrock_adapter import (_get_bedrock_runtime_client, invalidate_runtime_client,
-        is_stale_connection_error, is_streaming_access_denied_error, normalize_converse_response,
-        recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection)
-    region = api_kwargs.pop("__bedrock_region__", "us-east-1")
-    api_kwargs.pop("__bedrock_converse__", None)
-    client = _get_bedrock_runtime_client(region, api_kwargs.get("modelId"))  # the active model's timeout
-    method = client.converse_stream if stream else client.converse
-    finish = (lambda raw: raw.get("stream", [])) if stream else normalize_converse_response
-    try:
-        raw_response = method(**api_kwargs)
-    except Exception as exc:
-        retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
-                        or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
-        if retry_kwargs is not None:
-            return finish(method(**retry_kwargs))
-        if on_stream_denied is not None and is_streaming_access_denied_error(exc):
-            return on_stream_denied(client, api_kwargs, exc)
-        if is_stale_connection_error(exc):
-            invalidate_runtime_client(region)
-        raise
-    return finish(raw_response)
 
 
 def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
@@ -843,7 +818,7 @@ def _resolve_direct_stale_timeout(agent, api_kwargs: dict) -> float:
         return float("inf")
     base_url = getattr(agent, "base_url", None)
     if getattr(agent, "api_mode", None) == "codex_responses" and not (base_url and is_local_endpoint(base_url)):
-        return _bound_openai_codex_stale_timeout(float(value), estimate_request_context_tokens(api_kwargs))
+        return _bound_openai_codex_stale_timeout(float(value), estimate_request_context_tokens(api_kwargs), agent=agent)
     return float(value)
 
 
@@ -1189,7 +1164,7 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
     local = bool(base_url) and is_local_endpoint(base_url)
     if codex and not local:
         codex_floor = openai_codex_stale_timeout_floor(est_tokens)
-        stale_timeout = _bound_openai_codex_stale_timeout(stale_timeout, est_tokens)
+        stale_timeout = _bound_openai_codex_stale_timeout(stale_timeout, est_tokens, agent=agent)
 
     idle_default = max(effort_floor, next(
         (default for threshold, default in ((100_000, 180.0), (50_000, 120.0), (10_000, 60.0)) if est_tokens > threshold),
@@ -1231,8 +1206,9 @@ def _resolve_nonstream_watchdogs(agent, api_kwargs: dict) -> _NonStreamWatchdogs
                 base_url, ttfb_timeout, local_ceiling)
             ttfb_timeout = local_ceiling
     if ttfb_enabled and not ttfb_explicit:
-        # High-effort thinking precedes the first event; the floor outranks the cap.
+        # High-effort thinking precedes the first event (floor beats TTFB_MAX); hosted calls obey --run-budget.
         ttfb_timeout = max(ttfb_timeout, effort_floor)
+        ttfb_timeout = ttfb_timeout if local else cap_to_run_budget(agent, ttfb_timeout)
 
     # An operator-set idle timeout keeps first-event semantics; only the implicit
     # default defers arming until model progress. Sentinel: env_float returns the
@@ -2523,16 +2499,6 @@ def _stream_codex_passthrough(agent, api_kwargs: dict, on_first_delta):
         agent._codex_on_first_delta = None
 
 
-def _finalize_bedrock_relay_events(events):
-    """Relay finalizer for Bedrock: a stream without messageStop has no complete
-    response to record, so return None and let the live consumer raise (#109988)."""
-    from agent.bedrock_adapter import stream_converse_with_callbacks
-    try:
-        return stream_converse_with_callbacks({"stream": list(events)})
-    except EmptyStreamError:
-        return None
-
-
 class _BedrockStream:
     """Bedrock Converse streaming: boto3 ``converse_stream()`` on a worker thread
     with real-time delta callbacks, polled by an interrupt / stale-event watchdog
@@ -2621,17 +2587,29 @@ class _BedrockStream:
                 completed_response_predicate=lambda response: bool(getattr(response, "choices", None)),
                 metadata=_relay_stream_metadata(agent, "custom"), defer_logical_completion=True)
             wants_reasoning = agent.reasoning_callback or agent.stream_delta_callback or plugin_reasoning_observer
+            # The --run-budget deadline (#127773): the adapter's interrupt break is the only clean
+            # stop, since boto3's event loop has no external cancel.
+            budget, seen = StreamBudgetCut(agent), {"message_stop": False}
+
+            def _watch_message_stop(events):
+                for event in events:
+                    seen["message_stop"] = seen["message_stop"] or "messageStop" in event
+                    yield event
+
             try:
-                streamed_response = stream_converse_with_callbacks({"stream": stream},
+                streamed_response = stream_converse_with_callbacks({"stream": _watch_message_stop(stream)},
                     on_text_delta=self._after_first(agent._fire_stream_delta) if agent._has_stream_consumers() else None,
                     on_tool_start=self._after_first(agent._fire_tool_gen_started),
                     on_reasoning_delta=self._after_first(agent._fire_reasoning_delta) if wants_reasoning else None,
-                    on_interrupt_check=lambda: agent._interrupt_requested, on_event=_stamp_event)
+                    on_interrupt_check=lambda: agent._interrupt_requested or budget.reached(), on_event=_stamp_event)
             except EmptyStreamError:
                 # IAM-denied fallback: no stream events, but converse() already completed.
                 if stream.final_response is None:
                     raise
                 streamed_response = None
+            if budget.spent and not seen["message_stop"]:
+                self.result["response"] = _bedrock_budget_cut_response(budget, streamed_response)
+                return
             self.result["response"] = stream.final_response or streamed_response
         except Exception as e:
             self.result["error"] = e
@@ -3057,7 +3035,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # Own watch: the display takes one reasoning representation per chunk, but the plain
         # field is persisted either way and need not mirror the details.
         detail_watch = RunawayStreamWatch()
-        runaway = None
+        runaway, budget = None, StreamBudgetCut(self.agent)  # budget: the --run-budget deadline (#127773)
 
         llamacpp = _streams_llamacpp(self.agent)
 
@@ -3096,8 +3074,8 @@ class _StreamingCall(StreamingWaitMonitor):
 
         for chunk in _iter_provider_stream_chunks(stream, response=lambda: self._attempt_stream_response):
             is_progress = self._take_chunk(_diag, chunk, llamacpp)
-            if self.agent._interrupt_requested:
-                _close_half_read_stream("interrupt_stream_close_failed")
+            if self.agent._interrupt_requested or budget.reached():
+                _close_half_read_stream("run_budget_stream_close_failed" if budget.spent else "interrupt_stream_close_failed")
                 break
             if not self._stream_attempt_is_active(stream_attempt_id):
                 self._discard_stale_stream_chunk(stream_attempt_id, chunk)
@@ -3214,14 +3192,14 @@ class _StreamingCall(StreamingWaitMonitor):
         if stream.final_response is not None:
             return self._adopt_final_response(stream.final_response)
         response = self._finish_chat_stream(stream, role, content_parts, reasoning_parts, tool_calls_acc,
-            "length" if runaway else finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
+            "length" if runaway or budget.spent else finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
             response_id=response_id, upstream_provider=upstream_provider, reasoning_details=reasoning_details,
             refusal_parts=refusal_parts)
         carriers.apply(response)
         if runaway:
             # Cut, not finished: the length path ends the turn on this mark instead of continuing.
             response._runaway_repetition = True
-        return response
+        return budget.mark(response)  # cut, not finished: the length path ends the turn and keeps the text
 
     def _log_runaway_cut(self, channel: str) -> None:
         logger.warning(
@@ -3396,7 +3374,7 @@ class _StreamingCall(StreamingWaitMonitor):
         _stream_context = {"manager": None, "stream": None}
         base_final_message = None
         text_watch, thinking_watch = RunawayStreamWatch(), RunawayStreamWatch()
-        runaway = None
+        runaway, budget = None, StreamBudgetCut(self.agent)  # budget: the --run-budget deadline (#127773)
 
         from agent import relay_llm
         from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
@@ -3428,7 +3406,7 @@ class _StreamingCall(StreamingWaitMonitor):
             for event in stream:
                 saw_stream_event = True
                 self._count_chunk(_diag, event)
-                if self.agent._interrupt_requested:
+                if self.agent._interrupt_requested or budget.reached():
                     break
                 event_type = getattr(event, "type", None)
                 if event_type == "message_stop":
@@ -3460,7 +3438,7 @@ class _StreamingCall(StreamingWaitMonitor):
                             runaway = "reasoning"
                             break
             raw_stream = _stream_context["stream"]
-            if not self.agent._interrupt_requested and raw_stream is not None and not runaway:
+            if not self.agent._interrupt_requested and raw_stream is not None and not runaway and not budget.spent:
                 if not saw_message_stop:
                     raise EmptyStreamError(
                         "Anthropic Messages stream ended before message_stop (possible upstream stream drop)."
@@ -3482,13 +3460,11 @@ class _StreamingCall(StreamingWaitMonitor):
 
         if self.agent._interrupt_requested:
             return None
-        if runaway:
-            self._log_runaway_cut(runaway)
+        if runaway or budget.spent:
             # No message_stop, so no final message: the SDK's snapshot is what streamed so far.
             message = accumulator.response(_stream_context["stream"].current_message_snapshot)
             message.stop_reason = "max_tokens"
-            message._runaway_repetition = True  # same hand-off as the chat_completions wire
-            return message
+            return budget.mark_cut(message, runaway, self._log_runaway_cut)  # same hand-off as the chat_completions wire
         if base_final_message is not None:
             self._check_anthropic_message(base_final_message, tool_drop=False)
             if not stream.output_modified:
@@ -3601,11 +3577,11 @@ class _StreamingCall(StreamingWaitMonitor):
 
         _partial_tool_in_flight = self._forget_invisible_deltas(e)
         if self.deltas_were_sent["yes"]:
-            # Died AFTER tokens were delivered: normally no retry (would duplicate
-            # text). Exception: a tool call in flight — aborting discards it, so
-            # retry TRANSIENT errors (a "reconnecting" marker + duplicated
-            # preamble beats a failed action; no tool has executed yet).
-            if not (_partial_tool_in_flight and _is_transient and attempt < max_retries):
+            # Died AFTER tokens were delivered: no retry (would duplicate text), unless a tool call is in
+            # flight and the error is TRANSIENT (a "reconnecting" marker + duplicated preamble beats a lost
+            # action; no tool has executed yet). Never past the --run-budget deadline (#139234): the
+            # reopened stream's StreamBudgetCut would take it for the grace call and not cut it.
+            if not (_partial_tool_in_flight and _is_transient and attempt < max_retries) or run_budget_expired(self.agent):
                 logger.warning("Streaming failed after partial delivery, not retrying: %s", e)
                 self.result["error"] = e
                 return False
@@ -3619,7 +3595,9 @@ class _StreamingCall(StreamingWaitMonitor):
             self._retry_after_drop(e, attempt, max_retries, mid_tool_call=True, reason="stream_mid_tool_retry_cleanup")
             return True
 
-        if _is_transient or _is_empty_stream:
+        if (_is_transient or _is_empty_stream) and run_budget_expired(self.agent):
+            logger.info("Stream dropped past the run-budget deadline; not reopening it: %s", e)
+        elif _is_transient or _is_empty_stream:
             # Transient network / timeout error: retry with a fresh connection first.
             if attempt < max_retries:
                 self._retry_after_drop(e, attempt, max_retries, mid_tool_call=False, reason="stream_retry_cleanup")
@@ -3648,24 +3626,20 @@ class _StreamingCall(StreamingWaitMonitor):
     def _unmask_server_error_with_nonstreaming(self, e: Exception) -> bool:
         """One non-streaming re-issue when a 5xx killed the stream before any delta.
 
-        Some gateways validate the request only on their non-streaming path and crash
-        opaquely ("500 something went wrong") when streaming — the real 4xx, with its
-        actionable message, never reaches the user through stream retries. One
-        non-streaming probe per 60s window (timestamped on the agent: each outer retry
-        builds a fresh _StreamingCall, so an instance flag would re-probe every attempt)
-        surfaces it: on success the response is delivered for this turn WITHOUT latching
-        non-streaming (a transient gateway 500 must not permanently disable streaming);
-        on a probe 4xx that error REPLACES the opaque 5xx; any other probe failure keeps
-        the original error. The successful delivery is bracketed by its own stream
-        start/end pair (the failed attempt already emitted a terminal end), and a response
-        that cannot be replayed propagates ``e``. The probe runs on this worker thread while
-        the stream monitor still polls, so its stale check is suspended for the probe's
-        duration (the probe has its own non-streaming watchdog). Interrupts re-raise (the outer handler routes them), and a /stop that arrived before
-        this point suppresses the probe entirely — the loop's pre-retry interrupt check owns
-        that decision, so a pending stop must not buy one more request.
+        Some gateways validate the request only on their non-streaming path and crash opaquely ("500 something
+        went wrong") when streaming — the real 4xx, with its actionable message, never reaches the user through
+        stream retries. One non-streaming probe per 60s window (timestamped on the agent: each outer retry
+        builds a fresh _StreamingCall, so an instance flag would re-probe every attempt) surfaces it: on success
+        the response is delivered for this turn WITHOUT latching non-streaming (a transient gateway 500 must not
+        permanently disable streaming); on a probe 4xx that error REPLACES the opaque 5xx; any other probe
+        failure keeps the original error. The successful delivery is bracketed by its own stream start/end pair
+        (the failed attempt already emitted a terminal end), and a response that cannot be replayed propagates
+        ``e``. The probe runs on this worker thread while the stream monitor still polls, so its stale check is
+        suspended for the probe's duration (the probe has its own non-streaming watchdog). Interrupts re-raise;
+        a pending /stop or a spent --run-budget suppresses the probe: neither may buy one more request.
         True = handled (caller must not overwrite result); False = propagate ``e``.
         """
-        if getattr(self.agent, "_interrupt_requested", False):
+        if getattr(self.agent, "_interrupt_requested", False) or run_budget_expired(self.agent):
             return False
         if _streams_llamacpp(self.agent):
             # Same error either way, and the router can't cancel this probe once its watchdog gives up.
