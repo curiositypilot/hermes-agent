@@ -82,9 +82,10 @@ KANBAN_DEFAULTS = {
         ],
         # System prompt of a dispatcher-owned worker (agent/kanban_worker_protocol.py
         # lean_worker_prompt): "lean" drops SOUL.md and the skills index and puts a two-line
-        # preamble (ask before external actions, privacy, plain handoff summaries) in SOUL's place,
-        # ~1.6k tok/call; "full" keeps both. Chat, cron and delegate prompts are unaffected. An
-        # unknown value warns and uses this default. Context ablation eval t_6fcfe5a4 / t_f075a398.
+        # preamble (ask before external actions, privacy, plain handoff summaries) plus SOUL.md's
+        # Voice section in SOUL's place, ~2.3k tok/call less; "full" keeps both. Chat, cron and
+        # delegate prompts are unaffected. An unknown value warns and uses this default. Context
+        # ablation eval t_6fcfe5a4 / t_f075a398 / t_5f7e4221.
         "worker_prompt": "lean",
         # Worker sandbox (hermes_cli/kanban_sandbox.py): "off" | "bwrap" (bubblewrap, Linux), read at
         # every spawn. Run `hermes kanban sandbox-selftest` on the host before turning it on.

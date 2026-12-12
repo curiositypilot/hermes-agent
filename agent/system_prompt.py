@@ -587,7 +587,7 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     Returns ``(parts, soul_loaded)``."""
     from agent.delegation_context import owned_kanban_task
 
-    if _kwp.lean_worker_prompt(): return [_kwp.LEAN_WORKER_PREAMBLE], True  # fork: True = SOUL slot filled, context files skip SOUL
+    if _kwp.lean_worker_prompt(): return [_kwp.lean_worker_identity(ctx_len, _agent_home(agent))], True  # fork: True = SOUL slot filled, context files skip SOUL
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent),
                                      drop_chat_only=bool(owned_kanban_task())) if wants_soul else None
