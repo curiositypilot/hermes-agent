@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.delegation_context import owned_kanban_task
+from agent import kanban_worker_protocol as _kwp  # fork: kanban.worker_prompt (t_f075a398)
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
     HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS,
@@ -304,6 +305,7 @@ def _skills_prompt(agent: Any) -> str:
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
+    if _kwp.lean_worker_prompt(): return ""  # fork: lean worker prompt has no skills index
     import model_tools
     avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
     try:
@@ -585,6 +587,7 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     Returns ``(parts, soul_loaded)``."""
     from agent.delegation_context import owned_kanban_task
 
+    if _kwp.lean_worker_prompt(): return [_kwp.LEAN_WORKER_PREAMBLE], True  # fork: True = SOUL slot filled, context files skip SOUL
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent),
                                      drop_chat_only=bool(owned_kanban_task())) if wants_soul else None

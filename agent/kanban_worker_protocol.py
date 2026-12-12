@@ -14,6 +14,7 @@ card. The result is computed once at agent init, so it is session-static (prompt
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import sqlite3
@@ -175,6 +176,55 @@ def worker_guidance(task_id: str) -> str:
                        "implementer protocol", task_id, type(exc).__name__, exc)
         shape = _UNKNOWN_SHAPE
     return compose(shape)
+
+
+# Identity slot of a lean worker prompt (kanban.worker_prompt: lean): the two SOUL rules a worker
+# needs (act-vs-ask, privacy) plus the plain-summary rule the context eval's flips asked for.
+LEAN_WORKER_PREAMBLE = (
+    "You are Cosum, MB's agent, working one Kanban task headless. Before anything irreversible or "
+    "external-facing (messages to others, purchases, public posts, deletions), block the card and ask; "
+    "private things stay private.\n"
+    "Write handoff summaries in plain words a teammate can read: what was done and what is needed next. "
+    "Keep card ids, file paths and command output out of the summary prose unless the card's report "
+    "format asks for them; put them in metadata."
+)
+
+_WORKER_PROMPT_FORMS = ("lean", "full")
+
+
+def worker_prompt_form(config) -> str:
+    """``kanban.worker_prompt``: absent → the DEFAULT_CONFIG form; an unknown value → a warning plus
+    that default (same contract as ``tools.tool_search._worker_listing_from``)."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    default = DEFAULT_CONFIG["kanban"]["worker_prompt"]
+    kanban_cfg = config.get("kanban") if isinstance(config, dict) else None
+    if not isinstance(kanban_cfg, dict) or "worker_prompt" not in kanban_cfg:
+        return default
+    raw = kanban_cfg.get("worker_prompt")
+    form = str(raw).strip().lower()
+    if form not in _WORKER_PROMPT_FORMS:
+        logger.warning("kanban.worker_prompt is %r, expected one of %s - using %r.",
+                       raw, "/".join(_WORKER_PROMPT_FORMS), default)
+        return default
+    return form
+
+
+@functools.cache
+def _lean_for_task(task_id: str) -> bool:
+    from hermes_cli.config import load_config_readonly
+
+    return worker_prompt_form(load_config_readonly() or {}) == "lean"
+
+
+def lean_worker_prompt() -> bool:
+    """Whether this execution is a dispatcher-owned worker with the lean prompt (no SOUL.md, no
+    skills index, ``LEAN_WORKER_PREAMBLE`` instead). Read once per task per process, so a config edit
+    mid-run cannot change the prompt on a rebuild (prompt cache)."""
+    from agent.delegation_context import owned_kanban_task
+
+    task_id = owned_kanban_task()
+    return bool(task_id) and _lean_for_task(task_id)
 
 
 def guidance_for(tool_names) -> str:

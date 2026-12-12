@@ -4,8 +4,17 @@ worker, whose prompt carries ~75k API calls a month."""
 
 from types import SimpleNamespace
 
-from agent import system_prompt
+import pytest
+
+from agent import kanban_worker_protocol, system_prompt
 from agent.delegation_context import non_dispatcher_owned_context
+
+
+@pytest.fixture(autouse=True)
+def _full_worker_prompt(monkeypatch):
+    """The slim SOUL applies to kanban.worker_prompt: full; the lean form drops SOUL entirely
+    (tests/agent/test_kanban_lean_prompt.py)."""
+    monkeypatch.setattr(kanban_worker_protocol, "_lean_for_task", lambda _task_id: False)
 
 PLAIN = (
     "# Me\n\nBe kind.\n\n"
