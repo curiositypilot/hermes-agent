@@ -105,3 +105,64 @@ def test_choice_is_fixed_for_the_process(home, monkeypatch):
     _set_worker_prompt(home, "full")
 
     assert build_system_prompt(_agent("kanban", worker=True)) == first
+
+
+VOICE_SOUL = (
+    f"{SOUL_HEADING}\n\nBe kind.\n\n"
+    "<!-- chat-only -->\n## Voice — x\n\nLead with the outcome.\n\n### Shape\n\nShort lines.\n<!-- /chat-only -->\n\n"
+    "## Tests\n\nCheck the root cause.\n\n---\nfooter line\n"
+)
+
+
+def _write_soul(home, text):
+    (home / "SOUL.md").write_text(text, encoding="utf-8")
+
+
+def test_lean_prompt_carries_soul_voice_section(home, monkeypatch):
+    _write_soul(home, VOICE_SOUL)
+    prompt = _worker_prompt(home, monkeypatch, "lean")
+
+    assert PREAMBLE_FIRST_LINE in prompt
+    assert "## Voice — x\n\nLead with the outcome.\n\n### Shape\n\nShort lines." in prompt
+    for absent in (SOUL_HEADING, "Be kind.", "Check the root cause.", "footer line", "chat-only"):
+        assert absent not in prompt
+
+    kwp._lean_for_task.cache_clear()
+    full = _worker_prompt(home, monkeypatch, "full")
+    assert SOUL_HEADING in full and "Check the root cause." in full
+    assert "Lead with the outcome." not in full and PREAMBLE_FIRST_LINE not in full
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    chat = build_system_prompt(_agent("telegram", worker=False))
+    assert SOUL_HEADING in chat and "Lead with the outcome." in chat and "Check the root cause." in chat
+    assert PREAMBLE_FIRST_LINE not in chat and "chat-only" not in chat
+
+
+@pytest.mark.parametrize("text, found", [
+    ("## Voice — x\nbody\n", True),
+    ("## Voice\nbody\n", True),
+    ("## Voicemail rules\nbody\n", False),
+    ("### Voice\nbody\n", False),
+    ("## Other\nsee ## Voice here\nbody\n", False),
+])
+def test_soul_section_matches_heading_only(home, text, found):
+    _write_soul(home, f"{SOUL_HEADING}\n\n{text}")
+
+    section = prompt_builder.soul_section("voice", home_override=home)
+
+    assert (section == text.strip()) if found else section is None
+
+
+def test_lean_prompt_without_voice_section_is_preamble_only(home, monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING, logger="agent.prompt_builder"):
+        prompt = _worker_prompt(home, monkeypatch, "lean")
+
+    assert kwp.LEAN_WORKER_PREAMBLE in prompt and "Be kind." not in prompt
+    assert len([r for r in caplog.records if "no '## voice' section" in r.getMessage()]) == 1
+    assert kwp.lean_worker_identity(None, home) == kwp.LEAN_WORKER_PREAMBLE
+
+    caplog.clear()
+    (home / "SOUL.md").unlink()
+    with caplog.at_level(logging.WARNING, logger="agent.prompt_builder"):
+        assert kwp.lean_worker_identity(None, home) == kwp.LEAN_WORKER_PREAMBLE
+    assert not caplog.records

@@ -179,7 +179,9 @@ def worker_guidance(task_id: str) -> str:
 
 
 # Identity slot of a lean worker prompt (kanban.worker_prompt: lean): the two SOUL rules a worker
-# needs (act-vs-ask, privacy) plus the plain-summary rule the context eval's flips asked for.
+# needs (act-vs-ask, privacy) plus the plain-summary rule the context eval's flips asked for, then
+# SOUL.md's own Voice section (LEAN_WORKER_SOUL_SECTION), read at prompt build so it never drifts from
+# SOUL.md: without it lean summaries scored 1.56 voice against full's 1.81; with it 1.84 (intake t_5f7e4221).
 LEAN_WORKER_PREAMBLE = (
     "You are Cosum, MB's agent, working one Kanban task headless. Before anything irreversible or "
     "external-facing (messages to others, purchases, public posts, deletions), block the card and ask; "
@@ -188,6 +190,17 @@ LEAN_WORKER_PREAMBLE = (
     "Keep card ids, file paths and command output out of the summary prose unless the card's report "
     "format asks for them; put them in metadata."
 )
+LEAN_WORKER_SOUL_SECTION = "voice"
+
+
+def lean_worker_identity(context_length: Optional[int], home) -> str:
+    """The lean identity slot: ``LEAN_WORKER_PREAMBLE`` plus, when SOUL.md under *home* has it, the
+    ``LEAN_WORKER_SOUL_SECTION`` section verbatim (chat-only markers removed)."""
+    from agent.prompt_builder import soul_section
+
+    section = soul_section(LEAN_WORKER_SOUL_SECTION, context_length, home_override=home)
+    return f"{LEAN_WORKER_PREAMBLE}\n\n{section}" if section else LEAN_WORKER_PREAMBLE
+
 
 _WORKER_PROMPT_FORMS = ("lean", "full")
 
@@ -218,8 +231,8 @@ def _lean_for_task(task_id: str) -> bool:
 
 
 def lean_worker_prompt() -> bool:
-    """Whether this execution is a dispatcher-owned worker with the lean prompt (no SOUL.md, no
-    skills index, ``LEAN_WORKER_PREAMBLE`` instead). Read once per task per process, so a config edit
+    """Whether this execution is a dispatcher-owned worker with the lean prompt (no skills index,
+    ``lean_worker_identity`` instead of SOUL.md). Read once per task per process, so a config edit
     mid-run cannot change the prompt on a rebuild (prompt cache)."""
     from agent.delegation_context import owned_kanban_task
 

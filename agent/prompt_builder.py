@@ -1613,6 +1613,27 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         return None
 
 
+def soul_section(key: str, context_length: Optional[int] = None, home_override: Path | None = None) -> Optional[str]:
+    """The ``## `` section of SOUL.md whose heading text before ``—`` is *key* (case-insensitive), heading
+    included, up to the next ``## `` heading or ``---`` line. Chat-only sections count (markers removed).
+    None when SOUL.md is absent or empty, or has no such heading (that case logs a warning)."""
+    content = load_soul_md(context_length, home_override, drop_chat_only=False)
+    if not content:
+        return None
+    section: list[str] | None = None
+    for line in content.splitlines():
+        if section is not None and (line.startswith("## ") or line.strip() == "---"):
+            break
+        if section is None and line.startswith("## ") and line[3:].split("—")[0].strip().lower() == key:
+            section = []
+        if section is not None:
+            section.append(line)
+    if section is None:
+        logger.warning("SOUL.md has no '## %s' section", key)
+        return None
+    return "\n".join(section).strip()
+
+
 def _read_context_file(path: Path) -> str:
     """Stripped text of *path*; "" when missing, empty or unreadable (logged at debug)."""
     if not path.exists():
