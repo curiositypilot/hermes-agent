@@ -50,6 +50,7 @@ from .envelope import agent_note_envelope, chat_envelope, first_line, lookup_ses
 from .invalidate import INVALIDATE_SCHEMA, SUPERSEDES_PARAM, new_id_store, remember_ids, supersede, tool_invalidate
 from .project_tags import gate_retain_tags
 from .recall_log import log_recalled
+from .retain_result import retain_and_report, retained_facts_note
 from .settings import (
     _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL, _DEFAULT_REFLECT_TIMEOUT, _DEFAULT_RETAIN_SOURCE,
     _DEFAULT_TIMEOUT, _HINDSIGHT_GLYPH, _MIN_CLIENT_VERSION, _MIN_VERSION_FOR_UPDATE_MODE_APPEND,
@@ -1767,10 +1768,9 @@ class HindsightMemoryProvider(MemoryProvider):
             return blocked
         item = self._build_retain_kwargs(content, metadata=metadata, tags=tags,
                                          occurred_at=occurred_at, strategy=strategy)
-        logger.debug("Tool hindsight_retain: bank=%s, content_len=%d", self._bank_id, len(content))
-        self._retain_batch(item, bank_id=self._bank_id)
-        logger.debug("Tool hindsight_retain: success")
-        return " ".join(["Memory stored successfully.", *superseded, *notes])
+        return retain_and_report(self, item, superseded, notes)
+
+    _retained_facts_note = retained_facts_note  # (bank_id, doc_id) -> reply head | None
 
     def _project_labels(self, refresh: bool) -> frozenset | None:
         """``_project_slugs``; ``refresh`` drops the cache first (a label added within the TTL)."""
