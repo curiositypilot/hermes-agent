@@ -13,6 +13,8 @@ import logging
 import uuid
 from typing import Any
 
+from .invalidate import _bank_errors
+
 logger = logging.getLogger(__name__)
 
 STORED = "Memory stored successfully."
@@ -34,18 +36,20 @@ def _cut(text: str) -> str:
 
 def retained_facts_note(provider, bank_id: str, doc_id: str) -> str | None:
     """Reply head for document *doc_id*: NOT_STORED on 0 facts, else STORED plus the kept facts.
-    None when the read fails or returns an unexpected shape (the caller falls back to STORED)."""
+    None when the server or loop is unreachable or answers an unexpected shape (the caller falls
+    back to STORED: the retain itself succeeded, so an error reply would invite a duplicate retry).
+    Any other error is a bug and propagates."""
     try:
         resp = provider._run_hindsight_operation(
             lambda c: c.memory.list_memories(bank_id, document_id=doc_id, limit=_LISTED_MAX))
-        total, items = resp.total, list(resp.items or [])
-        texts = [str(item.text) for item in items[:_LISTED_MAX]]
-    except Exception as exc:
+    except (*_bank_errors(), RuntimeError) as exc:  # RuntimeError: _run_sync's loop is unavailable
         logger.debug("Tool hindsight_retain: reading back document %s failed: %s", doc_id, exc, exc_info=True)
         return None
-    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
-        logger.debug("Tool hindsight_retain: unexpected list_memories total %r", total)
+    total, items = getattr(resp, "total", None), getattr(resp, "items", None)
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0 or not isinstance(items, list):
+        logger.debug("Tool hindsight_retain: unexpected list_memories reply %.200r", resp)
         return None
+    texts = [str(getattr(item, "text", "")) for item in items[:_LISTED_MAX]]
     if total == 0:
         return NOT_STORED
     listed = " ".join(f"{n}) {_cut(text)}" for n, text in enumerate(texts, 1))

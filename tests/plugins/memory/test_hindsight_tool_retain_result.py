@@ -91,8 +91,13 @@ def test_at_most_five_listed_count_is_the_total(tmp_path, monkeypatch):
 
 
 def test_failed_read_back_keeps_the_plain_reply(tmp_path, monkeypatch):
-    p, _ = _provider(tmp_path, monkeypatch, list_error=RuntimeError("server gone"))
+    p, _ = _provider(tmp_path, monkeypatch, list_error=ConnectionError("server gone"))
     assert _retain(p) == "Memory stored successfully."
+
+
+def test_read_back_bug_is_not_swallowed(tmp_path, monkeypatch):
+    p, _ = _provider(tmp_path, monkeypatch, list_error=KeyError("bug"))
+    assert "error" in json.loads(p.handle_tool_call("hindsight_retain", {"content": "a note"}))
 
 
 def test_unexpected_listing_shape_keeps_the_plain_reply(tmp_path, monkeypatch):
