@@ -45,7 +45,7 @@ class FakeBank:
             DONE: {"id": DONE, "type": "world", "state": "invalidated", "entities": [], "text": "gone"},
         }
         self.fail_patch = False
-        self.memory = SimpleNamespace(get_memory=self._get, update_memory=self._patch)
+        self.memory = SimpleNamespace(get_memory=self._get, update_memory=self._patch, list_memories=self._list)
         self.arecall = AsyncMock(side_effect=self._recall)
         self.aretain_batch = AsyncMock(side_effect=self._retain)
         self.aclose = AsyncMock()
@@ -72,6 +72,10 @@ class FakeBank:
     async def _retain(self, **kwargs):
         self.calls.append(("retain", kwargs["items"][0]["content"]))
         return SimpleNamespace(operation_id=None)
+
+    async def _list(self, bank_id, document_id, limit):
+        """The tool's read-back of the retained document: extraction kept one fact."""
+        return SimpleNamespace(items=[SimpleNamespace(text="the retained fact")], total=1)
 
     def patches(self):
         return [c for c in self.calls if c[0] == "patch"]
