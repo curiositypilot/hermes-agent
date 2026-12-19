@@ -68,14 +68,14 @@ def test_empty_patterns_do_not_change_retain(tmp_path, monkeypatch, patterns):
 def test_match_latches_the_session_and_keeps_earlier_turns(tmp_path, monkeypatch, caplog):
     p = _provider(tmp_path, monkeypatch, auto_retain_foreign_speaker_patterns=["MARKER"])
     caplog.set_level(logging.DEBUG, logger="plugins.memory.hindsight")
-    secret = "unique-secret-phrase"
+    private_text = "unique-private-phrase"
 
     p.sync_turn("one", "a")
     p.sync_turn("two", "b")
     p._retain_queue.join()
     before = len(_retained_items(p))
 
-    p.sync_turn(f"{secret} marker", "c")
+    p.sync_turn(f"{private_text} marker", "c")
     p.sync_turn("three", "d")
     p.sync_turn("marker again", "e")
     p._retain_queue.join()
@@ -90,7 +90,7 @@ def test_match_latches_the_session_and_keeps_earlier_turns(tmp_path, monkeypatch
     assert len(warnings) == 1
     assert p._session_id in warnings[0].getMessage()
     assert "pattern 0" in warnings[0].getMessage()
-    assert secret not in warnings[0].getMessage()
+    assert private_text not in warnings[0].getMessage()
     assert any("skipped (foreign speaker)" in r.getMessage() for r in caplog.records)
 
 
@@ -270,12 +270,17 @@ def test_stop_and_delete_deletes_once_after_the_pending_retain(tmp_path, monkeyp
     assert seen["bank"] == "test-bank"
 
 
-def test_unsent_turns_are_retained_before_the_delete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("append", [True, False])
+def test_stop_and_delete_drops_the_unsent_tail(tmp_path, monkeypatch, append):
     p = _provider(
         tmp_path,
         monkeypatch,
         retain_every_n_turns=3,
         auto_retain_foreign_speaker_action="stop_and_delete",
+    )
+    monkeypatch.setattr(
+        "plugins.memory.hindsight._check_api_supports_update_mode_append",
+        lambda *_a, **_k: append,
     )
     deleted = {}
 
@@ -285,17 +290,17 @@ def test_unsent_turns_are_retained_before_the_delete(tmp_path, monkeypatch):
     p._client.documents.delete_document = AsyncMock(side_effect=delete)
     p.sync_turn("one", "a")
     p.sync_turn("two", "b")
-    assert _retained_items(p) == []
-
     p.sync_turn("marker", "c")
     p._retain_queue.join()
 
-    texts = _texts(p)
-    assert any("one" in text for text in texts)
-    assert any("two" in text for text in texts)
-    assert not any("marker" in text for text in texts)
+    assert _retained_items(p) == []
     assert deleted["doc"]
     assert p._client.documents.delete_document.await_count == 1
+
+    # A switch must not flush the dropped turns back into the deleted document.
+    p.on_session_switch("sess-2")
+    p._retain_queue.join()
+    assert _retained_items(p) == []
 
 
 def test_delete_404_is_success(tmp_path, monkeypatch, caplog):
@@ -321,17 +326,30 @@ def test_delete_failure_warns_and_does_not_raise(tmp_path, monkeypatch, caplog, 
 
     async def delete(*_args, **_kwargs):
         if status is None:
-            raise RuntimeError("transport down")
+            raise ConnectionError("transport down")
         raise ApiException(status=status, reason="nope")
 
     p._client.documents.delete_document = AsyncMock(side_effect=delete)
-    p.sync_turn("secret-user-text marker", "ok")
+    p.sync_turn("private-user-text marker", "ok")
     p._retain_queue.join()
 
     failed = [r for r in caplog.records if "delete failed" in r.getMessage()]
     assert len(failed) == 1
     assert p._document_id in failed[0].getMessage()
-    assert "secret-user-text" not in failed[0].getMessage()
+    assert "private-user-text" not in failed[0].getMessage()
+
+
+def test_delete_bug_is_not_swallowed_as_a_bank_error(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="plugins.memory.hindsight")
+    p = _provider(tmp_path, monkeypatch, auto_retain_foreign_speaker_action="stop_and_delete")
+    _api_exception()
+    p._client.documents.delete_document = AsyncMock(side_effect=RuntimeError("bug"))
+
+    p.sync_turn("marker", "ok")
+    p._retain_queue.join()
+
+    assert not any("delete failed" in r.getMessage() for r in caplog.records)
+    assert any("Hindsight retain failed: bug" in r.getMessage() for r in caplog.records)
 
 
 def test_wizard_schema_defaults_the_guard_off(tmp_path, monkeypatch):
@@ -358,27 +376,16 @@ def test_strip_quoted_removes_only_complete_spans():
     assert "marker" in strip_quoted("```\nmarker")
 
 
-def _utf8(hexstr: str) -> str:
-    return bytes.fromhex(hexstr).decode()
-
-
-# The spec's pattern, stored as hex so the source stays ASCII.
-_UK_PATTERN = _utf8(
-    "283f3c215c7729d18f5c732b283f3a5c772b5c732b297b302c327d5c772a"
-    "5bd0b0d0b5d0b8d196d0bed183d18fd18ed194d1975dd0bb283f3ad0b07c"
-    "d0b0d181d18c7cd0b0d181d18f29283f215c7729"
-)
-_MERYALA = _utf8(
-    "d0b1d0b5d180d0b820d0b1d196d0bbd18cd188d1962c20d18f20d0bcd196"
-    "d180d18fd0bbd0b020d186d0b8d180d0bad183d0bbd0b5d0bc"
-)
-_PEREDUMALA = _utf8("d181d182d0bed0bf2e20d18f20d0bfd0b5d180d0b5d0b4d183d0bcd0b0d0bbd0b0")
-_HOTILA = _utf8("d18f20d0b1d0b820d185d0bed182d196d0bbd0b0206c65676f")
-_POBACHYLA = _utf8("d18f20d0bdd0b520d0bfd0bed0b1d0b0d187d0b8d0bbd0b0")
-_KUPYV = _utf8("d18f20d0bad183d0bfd0b8d0b220d181d0bad0bbd0b0")
-_POMINJAV = _utf8("d18f20d0bfd0bed0bcd196d0bdd18fd0b220d187d0bed185d0bbd0b0")
-_VONA = _utf8("d0b2d0bed0bdd0b020d0bcd196d180d18fd0bbd0b0")
-_GOLOSYLA = _utf8("d18f20d0b3d0bed0bbd0bed181d0b8d0bbd0b0")
+# The spec's pattern and its must-match / must-not-match lines.
+_UK_PATTERN = r"(?<!\w)я\s+(?:\w+\s+){0,2}\w*[аеиіоуяюєї]л(?:а|ась|ася)(?!\w)"
+_MERYALA = "бери більші, я міряла циркулем"
+_PEREDUMALA = "стоп. я передумала"
+_HOTILA = "я би хотіла lego"
+_POBACHYLA = "я не побачила"
+_KUPYV = "я купив скла"
+_POMINJAV = "я поміняв чохла"
+_VONA = "вона міряла"
+_GOLOSYLA = "я голосила"
 
 
 def _uk_provider(tmp_path, monkeypatch, **overrides):

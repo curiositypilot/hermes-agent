@@ -9,6 +9,7 @@ does not latch the person who pasted it.
 
 ``stop_and_delete`` also removes the session document, but only after retains
 already queued have landed. Deleting first lets the in-flight retain recreate it.
+Turns buffered but not yet sent are dropped, not retained.
 """
 
 from __future__ import annotations
@@ -185,66 +186,36 @@ def _enqueue_delete(provider: Any) -> None:
     The job is itself an unfinished queue task, so the wait passes exclude_self.
     Calling ``_wait_for_retains_drained`` without that burns the timeout waiting
     on itself and the in-flight retain can recreate the document after a delete.
+    A failing job is logged by the writer loop.
     """
     if provider._shutting_down.is_set():
         return
-    try:
-        _flush_unsent(provider)
-        document_id, _update_mode = provider._resolve_retain_target(provider._document_id)
-        bank_id = provider._bank_id
-        timeout = _delete_wait_timeout(provider)
-    except Exception as exc:
-        logger.warning(
-            "Hindsight foreign-speaker delete was not queued for session %s: %s",
-            getattr(provider, "_session_id", ""),
-            type(exc).__name__,
-            exc_info=True,
-        )
-        return
+    _drop_unsent(provider)
+    document_id, _update_mode = provider._resolve_retain_target(provider._document_id)
+    bank_id = provider._bank_id
+    timeout = _delete_wait_timeout(provider)
 
     def _job() -> None:
-        try:
-            if not provider._wait_for_retains_drained(timeout, exclude_self=True):
-                logger.warning(
-                    "Hindsight foreign-speaker delete for document %s waited "
-                    "and the retain did not finish; deleting anyway",
-                    document_id,
-                )
-            _delete_document(provider, bank_id, document_id)
-        except Exception as exc:
+        if not provider._wait_for_retains_drained(timeout, exclude_self=True):
             logger.warning(
-                "Hindsight foreign-speaker delete failed for document %s: %s",
+                "Hindsight foreign-speaker delete for document %s waited "
+                "and the retain did not finish; deleting anyway",
                 document_id,
-                type(exc).__name__,
-                exc_info=True,
             )
+        _delete_document(provider, bank_id, document_id)
 
     provider._enqueue_retain(_job)
 
 
-def _flush_unsent(provider: Any) -> None:
-    """Queue turns buffered but not yet handed to the writer, so the delete removes them.
+def _drop_unsent(provider: Any) -> None:
+    """Forget buffered turns: the delete removes the document they would land in.
 
-    ``retain_every_n_turns`` > 1 leaves a tail in ``_session_turns``. A later
-    session-switch flush would recreate the document after we deleted it.
-    The matching turn has not been buffered and has not bumped the counter, so
-    ``counter % every`` is the unsent tail.
+    Retaining them first pays for extraction on content deleted a moment later,
+    and on a server without ``update_mode=append`` the buffer keeps every turn,
+    so a later session-switch flush would recreate the deleted document.
     """
-    every = provider._retain_every_n_turns
-    unsent = provider._turn_counter % every if every else 0
-    if unsent <= 0 or not provider._session_turns or provider._shutting_down.is_set():
-        return
-    turns = provider._session_turns[-unsent:]
-    if not turns:
-        return
-    document_id, update_mode = provider._resolve_retain_target(provider._document_id)
-    provider._enqueue_retain(provider._make_turn_retain_job(
-        turns, document_id=document_id, update_mode=update_mode,
-        label="flush-before-foreign-delete",
-    ))
-    if update_mode == "append":
-        provider._session_turns.clear()
-        provider._last_retained_turn_count = 0
+    provider._session_turns.clear()
+    provider._last_retained_turn_count = 0
 
 
 def _delete_wait_timeout(provider: Any) -> float:
@@ -259,13 +230,15 @@ def _delete_wait_timeout(provider: Any) -> float:
 
 def _delete_document(provider: Any, bank_id: str, document_id: str) -> None:
     """DELETE /v1/default/banks/{bank}/documents/{document_id}. 404 is success."""
+    from .invalidate import _bank_errors
+
     try:
-        # SDK method serializes to that DELETE. Error types match invalidate.py.
+        # SDK method serializes to that DELETE.
         provider._run_hindsight_operation(
             lambda client: client.documents.delete_document(bank_id, document_id)
         )
-    except Exception as exc:
-        if _http_status(exc) == 404:
+    except _bank_errors() as exc:
+        if getattr(exc, "status", None) == 404:
             logger.debug(
                 "Hindsight foreign-speaker delete: document %s already gone",
                 document_id,
@@ -277,28 +250,3 @@ def _delete_document(provider: Any, bank_id: str, document_id: str) -> None:
             type(exc).__name__,
             exc_info=True,
         )
-
-
-def _http_status(exc: BaseException) -> int | None:
-    if not _is_http_error(exc):
-        return None
-    status = getattr(exc, "status", None)
-    try:
-        return int(status) if status is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _is_http_error(exc: BaseException) -> bool:
-    types: tuple[type, ...] = ()
-    try:
-        from hindsight_client_api.exceptions import ApiException
-        types = (ApiException,)
-    except ImportError:
-        pass
-    try:
-        import aiohttp
-        types = (*types, aiohttp.ClientResponseError)
-    except ImportError:
-        pass
-    return bool(types) and isinstance(exc, types)
