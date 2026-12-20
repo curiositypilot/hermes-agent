@@ -44,6 +44,7 @@ from .embedded import (
     _export_port_health_grace_timeout, _load_simple_env, _local_runtime_hint, _materialize_embedded_profile_env,
     _may_rewrite_profile_env,
 )
+from . import foreign_speaker
 from . import state_lines
 from .data_class_gate import policy_egress_block
 from .envelope import agent_note_envelope, chat_envelope, first_line, lookup_session_title
@@ -637,10 +638,6 @@ class HindsightMemoryProvider(MemoryProvider):
     def unavailable_reason(self) -> str:
         """Install hint for an unavailable local_embedded runtime (is_available() gates
         initialize() out, so the hint it would log never fires; agent_init shows this).
-
-        ``is_available()`` returns False for local modes when the embedded runtime can't be imported, so
-        ``initialize()`` — and the hint it would log — is never reached (#7718). Surface the install
-        guidance here, where agent_init warns about an unavailable provider.
         """
         try:
             if _load_config().get("mode", "cloud") not in _LOCAL_MODES:
@@ -732,7 +729,7 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "reflect_timeout", "description": "Timeout in seconds for reflect (hindsight_reflect tool and reflect prefetch), which runs an LLM loop server-side and needs longer than recall/retain", "default": _DEFAULT_REFLECT_TIMEOUT},
             {"key": "idle_timeout", "description": "Embedded daemon idle timeout in seconds (0 disables auto-shutdown)", "default": _DEFAULT_IDLE_TIMEOUT, "when": {"mode": "local_embedded"}},
             {"key": "port_health_grace_timeout", "description": "Seconds to wait for a slow daemon /health before treating it as stale (raise on busy/low-resource hosts; blank uses the 30s default)", "default": "", "when": {"mode": "local_embedded"}},
-        ]
+        ] + foreign_speaker.schema_fields()
 
     # -- client -------------------------------------------------------------
 
@@ -885,7 +882,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return False
         return str(getattr(resp, "status", "") or "").lower() in {"completed", "failed"}
 
-    def _wait_for_retains_drained(self, timeout: float) -> bool:
+    def _wait_for_retains_drained(self, timeout: float, *, exclude_self: bool = False) -> bool:
         """Block up to *timeout* s for the last retain to become recall-visible
         (prefetch thread only, never the reply path). Two barriers on one budget:
         (1) the writer queue drains — polls ``unfinished_tasks`` rather than
@@ -894,7 +891,9 @@ class HindsightMemoryProvider(MemoryProvider):
         durability). False on timeout/shutdown."""
         deadline = None if timeout <= 0 else time.monotonic() + timeout
         expired = lambda: deadline is not None and time.monotonic() >= deadline
-        while self._retain_queue.unfinished_tasks > 0:
+        # A writer job waiting here is itself an unfinished task; count it out.
+        pending_floor = 1 if exclude_self else 0
+        while self._retain_queue.unfinished_tasks > pending_floor:
             if self._shutting_down.is_set():
                 return False
             if expired():
@@ -948,12 +947,6 @@ class HindsightMemoryProvider(MemoryProvider):
         *fallback_document_id* (per-process unique) and no update_mode — the only
         way the resume-overwrite fix works there. The /version probe targets the
         embedded client's dynamic per-profile port when running, else api_url.
-
-        On Hindsight ≥ 0.5.0 the API supports ``update_mode='append'``, which lets us reuse a stable
-        session-scoped ``document_id`` across process lifecycles without overwriting prior turns. On older
-        APIs we fall back to *fallback_document_id* (the per-process unique ``f"{session_id}-{start_ts}"``
-        minted at initialize / switch time) and don't pass ``update_mode`` at all — that's the only way the
-        resume-overwrite fix (#6654) keeps working on legacy servers.
         """
         url = getattr(self._client, "url", None) if self._mode == "local_embedded" else None
         probe_url = str(url) if url else (self._api_url or "")
@@ -985,6 +978,7 @@ class HindsightMemoryProvider(MemoryProvider):
             setattr(self, f"_{name}", str(kwargs.get(name) or "").strip())
         self._turn_index = self._last_retained_turn_count = 0
         self._session_turns = []
+        foreign_speaker.clear_latch(self)
         self._handed_hermes_home = str(kwargs.get("hermes_home") or "").strip()
         self._session_assistant_texts = _lookup_session_assistant_texts(
             self._handed_hermes_home, self._session_id
@@ -1095,6 +1089,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._retain_contexts = _normalize_retain_contexts(cfg.get("retain_contexts"))
         self._retain_kanban_workers = _parse_bool_setting(cfg.get("retain_kanban_workers"), True)
         self._auto_retain_skip_sources = _normalize_skip_sources(cfg.get("auto_retain_skip_sources"))
+        foreign_speaker.apply_config(self, cfg)
         # Each distinct tag set is its own consolidation scope on the server, so per-session tags
         # keep conversation facts from ever consolidating with each other. session_id and
         # parent_session_id stay in the item metadata either way.
@@ -1684,7 +1679,6 @@ class HindsightMemoryProvider(MemoryProvider):
         why = ("auto_retain disabled" if not self._auto_retain
                else "shutting down" if self._shutting_down.is_set()
                else self._auto_retain_block_reason
-               or self._turn_skip_reason(assistant_content)
                # Before buffering: on_session_switch flushes _session_turns without a re-check.
                or self._policy_egress_block("retain"))
         if why:
@@ -1692,6 +1686,11 @@ class HindsightMemoryProvider(MemoryProvider):
             return
         if session_id:
             self._session_id = str(session_id).strip()
+        if foreign_speaker.blocks_turn(self, user_content):
+            return
+        if content_why := self._turn_skip_reason(assistant_content):
+            logger.debug("sync_turn: skipped (%s)", content_why)
+            return
 
         self._session_turns.append(json.dumps(self._build_turn_messages(user_content, assistant_content), ensure_ascii=False))
         self._turn_counter = self._turn_index = self._turn_counter + 1
@@ -1948,6 +1947,7 @@ class HindsightMemoryProvider(MemoryProvider):
         )
         self._first_user_line = self._last_turn_at = ""
         self._turn_counter = self._turn_index = self._last_retained_turn_count = 0
+        foreign_speaker.clear_latch(self)
         logger.debug("Hindsight on_session_switch: new_session=%s parent=%s reset=%s doc=%s",
                      self._session_id, self._parent_session_id, reset, self._document_id)
 
