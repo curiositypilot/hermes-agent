@@ -127,8 +127,9 @@ def decompose_triage_task(
             (task_id,),
         ).fetchone():
             return None
+        anchor = _worktree_children_anchor(root_row, children)
         child_ids = [
-            _insert_decomposed_child(conn, task_id, root_row, child, author, now)
+            _insert_decomposed_child(conn, task_id, root_row, child, author, now, anchor)
             for child in children
         ]
         # Sibling edges within the decomposed graph.
@@ -166,19 +167,39 @@ def decompose_triage_task(
     return child_ids
 
 
+def _worktree_children_anchor(root_row: sqlite3.Row, children: list[dict]) -> Optional[str]:
+    """Main repo of the root's workspace, when some worktree child needs one.
+
+    Only asks git when a child would otherwise store no path, so non-worktree
+    fan-outs never shell out inside the write transaction.
+    """
+    root_ws_kind = root_row["workspace_kind"] or "scratch"
+    if not any(
+        (c.get("workspace_kind") or root_ws_kind) == "worktree" and not c.get("workspace_path")
+        for c in children
+    ):
+        return None
+    from hermes_cli.kanban_db_workspace import main_repo_root
+
+    return main_repo_root(root_row["workspace_path"])
+
+
 def _insert_decomposed_child(
     conn: sqlite3.Connection, root_id: str, root_row: sqlite3.Row, child: dict,
-    author: Optional[str], now: int,
+    author: Optional[str], now: int, worktree_anchor: Optional[str] = None,
 ) -> str:
     """Insert one decomposed child as ``todo`` (linked under the root later so
     the dispatcher only ever sees a coherent graph); returns its id.
 
     Workspace: per-child override wins, else inherit the root's kind. Path
     inherits only when kinds match (a 'dir' child must not point at the
-    root's worktree) and NEVER for worktrees — siblings dispatch concurrently
-    and one shared checkout would put them all on the first sibling's branch
-    with no lock; leaving it unset makes dispatch materialize a fresh
-    ``<repo>/.worktrees/<child-id>`` per child from the board anchor.
+    root's worktree) and NEVER verbatim for worktrees — siblings dispatch
+    concurrently and one shared checkout would put them all on the first
+    sibling's branch with no lock. A worktree child stores the root's main
+    repo (``worktree_anchor``) so dispatch materializes a fresh
+    ``<repo>/.worktrees/<child-id>`` per child even on a board with no
+    ``default_workdir``; with no git checkout to derive it from, it stays
+    unset and the board anchor applies.
     """
     from hermes_cli.kanban_db import (
         _new_task_id, _canonical_assignee, _append_event,
@@ -189,7 +210,7 @@ def _insert_decomposed_child(
     if child.get("workspace_path"):
         child_ws_path = child.get("workspace_path")
     elif child_ws_kind == "worktree":
-        child_ws_path = None
+        child_ws_path = worktree_anchor
     elif child_ws_kind == root_ws_kind:
         child_ws_path = root_row["workspace_path"]
     else:

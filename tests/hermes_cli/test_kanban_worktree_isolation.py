@@ -7,8 +7,9 @@ on whatever branch was there, letting sibling workers run concurrently in
 one directory on one branch (cross-task provenance corruption, no lock).
 
 Two-part fix under test:
-- ``decompose_triage_task`` leaves worktree children's ``workspace_path``
-  unset so each child materializes its own ``<repo>/.worktrees/<child-id>``.
+- ``decompose_triage_task`` never copies the root's worktree path: a worktree
+  child stores the root's main repo (or nothing when the root is not in a git
+  checkout), so each child materializes its own ``<repo>/.worktrees/<child-id>``.
 - ``_resolve_worktree_workspace`` falls back to a fresh per-task worktree
   when the requested path is occupied by another task's branch (heals
   pre-existing rows that still carry a shared path).
@@ -102,6 +103,70 @@ def test_decompose_worktree_children_get_own_workspace(kanban_home):
             assert row["workspace_path"] is None
 
 
+def test_decompose_worktree_children_anchor_on_root_repo_without_board_default(
+    kanban_home, tmp_path,
+):
+    """A board with no default_workdir still dispatches worktree children:
+    each stores the root's main repo, never the root's linked worktree."""
+    repo = _make_repo(tmp_path)
+    root_wt = _add_worktree(repo, repo / ".worktrees" / "root", "wt/root")
+    assert not (kb.read_board_metadata(kb.get_current_board()).get("default_workdir") or "")
+
+    with kbc.connect() as conn:
+        root = kb.create_task(
+            conn, title="build the feature", triage=True,
+            workspace_kind="worktree", workspace_path=str(root_wt),
+        )
+        child_ids = decompose_triage_task(
+            conn,
+            root,
+            root_assignee="orchestrator",
+            children=[
+                {"title": "spec it", "assignee": "alice", "parents": []},
+                {"title": "implement it", "assignee": "bob", "parents": [0]},
+                {"title": "notes", "assignee": "carol", "parents": [],
+                 "workspace_kind": "scratch"},
+            ],
+            author="decomposer",
+        )
+        assert child_ids is not None and len(child_ids) == 3
+        tasks = [t for cid in child_ids if (t := kb.get_task(conn, cid)) is not None]
+    assert len(tasks) == 3
+
+    for task in tasks[:2]:
+        assert task.workspace_kind == "worktree"
+        assert Path(task.workspace_path or "").resolve() == repo.resolve()
+        workspace, branch = kbw._resolve_worktree_workspace(task)
+        assert workspace == (repo / ".worktrees" / task.id).resolve()
+        assert branch == f"wt/{task.id}"
+    assert tasks[2].workspace_kind == "scratch"
+    assert tasks[2].workspace_path is None
+
+
+def test_decompose_relative_root_path_never_anchors_children_on_cwd_repo(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """A relative root worktree path must not hand children the CWD's repo."""
+    cwd_repo = _make_repo(tmp_path)
+    monkeypatch.chdir(cwd_repo)
+
+    with kbc.connect() as conn:
+        root = kb.create_task(
+            conn, title="build the feature", triage=True,
+            workspace_kind="worktree", workspace_path="rel/repo/.worktrees/root",
+        )
+        child_ids = decompose_triage_task(
+            conn,
+            root,
+            root_assignee="orchestrator",
+            children=[{"title": "implement it", "assignee": "bob", "parents": []}],
+            author="decomposer",
+        )
+        assert child_ids is not None and len(child_ids) == 1
+        child = kb.get_task(conn, child_ids[0])
+    assert child is not None
+    assert child.workspace_kind == "worktree"
+    assert child.workspace_path is None
 
 
 def test_resolve_worktree_falls_back_when_path_occupied(kanban_home, tmp_path):
