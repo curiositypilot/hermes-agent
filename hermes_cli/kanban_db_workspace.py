@@ -692,11 +692,15 @@ def main_repo_root(path: Optional[str]) -> Optional[str]:
     A linked worktree resolves to its main repo (the parent of the shared
     ``.git``), so a worktree anchor never points at another task's checkout.
     *path* may not exist yet (an unmaterialized ``<repo>/.worktrees/<id>``):
-    the nearest existing ancestor answers.
+    the nearest existing ancestor answers. A relative *path* answers ``None``:
+    git would resolve it against the process CWD, not the card's repo.
     """
     if not path or not str(path).strip():
         return None
-    start = _nearest_existing_path(Path(str(path).strip()).expanduser())
+    candidate = Path(str(path).strip()).expanduser()
+    if not candidate.is_absolute():
+        return None
+    start = _nearest_existing_path(candidate)
     common = _git_common_dir(start)
     if common is None:
         return None

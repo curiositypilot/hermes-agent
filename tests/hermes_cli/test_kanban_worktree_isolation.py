@@ -143,6 +143,32 @@ def test_decompose_worktree_children_anchor_on_root_repo_without_board_default(
     assert tasks[2].workspace_path is None
 
 
+def test_decompose_relative_root_path_never_anchors_children_on_cwd_repo(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """A relative root worktree path must not hand children the CWD's repo."""
+    cwd_repo = _make_repo(tmp_path)
+    monkeypatch.chdir(cwd_repo)
+
+    with kbc.connect() as conn:
+        root = kb.create_task(
+            conn, title="build the feature", triage=True,
+            workspace_kind="worktree", workspace_path="rel/repo/.worktrees/root",
+        )
+        child_ids = decompose_triage_task(
+            conn,
+            root,
+            root_assignee="orchestrator",
+            children=[{"title": "implement it", "assignee": "bob", "parents": []}],
+            author="decomposer",
+        )
+        assert child_ids is not None and len(child_ids) == 1
+        child = kb.get_task(conn, child_ids[0])
+    assert child is not None
+    assert child.workspace_kind == "worktree"
+    assert child.workspace_path is None
+
+
 def test_resolve_worktree_falls_back_when_path_occupied(kanban_home, tmp_path):
     repo = _make_repo(tmp_path)
     occupied = _add_worktree(repo, repo / ".worktrees" / "sibling", "wt/sibling")
