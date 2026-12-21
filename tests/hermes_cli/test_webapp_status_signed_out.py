@@ -1,9 +1,10 @@
-"""The gateway's Webapp answers a signed-out ``/api/status`` with liveness and the sign-in shape only.
+"""A gated listener answers a signed-out ``/api/status`` with liveness and the sign-in shape only.
 
-``/api/status`` is public (``PUBLIC_API_PATHS``): the native-app login probe and uptime checks read
-it without a session. A Webapp on a wildcard bind is reachable by everyone on the network, so its
-profile names, install id and host figures wait for sign-in. The standalone dashboard keeps its
-public body (Hermes Cloud lists profiles from it without a session, #60585).
+``/api/status`` is public (``PUBLIC_API_PATHS``): the native-app login probe, uptime checks and the
+control panel's ``gateway_state`` probe read it without a session. A listener on a wildcard bind is
+reachable by everyone on the network, so profile names, install id and host figures wait for
+sign-in on the standalone dashboard and the gateway's Webapp alike (fork divergence: upstream keeps
+the dashboard body public for Hermes Cloud). A loopback / ``--insecure`` bind answers in full.
 """
 from __future__ import annotations
 
@@ -51,7 +52,7 @@ def wildcard_gate(request, password_hash, monkeypatch):
     clear_providers()
 
 
-def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcard_gate):
+def test_signed_out_status_carries_no_profile_or_install_identity(wildcard_gate):
     client = TestClient(web_server.app, base_url=LAN)
     signed_out = client.get("/api/status")
     assert signed_out.status_code == 200
@@ -60,9 +61,7 @@ def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcar
     assert body["auth_required"] is True and body["auth_providers"] == ["basic"]
     assert body["gateway_running"] in (True, False) and body["overall"] in ("ok", "degraded")
     assert body["version"]
-    if wildcard_gate == "dashboard":
-        assert body["profiles"] == ["default", "coder"]  # Hermes Cloud's contract (#60585)
-        return
+    assert "gateway_state" in body  # the control panel's probe reads it
     assert [key for key in IDENTITY if key in body] == []
     # ``?profile=`` is no profile-name oracle either: an unknown name answers like a real one.
     assert client.get("/api/status?profile=nope").status_code == 200
@@ -77,9 +76,7 @@ def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcar
     assert client.get("/api/status?profile=nope").status_code == 404
 
 
-def test_a_cookie_the_gate_would_refuse_reads_as_signed_out_on_the_webapp(wildcard_gate):
-    if wildcard_gate != "webapp":
-        pytest.skip("the dashboard's public body does not depend on the caller")
+def test_a_cookie_the_gate_would_refuse_reads_as_signed_out(wildcard_gate):
     client = TestClient(web_server.app, base_url=LAN)
     login = client.post("/auth/password-login",
                         json={"provider": "basic", "username": "admin", "password": "hunter2"})
@@ -90,3 +87,21 @@ def test_a_cookie_the_gate_would_refuse_reads_as_signed_out_on_the_webapp(wildca
         forged.cookies.set(cookie.name, value, domain=cookie.domain, path=cookie.path)
     assert "profiles" not in forged.get("/api/status").json()
     assert "profiles" not in client.get("/api/status", headers={"Authorization": "Bearer forged"}).json()
+
+
+def test_a_loopback_dashboard_without_the_gate_answers_in_full(monkeypatch):
+    """``auth_required`` false (loopback / ``--insecure``): the cookie-less body is unchanged."""
+    monkeypatch.delenv("HERMES_DASHBOARD_PUBLIC_URL", raising=False)
+    for key, value in (("bound_host", "127.0.0.1"), ("bound_port", 9130), ("auth_required", False),
+                       ("trusted_public_hosts", frozenset())):
+        monkeypatch.setattr(web_server.app.state, key, value, raising=False)
+    for key in ("ui_surface", "listener_public_url", "webapp_home"):
+        if hasattr(web_server.app.state, key):
+            monkeypatch.delattr(web_server.app.state, key)
+    monkeypatch.setattr(_web_server_gateway, "_collect_profile_gateway_topology_cached", lambda: {
+        "profiles": ["default", "coder"], "parked_profiles": [], "gateway_mode": "multiplex",
+        "gateways": []})
+    body = TestClient(web_server.app, base_url="http://127.0.0.1:9130").get("/api/status").json()
+    assert body["auth_required"] is False
+    assert body["profiles"] == ["default", "coder"]
+    assert body["install_id"]
