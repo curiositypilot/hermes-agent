@@ -88,10 +88,13 @@ KANBAN_DEFAULTS = {
         # ablation eval t_6fcfe5a4 / t_f075a398 / t_5f7e4221.
         "worker_prompt": "lean",
         # Worker sandbox (hermes_cli/kanban_sandbox.py): "off" | "bwrap" (bubblewrap, Linux), read at
-        # every spawn. Run `hermes kanban sandbox-selftest` on the host before turning it on.
+        # every spawn. Run `hermes kanban sandbox-selftest [--tenant T]` on the host before turning it on.
         "sandbox": "off",
         # Tenants the sandbox applies to; empty = every tenant.
         "sandbox_tenants": [],
+        # Folders a sandboxed tenant may write besides its workspace: {tenant: ["~/src/app", ...]}.
+        # Masks still win; a folder that overlaps a mask or contains the home folder is refused.
+        "sandbox_rw_paths": {},
         # Cards with any of these skills run unsandboxed (exact name), e.g. hindsight-ops.
         "sandbox_exempt_skills": [],
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.

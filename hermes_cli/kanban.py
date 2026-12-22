@@ -1472,7 +1472,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 def _cmd_sandbox_selftest(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_sandbox import run_selftest
 
-    return run_selftest(as_json=bool(getattr(args, "json", False)))
+    return run_selftest(as_json=bool(getattr(args, "json", False)), tenant=getattr(args, "tenant", None))
 
 
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
