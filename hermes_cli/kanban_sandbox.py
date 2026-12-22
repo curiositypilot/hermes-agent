@@ -21,6 +21,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   their scratch roots under ``/var/tmp`` and a full run writes gigabytes.
 - tmpfs over the account-level credential stores (``MASKED_HOME_DIRS``, ``MASKED_HERMES_DIRS``) and
   ``$XDG_RUNTIME_DIR`` (hides the systemd user bus, which can run commands on the host).
+- A card listed in ``kanban.sandbox_ssh_keys`` gets those key files of ``~/.ssh`` back, read-only
+  (:func:`resolve_ssh_keys`); per card, because a key is a login on another machine. The rest of
+  ``~/.ssh`` stays hidden, and no other card's sandbox changes.
 - ``/dev/null`` over wallets, the Telegram user session, ``.anthropic_oauth.json``, project
   ``.env`` files holding bank/transcription keys, ``.env`` backups, other profiles' ``.env`` /
   ``auth.json``, and every gateway control / loop-tick socket present at spawn, except the one
@@ -113,6 +116,7 @@ MASKED_HERMES_FILES = (
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 RW_HOME_DIRS = (".cache", ".local/share/uv")
+SSH_CONFIG_DROPINS = Path("/etc/ssh/ssh_config.d")
 
 
 class SandboxUnavailable(RuntimeError):
@@ -189,6 +193,17 @@ def tenant_rw_paths(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[st
     if not isinstance(raw, Mapping):
         raise SandboxUnavailable("kanban.sandbox_rw_paths must map a tenant to a list of folders")
     return _tenant_list(raw.get((tenant or "").strip()))
+
+
+def card_ssh_keys(kanban_cfg: Optional[Mapping[str, Any]], task_id: Optional[str]) -> list[str]:
+    """The key file names ``kanban.sandbox_ssh_keys`` lists for exactly this card id (unchecked), []
+    when none. A value that is not a card map raises, as in :func:`tenant_rw_paths`."""
+    raw = (kanban_cfg or {}).get("sandbox_ssh_keys")
+    if not raw:
+        return []
+    if not isinstance(raw, Mapping):
+        raise SandboxUnavailable("kanban.sandbox_ssh_keys must map a card id to a list of key file names")
+    return _tenant_list(raw.get(task_id)) if task_id else []
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +397,52 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
     return out
 
 
+def resolve_ssh_keys(names: Iterable[str], home: Path) -> list[Path]:
+    """The named key files in ``~/.ssh``, ready to bind read-only.
+
+    Raises :class:`SandboxUnavailable` for anything but the plain name of a regular file there: a
+    path, a dot name or a symlink could show something other than the one key. A missing file is
+    skipped with a warning (the self-test fails on it).
+    """
+    out: list[Path] = []
+    for name in names:
+        path = home / ".ssh" / name
+        if "/" in name or name.startswith("."):
+            raise SandboxUnavailable(f"kanban.sandbox_ssh_keys: {name!r} is not a plain file name in ~/.ssh")
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise SandboxUnavailable(f"kanban.sandbox_ssh_keys: {name!r} is not a regular file")
+        if not path.exists():
+            logger.warning("kanban.sandbox_ssh_keys: %s does not exist, skipped", path)
+        elif path not in out:
+            out.append(path)
+    return out
+
+
+def _ssh_key_binds(keys: Sequence[Path], fds: list[int]) -> list[str]:
+    """Binds that show ``keys`` over the ``~/.ssh`` mask and let the ssh client start; [] for no keys.
+
+    Root-owned files show as uid 65534 in the user namespace, and ssh refuses to start on an included
+    config file owned by neither root nor the user. So the system drop-ins are replaced by copies our
+    uid owns (memfds appended to ``fds``), which keeps the host's key-exchange policy.
+    """
+    if not keys:
+        return []
+    binds: list[str] = []
+    for key in keys:
+        binds += ["--ro-bind", str(key), str(key)]
+    if SSH_CONFIG_DROPINS.is_dir():
+        binds += ["--tmpfs", str(SSH_CONFIG_DROPINS)]
+        for conf in sorted(SSH_CONFIG_DROPINS.glob("*.conf")):
+            try:
+                data = conf.read_bytes()
+            except OSError:
+                continue  # unreadable for the worker's ssh on the host too
+            fd = _memfd_with(data, "ssh-config")
+            fds.append(fd)
+            binds += ["--perms", "0644", "--ro-bind-data", str(fd), str(conf)]
+    return binds
+
+
 def _resolved(path: Path) -> Path:
     try:
         return Path(path).resolve()
@@ -410,10 +471,12 @@ def build_sandbox(
     python: Optional[str] = None,
     allow_control_socket: Optional[Path] = None,
     rw_paths: Iterable[str] = (),
+    ssh_keys: Iterable[str] = (),
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
-    when bwrap is not installed or ``rw_paths`` (the tenant's :func:`tenant_rw_paths`) lists a
-    refused folder (fail closed: never fall back to an unsandboxed worker).
+    when bwrap is not installed, ``rw_paths`` (the tenant's :func:`tenant_rw_paths`) lists a
+    refused folder or ``ssh_keys`` (the card's :func:`card_ssh_keys`) a refused name (fail closed:
+    never fall back to an unsandboxed worker).
 
     ``allow_control_socket`` is the one gateway control socket the sandboxed managed worker must
     reach. Under the hermes root it is simply left unmasked (the root's rw bind shows it, and a
@@ -434,6 +497,7 @@ def build_sandbox(
     runtime_dir = worker_env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR")
     tenant_rw = resolve_rw_paths(rw_paths, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
                                  assignee_home=own_home)
+    granted_keys = resolve_ssh_keys(ssh_keys, home)
 
     shared_scratch = hermes_root / "cache" / "scratch"
     safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", run_key) or "run"
@@ -491,6 +555,7 @@ def build_sandbox(
             fd = _memfd_with(filter_env_file(text).encode("utf-8"), "hermes-env")
             fds.append(fd)
             a += ["--perms", "0600", "--ro-bind-data", str(fd), str(env_path)]
+        a += _ssh_key_binds(granted_keys, fds)  # after every mask: a later ~/.ssh tmpfs would hide them
     except Exception:
         for fd in fds:
             os.close(fd)
@@ -542,7 +607,7 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     ``HERMES_KANBAN_*`` var is dropped from ``worker_env``: the managed worker binds its card from
     the bootstrap frame, never from the spawn env. Raises :class:`SandboxUnavailable` when the
     sandbox applies but cannot be built (no bwrap, no absolute workspace, a refused
-    ``kanban.sandbox_rw_paths`` folder); the caller fails the
+    ``kanban.sandbox_rw_paths`` folder or ``kanban.sandbox_ssh_keys`` name); the caller fails the
     admission closed, never spawns bare.
     """
     if os.name == "nt":
@@ -561,15 +626,16 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     run_key = f"{policy_kanban.get('task_id') or 'task'}-r{run if run is not None else 'x'}"
     return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key,
                          assignee_home=profile_home, allow_control_socket=allow_control_socket,
-                         rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant"))), b""
+                         rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant")),
+                         ssh_keys=card_ssh_keys(cfg, policy_kanban.get("task_id"))), b""
 
 
 def thin_client_preflight(task: Any) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing or a listed folder is refused, raise :class:`SandboxUnavailable` here,
-    so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
+    sandbox applies to the task and ``bwrap`` is missing or a listed folder or SSH key is refused,
+    raise :class:`SandboxUnavailable` here, so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
     the dispatcher writes to the card's worker log, as before the agent moved into the gateway.
     """
@@ -588,6 +654,7 @@ def thin_client_preflight(task: Any) -> bytes:
         from hermes_constants import get_default_hermes_root
         resolve_rw_paths(listed, hermes_root=Path(get_default_hermes_root()), home=Path.home(),
                          runtime_dir=os.environ.get("XDG_RUNTIME_DIR"))
+    resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
     return b""
 
 
@@ -667,6 +734,36 @@ def _probe_rw_paths(paths: Iterable[str], run_key: str) -> list[dict]:
         except OSError as exc:
             ok, detail = False, type(exc).__name__
         out.append({"check": f"tenant folder {path} writable", "ok": ok, "detail": detail})
+    return out
+
+
+def _probe_ssh_keys(ssh_dir: str, names: Sequence[str]) -> list[dict]:
+    """``~/.ssh`` shows exactly the card's keys, each is readable, and the ssh client starts."""
+    if not names:
+        return []
+    try:
+        entries = sorted(os.listdir(ssh_dir))
+        detail = f"{len(entries)} entries, {len(set(names))} granted"
+    except OSError as exc:
+        entries, detail = [], type(exc).__name__
+    out = [{"check": f"only the granted keys in {ssh_dir}", "ok": entries == sorted(set(names)), "detail": detail}]
+    for name in names:
+        path = os.path.join(ssh_dir, name)
+        try:
+            with open(path, "rb") as fh:
+                ok = bool(fh.read(1))
+            detail = "readable" if ok else "empty"
+        except OSError as exc:
+            ok, detail = False, type(exc).__name__
+        out.append({"check": f"ssh key {name} readable", "ok": ok, "detail": detail})
+    try:
+        p = subprocess.run(["ssh", "-G", "localhost"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30, stdin=subprocess.DEVNULL, check=False)
+        ok = p.returncode == 0
+        detail = "ssh -G localhost" if ok else p.stderr.strip()[-300:] or f"exit {p.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        ok, detail = False, str(exc)
+    out.append({"check": "ssh client starts", "ok": ok, "detail": detail})
     return out
 
 
@@ -758,6 +855,7 @@ def _probe(spec: dict) -> list[dict]:
     except OSError as exc:
         check("private /var/tmp is empty and writable", False, str(exc))
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
+    results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
     bashrc = Path(spec["home"]) / ".bashrc"
     try:
         with open(bashrc, "a", encoding="utf-8"):
@@ -791,12 +889,13 @@ def _probe(spec: dict) -> list[dict]:
 
 
 def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
-                 stream=None, tenant: Optional[str] = None) -> int:
+                 stream=None, tenant: Optional[str] = None, card: Optional[str] = None) -> int:
     """``hermes kanban sandbox-selftest``: build the worker sandbox exactly as the gateway's
     managed-worker spawn would (the root profile's own control socket left reachable), run the
     probe inside it, print the checks, return 0 only when every check passes. With ``tenant`` the
     sandbox also gets, and the probe also writes to, that tenant's ``kanban.sandbox_rw_paths``
-    (whether or not the tenant is switched on yet)."""
+    (whether or not the tenant is switched on yet). With ``card`` it gets that card's
+    ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those."""
     import tempfile
 
     from gateway.control_socket import resolve_client_socket_path
@@ -826,15 +925,19 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     plan = None
     try:
         listed = tenant_rw_paths(_kanban_config(), tenant) if tenant else []
+        ssh_keys = card_ssh_keys(_kanban_config(), card) if card else []
+        ssh_dir = home / ".ssh"
         hermes_argv = _resolve_hermes_argv()
         spec_holder: dict[str, Any] = {}
         plan = build_sandbox(["true"], worker_env=worker_env, workspace=ws, run_key=run_key,
                              hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
-                             rw_paths=listed)
+                             rw_paths=listed, ssh_keys=ssh_keys)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
             "sockets": [str(f) for f in mask_files if f.is_socket()],
-            "hidden_dirs": [str(d) for d in mask_dirs],
+            # With granted keys ~/.ssh is not empty: _probe_ssh_keys checks it instead.
+            "hidden_dirs": [str(d) for d in mask_dirs if not (ssh_keys and d == ssh_dir)],
+            "ssh_dir": str(ssh_dir), "ssh_keys": ssh_keys,
             "shared_scratch": str(shared), "shared_scratch_entries": shared_entries,
             "forbidden_env": sorted(k for k in worker_env if not env_key_allowed(k)
                                     and k not in ("TMPDIR", "TMP", "TEMP", "HERMES_SCRATCH_DIR",
