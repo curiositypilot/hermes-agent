@@ -11,15 +11,16 @@ default. A card with a skill in ``kanban.sandbox_exempt_skills`` runs unsandboxe
 Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decision card t_60716020):
 
 - ``/`` read-only; read-write for ``~/.hermes``, ``~/.cache``, ``~/.local/share/uv``, the task
-  workspace and, for a git worktree, the repo's common git dir.
+  workspace, for a git worktree the repo's common git dir, and the tenant's own folders from
+  ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
 - Private ``/tmp`` and a per-run scratch dir: the shared ``~/.hermes/cache/scratch`` (which holds
   other sessions' ``hermes_rpc_*.sock`` kernel sockets) is covered by a tmpfs and only this run's
   ``kanban-<task>-r<run>`` subdir is bound back; ``TMPDIR`` and :func:`hermes_constants.get_scratch_dir`
   both resolve to it (``HERMES_SANDBOX_SCRATCH_DIR``). ``/var/tmp`` is private too, bound from the
   run's ``<scratch>/.var-tmp``: disk-backed, because the test runner and ``tests/conftest.py`` keep
   their scratch roots under ``/var/tmp`` and a full run writes gigabytes.
-- tmpfs over ``~/.ssh ~/.config/gh ~/.gnupg ~/.hermes/mcp-tokens ~/.hermes/.wallet-backups
-  $XDG_RUNTIME_DIR`` (the last hides the systemd user bus, which can run commands on the host).
+- tmpfs over the account-level credential stores (``MASKED_HOME_DIRS``, ``MASKED_HERMES_DIRS``) and
+  ``$XDG_RUNTIME_DIR`` (hides the systemd user bus, which can run commands on the host).
 - ``/dev/null`` over wallets, the Telegram user session, ``.anthropic_oauth.json``, project
   ``.env`` files holding bank/transcription keys, ``.env`` backups, other profiles' ``.env`` /
   ``auth.json``, and every gateway control / loop-tick socket present at spawn, except the one
@@ -90,11 +91,23 @@ _ENV_DENY_PREFIXES = ("HERMES_DASHBOARD_",)
 _SECRET_NAME_RE = re.compile(r"(_TOKEN|_SECRET|_PASSWORD|_PASSWD|_API_KEY|_PRIVATE_KEY|_CREDENTIALS?)$")
 
 # Masks. Home-relative and hermes-root-relative; missing paths are skipped at build time.
-MASKED_HOME_DIRS = (".ssh", ".config/gh", ".gnupg")
-MASKED_HERMES_DIRS = ("mcp-tokens", ".wallet-backups")
+# Account-level stores only: a secret inside a project's own folder (``src/<project>/.env``) is not
+# listed, because a mask there would also refuse that folder in ``kanban.sandbox_rw_paths``.
+MASKED_HOME_DIRS = (
+    ".ssh", ".config/gh", ".gnupg",
+    # Cloud, wallet, mail and app logins.
+    ".config/.wrangler", ".cloudflared", ".config/stellar", ".config/hydroxide", ".config/hermes-webui",
+    ".config/anytype", ".anytype", ".config/clawhub", ".garminconnect", ".local/share/keyrings",
+    # Other agent CLIs' OAuth logins.
+    ".gemini", ".local/share/antigravity-acct2", "snap/codex",
+    # Personal browser profiles (cookies, saved passwords).
+    ".config/google-chrome", ".config/mozilla", "snap/firefox", ".local/share/chrome-shop-profile",
+)
+# state-snapshots and migration hold whole copies of .env / auth.json.
+MASKED_HERMES_DIRS = ("mcp-tokens", ".wallet-backups", "vault", "secrets", "state-snapshots", "migration")
 MASKED_HERMES_FILES = (
     ".solana-wallet.json", ".evm-wallet.json", ".telegram-user-session.session",
-    ".bountybook_token.json", ".anthropic_oauth.json",
+    ".bountybook_token.json", ".anthropic_oauth.json", "webui/.signing_key",
     "workspace/projects/finance-management/.env", "workspace/projects/world-mechanics/autodidactics/.env",
 )
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
@@ -165,6 +178,17 @@ def _tenant_sandbox_mode(kanban_cfg: Optional[Mapping[str, Any]], tenant: Option
     if tenants and (tenant or "").strip() not in tenants:
         return SANDBOX_OFF
     return SANDBOX_BWRAP
+
+
+def tenant_rw_paths(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str]) -> list[str]:
+    """The folders ``kanban.sandbox_rw_paths`` lists for ``tenant`` (unresolved), [] when none. A
+    value that is not a tenant map raises: guessing would run the card with its folders read-only."""
+    raw = (kanban_cfg or {}).get("sandbox_rw_paths")
+    if not raw:
+        return []
+    if not isinstance(raw, Mapping):
+        raise SandboxUnavailable("kanban.sandbox_rw_paths must map a tenant to a list of folders")
+    return _tenant_list(raw.get((tenant or "").strip()))
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +324,16 @@ def masked_paths(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
     ``allow_control_socket`` (resolved-path equality) is left out of the ``/dev/null`` list: the
     managed worker's owner socket. Every other ``gateway.sock`` and ``state/*.sock`` stays masked.
     """
+    dirs, files = _mask_candidates(hermes_root, home, runtime_dir=runtime_dir, assignee_home=assignee_home)
+    if allow_control_socket is not None:
+        allowed = _resolved(allow_control_socket)
+        files = [f for f in files if _resolved(f) != allowed]
+    return _existing(dirs, kind="dir"), _existing(dict.fromkeys(files), kind="file")
+
+
+def _mask_candidates(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
+                     assignee_home: Optional[Path]) -> tuple[list[Path], list[Path]]:
+    """Every ``(dir, file)`` the policy masks, whether or not it exists right now."""
     dirs = [home / d for d in MASKED_HOME_DIRS] + [hermes_root / d for d in MASKED_HERMES_DIRS]
     if runtime_dir:
         dirs.append(Path(runtime_dir))
@@ -310,11 +344,42 @@ def masked_paths(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
     for prof in sorted((hermes_root / "profiles").glob("*/")):
         if own is not None and prof.resolve() == own:
             continue
-        files.extend((prof / ".env", prof / "auth.json"))
-    if allow_control_socket is not None:
-        allowed = _resolved(allow_control_socket)
-        files = [f for f in files if _resolved(f) != allowed]
-    return _existing(dirs, kind="dir"), _existing(dict.fromkeys(files), kind="file")
+        files.extend((prof / ".env", prof / "auth.json", prof / "webui" / ".signing_key"))
+        dirs.append(prof / "browser-profile")
+    return dirs, files
+
+
+def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
+                     runtime_dir: Optional[str], assignee_home: Optional[Path] = None) -> list[Path]:
+    """The listed folders as real paths, ready to bind read-write.
+
+    Raises :class:`SandboxUnavailable` for a path that is not absolute (or ``~/``), is not a folder,
+    contains the home folder, or is, contains or sits inside a masked path. Symlinks are resolved
+    first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
+    that does not exist is skipped with a warning (the self-test fails on it).
+    """
+    dirs, files = _mask_candidates(hermes_root, home, runtime_dir=runtime_dir, assignee_home=assignee_home)
+    masked = [_resolved(m) for m in (*dirs, *files, hermes_root / "cache" / "scratch", hermes_root / ".env",
+                                     *([assignee_home / ".env"] if assignee_home else []))]
+    real_home = _resolved(home)
+    out: list[Path] = []
+    for item in listed:
+        path = home / item[2:] if item.startswith("~/") else home if item == "~" else Path(item)
+        if not path.is_absolute():
+            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} is not an absolute path")
+        real = _resolved(path)
+        if real_home.is_relative_to(real):
+            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} contains the home folder")
+        hit = next((m for m in masked if real.is_relative_to(m) or m.is_relative_to(real)), None)
+        if hit is not None:
+            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} overlaps the masked path {hit}")
+        if not real.exists():
+            logger.warning("kanban.sandbox_rw_paths: %s does not exist, skipped", real)
+        elif not real.is_dir():
+            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} is not a folder")
+        else:
+            out.append(real)
+    return out
 
 
 def _resolved(path: Path) -> Path:
@@ -344,9 +409,11 @@ def build_sandbox(
     bwrap: Optional[str] = None,
     python: Optional[str] = None,
     allow_control_socket: Optional[Path] = None,
+    rw_paths: Iterable[str] = (),
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
-    when bwrap is not installed (fail closed: never fall back to an unsandboxed worker).
+    when bwrap is not installed or ``rw_paths`` (the tenant's :func:`tenant_rw_paths`) lists a
+    refused folder (fail closed: never fall back to an unsandboxed worker).
 
     ``allow_control_socket`` is the one gateway control socket the sandboxed managed worker must
     reach. Under the hermes root it is simply left unmasked (the root's rw bind shows it, and a
@@ -364,6 +431,9 @@ def build_sandbox(
     home = Path(home or worker_env.get("HOME") or Path.home())
     ws = Path(workspace)
     own_home = Path(assignee_home) if assignee_home else None
+    runtime_dir = worker_env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR")
+    tenant_rw = resolve_rw_paths(rw_paths, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
+                                 assignee_home=own_home)
 
     shared_scratch = hermes_root / "cache" / "scratch"
     safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", run_key) or "run"
@@ -385,13 +455,13 @@ def build_sandbox(
         common = _git_common_dir(ws)
         if common is not None:
             rw.append(common)
+    rw += tenant_rw
     seen: set[str] = set()
     for p in rw:
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
 
-    runtime_dir = worker_env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR")
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
     for d in mask_dirs:
@@ -471,7 +541,8 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     pilot gate count exempt runs apart from sandboxed and out-of-scope ones). Every
     ``HERMES_KANBAN_*`` var is dropped from ``worker_env``: the managed worker binds its card from
     the bootstrap frame, never from the spawn env. Raises :class:`SandboxUnavailable` when the
-    sandbox applies but cannot be built (no bwrap, no absolute workspace); the caller fails the
+    sandbox applies but cannot be built (no bwrap, no absolute workspace, a refused
+    ``kanban.sandbox_rw_paths`` folder); the caller fails the
     admission closed, never spawns bare.
     """
     if os.name == "nt":
@@ -489,14 +560,15 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     run = policy_kanban.get("run_id")
     run_key = f"{policy_kanban.get('task_id') or 'task'}-r{run if run is not None else 'x'}"
     return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key,
-                         assignee_home=profile_home, allow_control_socket=allow_control_socket), b""
+                         assignee_home=profile_home, allow_control_socket=allow_control_socket,
+                         rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant"))), b""
 
 
 def thin_client_preflight(task: Any) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing, raise :class:`SandboxUnavailable` here,
+    sandbox applies to the task and ``bwrap`` is missing or a listed folder is refused, raise :class:`SandboxUnavailable` here,
     so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
     the dispatcher writes to the card's worker log, as before the agent moved into the gateway.
@@ -511,6 +583,11 @@ def thin_client_preflight(task: Any) -> bytes:
         return _exempt_note(exempt)
     if not shutil.which("bwrap"):
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
+    listed = tenant_rw_paths(cfg, task.tenant)
+    if listed:
+        from hermes_constants import get_default_hermes_root
+        resolve_rw_paths(listed, hermes_root=Path(get_default_hermes_root()), home=Path.home(),
+                         runtime_dir=os.environ.get("XDG_RUNTIME_DIR"))
     return b""
 
 
@@ -576,6 +653,21 @@ def _worker_terminal_uv() -> Optional[str]:
     except ImportError:
         return shutil.which("uv", path=path)
     return shutil.which("uv", path=_append_missing_sane_path_entries(path))
+
+
+def _probe_rw_paths(paths: Iterable[str], run_key: str) -> list[dict]:
+    out = []
+    for path in paths:
+        target = os.path.join(path, f".sandbox-selftest-{run_key}")
+        try:
+            with open(target, "x", encoding="utf-8"):
+                pass
+            os.unlink(target)
+            ok, detail = True, "written and removed"
+        except OSError as exc:
+            ok, detail = False, type(exc).__name__
+        out.append({"check": f"tenant folder {path} writable", "ok": ok, "detail": detail})
+    return out
 
 
 def _probe(spec: dict) -> list[dict]:
@@ -665,6 +757,7 @@ def _probe(spec: dict) -> list[dict]:
         check("private /var/tmp is empty and writable", entries == [".probe"], ",".join(entries)[:80])
     except OSError as exc:
         check("private /var/tmp is empty and writable", False, str(exc))
+    results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
     bashrc = Path(spec["home"]) / ".bashrc"
     try:
         with open(bashrc, "a", encoding="utf-8"):
@@ -698,10 +791,12 @@ def _probe(spec: dict) -> list[dict]:
 
 
 def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
-                 stream=None) -> int:
+                 stream=None, tenant: Optional[str] = None) -> int:
     """``hermes kanban sandbox-selftest``: build the worker sandbox exactly as the gateway's
     managed-worker spawn would (the root profile's own control socket left reachable), run the
-    probe inside it, print the checks, return 0 only when every check passes."""
+    probe inside it, print the checks, return 0 only when every check passes. With ``tenant`` the
+    sandbox also gets, and the probe also writes to, that tenant's ``kanban.sandbox_rw_paths``
+    (whether or not the tenant is switched on yet)."""
     import tempfile
 
     from gateway.control_socket import resolve_client_socket_path
@@ -730,10 +825,12 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         shared_entries = []
     plan = None
     try:
+        listed = tenant_rw_paths(_kanban_config(), tenant) if tenant else []
         hermes_argv = _resolve_hermes_argv()
         spec_holder: dict[str, Any] = {}
         plan = build_sandbox(["true"], worker_env=worker_env, workspace=ws, run_key=run_key,
-                             hermes_root=root, home=home, assignee_home=root, allow_control_socket=control)
+                             hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
+                             rw_paths=listed)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
             "sockets": [str(f) for f in mask_files if f.is_socket()],
@@ -746,6 +843,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "tier1": sorted(TIER1_ENV_KEYS), "scratch": str(plan.scratch_dir), "home": str(home),
             "workspace": str(ws), "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
+            "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
         })
         probe_cmd = [*forwarder_argv(), "probe", json.dumps(spec_holder)]
         argv = [*plan.argv[:-1], *probe_cmd]  # swap the placeholder command for the probe
