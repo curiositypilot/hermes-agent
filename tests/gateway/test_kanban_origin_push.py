@@ -157,6 +157,8 @@ def test_replay_1203_merge_batch_gives_two_progress_wakes_then_all_done(tmp_path
     assert "[SILENT]" in all_done
     for text in (progress, all_done):
         assert not any(tid in text for tid in ids.values()), "no card ids in the wake"
+        assert "only what changed" in text, "a wake reports news, not the whole state"
+        assert "still pending" in text, "an asked, unanswered question is not re-asked per wake"
 
 
 def test_replay_1128_batch_gives_two_wakes(tmp_path, monkeypatch):
