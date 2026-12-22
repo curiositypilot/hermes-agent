@@ -34,6 +34,8 @@ KANBAN_DEFAULTS = {
             "progress_interval_minutes": 45,
             # Stall wakes (dispatcher tick): a chat card ready and unclaimed this long ...
             "stall_ready_minutes": 30,
+            # ... (waiting for a free worker slot does not count until it is ready this long) ...
+            "stall_queued_minutes": 720,
             # ... or running this long with no comment, noted heartbeat or child card for
             # stall_quiet_minutes. Bare heartbeats are automatic and never count as progress.
             "stall_running_minutes": 60,

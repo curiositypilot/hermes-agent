@@ -2,12 +2,15 @@
 
 Fixtures replay real board rows (times UTC): t_dd6b8279 sat ready from 12-03 15:59 under a
 ``quota_hold`` streak until 12-04 11:48; t_6c15ccc8 was claimed 12-04 16:18 and only
-auto-heartbeated (no note) until its next comment at 17:58.
+auto-heartbeated (no note) until its next comment at 17:58. t_ea058478 and t_37766659 waited behind
+the in-flight cap on 12-21 and were wrongly reported as stalled.
 """
 
 import calendar
 import json
 import time
+
+import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
@@ -15,13 +18,14 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli.kanban_db_dispatch_holds import _last_streak_event
 from hermes_cli.kanban_db_origin_stall import detect_origin_stalls
+from hermes_cli.kanban_routing import QuotaVerdict, is_queue_hold
 
 MIN = 60
 ON = {"kanban": {"origin_push": {"enabled": True}}}
 
 
 def _utc(stamp: str) -> int:
-    return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M"))
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M" + (":%S" if stamp.count(":") == 2 else "")))
 
 
 def _conn(tmp_path, monkeypatch):
@@ -73,7 +77,7 @@ def test_quota_held_ready_card_stalls_once_and_keeps_its_hold_streak(tmp_path, m
     ready = _utc("2026-12-03 15:59")
     tid = _card(conn, ready)
     _event(conn, tid, "routing_held", ready + 30, {
-        "reason": "quota_hold", "note": "in-flight cap anthropic 4/4 (card P2)", "lane": "ready"})
+        "reason": "quota_hold", "note": "anthropic quota mode tight needs P2 (card P1)", "lane": "ready"})
 
     assert detect_origin_stalls(conn, now=ready + 29 * MIN, cfg=ON) == []
     assert detect_origin_stalls(conn, now=ready + 30 * MIN, cfg=ON) == [(tid, "ready")]
@@ -84,6 +88,91 @@ def test_quota_held_ready_card_stalls_once_and_keeps_its_hold_streak(tmp_path, m
     assert len(_stalls(conn, tid)) == 1, "one event per episode, however long the hold lasts"
     kind, payload = _last_streak_event(conn, tid)
     assert kind == "routing_held" and payload["reason"] == "quota_hold", "a stall must not end the hold streak"
+
+
+def _held(conn, tid, at, note):
+    _event(conn, tid, "routing_held", at, {"reason": "quota_hold", "note": note, "lane": "ready"})
+
+
+def test_card_queued_behind_the_inflight_cap_is_not_stalled(tmp_path, monkeypatch):
+    """Replay of t_ea058478: capped from the first tick, claimed after 199 minutes."""
+    conn = _conn(tmp_path, monkeypatch)
+    ready = _utc("2026-12-21 11:20")
+    tid = _card(conn, ready)
+    _held(conn, tid, ready + 30, "in-flight cap anthropic 4/4 (card P2)")
+    assert detect_origin_stalls(conn, now=ready + 30 * MIN, cfg=ON) == []
+    assert detect_origin_stalls(conn, now=ready + 199 * MIN, cfg=ON) == []
+
+
+def test_ready_clock_starts_at_the_budget_hold_that_follows_queueing(tmp_path, monkeypatch):
+    """Replay of t_37766659."""
+    conn = _conn(tmp_path, monkeypatch)
+    ready = _utc("2026-12-21 21:09:44")
+    tid = _card(conn, ready)
+    _held(conn, tid, _utc("2026-12-21 21:10:45"), "anthropic quota mode closed needs P4 (card P2)")
+    _held(conn, tid, _utc("2026-12-21 21:19:55"), "in-flight cap anthropic 8/8 (card P2)")
+    assert detect_origin_stalls(conn, now=_utc("2026-12-21 21:40:21"), cfg=ON) == []
+    _held(conn, tid, _utc("2026-12-21 21:50:34"), "anthropic quota mode closed needs P4 (card P2)")
+    assert detect_origin_stalls(conn, now=_utc("2026-12-21 22:20:33"), cfg=ON) == []
+    assert detect_origin_stalls(conn, now=_utc("2026-12-21 22:20:34"), cfg=ON) == [(tid, "ready")]
+    (stall,) = _stalls(conn, tid)
+    assert "quota mode closed" in stall["hold"] and stall["since"] == ready and stall["minutes"] == 70
+
+
+@pytest.mark.parametrize("extra, limit", [({}, 720), ({"stall_queued_minutes": 60}, 60)])
+@pytest.mark.parametrize("flipping", [False, True])
+def test_a_card_starved_behind_the_cap_stalls_at_the_safety_net(tmp_path, monkeypatch, extra, limit, flipping):
+    conn = _conn(tmp_path, monkeypatch)
+    ready = _utc("2026-12-21 08:00")
+    tid = _card(conn, ready)
+    notes = ["in-flight cap anthropic 4/4 (card P2)", "anthropic quota mode closed needs P4 (card P2)"]
+    for i in range(limit // 20 if flipping else 1):
+        _held(conn, tid, ready + 30 + i * 20 * MIN, notes[i % 2])
+    cfg = {"kanban": {"origin_push": {"enabled": True, **extra}}}
+    assert detect_origin_stalls(conn, now=ready + (limit - 1) * MIN, cfg=cfg) == []
+    assert detect_origin_stalls(conn, now=ready + limit * MIN, cfg=cfg) == [(tid, "ready")]
+
+
+def test_respawn_guard_after_queueing_starts_the_clock_and_is_the_named_hold(tmp_path, monkeypatch):
+    conn = _conn(tmp_path, monkeypatch)
+    ready = _utc("2026-12-21 08:00")
+    tid = _card(conn, ready)
+    _held(conn, tid, ready + 30, "in-flight cap anthropic 4/4 (card P2)")
+    guard = ready + 45 * MIN
+    _event(conn, tid, "respawn_guarded", guard, {"reason": "active_pr"})
+    assert detect_origin_stalls(conn, now=guard + 29 * MIN, cfg=ON) == []
+    assert detect_origin_stalls(conn, now=guard + 30 * MIN, cfg=ON) == [(tid, "ready")]
+    assert _stalls(conn, tid)[0]["hold"] == "active_pr"
+
+
+@pytest.mark.parametrize("queued_first", [False, True])
+def test_a_second_budget_hold_does_not_restart_the_clock(tmp_path, monkeypatch, queued_first):
+    conn = _conn(tmp_path, monkeypatch)
+    ready = clock = _utc("2026-12-21 08:00")
+    tid = _card(conn, ready)
+    if queued_first:
+        _held(conn, tid, ready + 30, "in-flight cap anthropic 4/4 (card P2)")
+        clock = ready + 40 * MIN
+    _held(conn, tid, clock, "anthropic quota mode tight needs P3 (card P2)")
+    _held(conn, tid, clock + 20 * MIN, "anthropic quota mode closed needs P4 (card P2)")
+    assert detect_origin_stalls(conn, now=clock + 29 * MIN, cfg=ON) == []
+    assert detect_origin_stalls(conn, now=clock + 30 * MIN, cfg=ON) == [(tid, "ready")]
+
+
+@pytest.mark.parametrize("reason, note, queued", [
+    ("quota_hold", "in-flight cap anthropic 4/4 (card P0, gate P1 via t_4ea80d98)", True),
+    ("quota_hold", "xai headroom 3% < 10% needs P3; in-flight cap anthropic 8/8 (card P2)", True),
+    ("quota_hold", QuotaVerdict("anthropic", 0.0, 0.0, 0, kind="inflight", cap=(4, 4)).describe(), True),
+    ("quota_hold", "anthropic quota mode closed needs P4 (card P2)", False),
+    ("quota_hold", "pinned candidate unavailable", False),
+    ("quota_hold", "no in-flight cap hit", False),
+    ("quota_hold", "", False),
+    ("quota_hold", None, False),
+    ("tier_exhausted", "in-flight cap anthropic 4/4 (card P2)", False),
+])
+def test_is_queue_hold(reason, note, queued):
+    payload = {"reason": reason} if note is None else {"reason": reason, "note": note}
+    assert is_queue_hold(payload) is queued
 
 
 def test_quiet_run_stalls_at_one_hour_and_bare_heartbeats_are_not_progress(tmp_path, monkeypatch):
