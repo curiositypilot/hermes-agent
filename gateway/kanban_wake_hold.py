@@ -6,6 +6,7 @@ module is the only owner of such wakes: the failed turn sends nothing, its text 
 later wakes for the route join it, and the notifier loop re-sends all of it as ONE wake (15 min after
 the failure, then every 30 min, at once after any successful turn on the route). An entry still held
 after 24 h goes once to ``cron.failure_route``, so a failure that is no outage still becomes a card.
+That needs neither the entry's chat nor its profile: either may be gone, which is why it is stuck.
 
 State is one JSON value in the ``state_meta`` table of the gateway process's own home (a turn may run
 in another profile's scope). A wake counts as held only once that write landed: if it fails, the turn
@@ -238,6 +239,18 @@ class WakeHold:
             return True
         await self._update(change)
 
+    async def postpone(self, key: str) -> None:
+        """The retry broke before ``start_retry`` moved ``next_try``: move it, or every tick repeats it."""
+        now = self.clock()
+
+        def change(state: dict) -> bool:
+            entry = state.get(key)
+            if entry is None or entry["next_try"] > now:
+                return False
+            entry["next_try"] = now + RETRY_SECONDS
+            return True
+        await self._update(change)
+
     async def claim_escalation(self, key: str) -> bool:
         def change(state: dict) -> bool:
             entry = state.get(key)
@@ -337,14 +350,21 @@ async def retry_held_wakes(runner: Any) -> None:
             await _retry_entry(runner, hold, key, entry)
         except Exception:
             logger.warning("kanban wake hold: retry for %s failed; keeping it", key, exc_info=True)
+            try:
+                await hold.postpone(key)
+            except Exception:
+                logger.warning("kanban wake hold: could not move the next retry for %s", key, exc_info=True)
 
 
 async def _retry_entry(runner: Any, hold: WakeHold, key: str, entry: dict) -> None:
     now = hold.clock()
-    stuck = not entry["routed"] and now - entry["since"] >= ESCALATE_SECONDS
+    if entry["next_try"] > now:
+        return
+    # First, and on its own: the lookups below can fail for good (platform removed, profile not served).
+    if not entry["routed"] and now - entry["since"] >= ESCALATE_SECONDS:
+        await _escalate(hold, key, entry)
     # A running turn answers first. An earlier retry may also still be queued behind it.
-    due = entry["next_try"] <= now and key not in (getattr(runner, "_running_agents", None) or {})
-    if not (stuck or due):
+    if key in (getattr(runner, "_running_agents", None) or {}):
         return
     from gateway.kanban_watchers_notifier import _adapter_for_subscription
     from gateway.run import _async_profile_runtime_scope
@@ -352,10 +372,6 @@ async def _retry_entry(runner: Any, hold: WakeHold, key: str, entry: dict) -> No
     from gateway.wake import WakeNotAccepted, deliver_wake
     source = SessionSource.from_dict(entry["source"])
     async with _async_profile_runtime_scope(runner._resolve_profile_home_for_source(source)):
-        if stuck and await hold.claim_escalation(key):
-            await _escalate(key, entry)
-        if not due:
-            return
         sub = {**entry["source"], "delivery_metadata": entry["source"]}
         adapter = await asyncio.to_thread(
             _adapter_for_subscription, runner, source.platform, sub, source.profile or None)
@@ -374,11 +390,18 @@ async def _retry_entry(runner: Any, hold: WakeHold, key: str, entry: dict) -> No
             await hold.retry_refused(key, text)
 
 
-async def _escalate(key: str, entry: dict) -> None:
+async def _escalate(hold: WakeHold, key: str, entry: dict) -> None:
+    """Hand a stuck entry to the failure router of the gateway's own home, where the entry is stored."""
     from cron import failure_route
+    from gateway.run import _async_profile_runtime_scope
     from gateway.warning_notifications import effective_user_config
+    from hermes_constants import get_process_hermes_home
     payload = {"source": "gateway", "job_id": "kanban-wake", "job_name": "Kanban chat updates",
                "text": entry.get("last_error") or "unknown provider error"}
-    if await asyncio.to_thread(failure_route.route_event, payload, effective_user_config()) is None:
+    async with _async_profile_runtime_scope(get_process_hermes_home()):
+        if not await hold.claim_escalation(key):
+            return
+        routed = await asyncio.to_thread(failure_route.route_event, payload, effective_user_config())
+    if routed is None:
         logger.warning("kanban wake hold: updates for %s held for 24 h and no failure route took them: %s",
                        key, payload["text"])

@@ -394,6 +394,61 @@ async def test_24h_routes_once_and_never_falls_back_to_chat(rig, monkeypatch):
     assert (await rig.entry())["attempts"] > 40, "retries go on"
 
 
+def unregistered_platform(rig, monkeypatch):
+    real = SessionSource.from_dict
+    monkeypatch.setattr(SessionSource, "from_dict", lambda data: real({**data, "platform": "gone_platform"}))
+
+
+def unserved_profile(rig, monkeypatch):
+    from gateway.profile_routing import ProfileRouteRejected
+    rig.runner._resolve_profile_home_for_source = MagicMock(side_effect=ProfileRouteRejected("route", "gone"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("breakage", [unregistered_platform, unserved_profile])
+async def test_24h_routes_once_when_the_chat_can_no_longer_be_resolved(rig, monkeypatch, breakage):
+    """The card must not depend on what broke, and it uses the gateway's own failure route."""
+    from cron import failure_route
+    from hermes_constants import get_process_hermes_home
+    (get_process_hermes_home() / "config.yaml").write_text("cron:\n  failure_route:\n    command: [own-router]\n")
+    routed = MagicMock(return_value={"card": "t_1"})
+    monkeypatch.setattr(failure_route, "route_event", routed)
+    await rig.wake(origin_text("one"))
+    breakage(rig, monkeypatch)
+    rig.clock.now += 23 * 3600
+    await rig.tick()
+    routed.assert_not_called()
+    for _ in range(20):
+        rig.clock.now += 30 * 60
+        await rig.tick()
+    routed.assert_called_once()
+    payload, config = routed.call_args.args
+    assert payload["text"] == ERRORS["billing"]
+    assert config["cron"]["failure_route"]["command"] == ["own-router"]
+    entry = await rig.entry()
+    assert entry["routed"] and entry["parts"] == ["one"] and rig.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("breakage", [unregistered_platform, unserved_profile])
+async def test_a_retry_that_cannot_start_warns_once_per_interval(rig, monkeypatch, caplog, breakage):
+    await rig.wake(origin_text("one"))
+    with monkeypatch.context() as broken:
+        resolve = rig.runner._resolve_profile_home_for_source
+        breakage(rig, broken)
+        rig.clock.now += 15 * 60
+        for interval in (1, 2):
+            for _ in range(20):
+                await rig.tick()
+                rig.clock.now += 5
+            assert sum("retry for" in r.getMessage() for r in caplog.records) == interval
+            rig.clock.now += 30 * 60 - 20 * 5
+        rig.runner._resolve_profile_home_for_source = resolve
+    rig.result = success()
+    await rig.tick()
+    assert [text for _, text in rig.sent] == ["answer"], "it recovers on the next interval"
+
+
 @pytest.mark.asyncio
 async def test_turn_is_told_it_is_a_board_wake_and_shows_no_status(rig, monkeypatch):
     from gateway import run_turn_progress
