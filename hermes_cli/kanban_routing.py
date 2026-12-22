@@ -752,6 +752,17 @@ def required_priority(headroom: float, levels: tuple[tuple[float, int], ...] = L
     return required, min(below for below, prio in matched if prio == required)
 
 
+INFLIGHT_NOTE_PREFIX = "in-flight cap "
+
+
+def is_queue_hold(payload: dict) -> bool:
+    """Whether a ``routing_held`` *payload* is plain queueing: a candidate is at its in-flight cap,
+    so the hold clears when a run ends. One capped candidate is enough, as in ``_quota_held``.
+    Reads the note, not a payload field, so hold rows already on a board classify too."""
+    return payload.get("reason") == "quota_hold" and any(
+        part.startswith(INFLIGHT_NOTE_PREFIX) for part in str(payload.get("note") or "").split("; "))
+
+
 @dataclass
 class QuotaVerdict:
     """One provider refused by the gate for one card. ``kind`` names what set the
@@ -774,7 +785,7 @@ class QuotaVerdict:
         if self.kind == "mode":
             return f"{self.provider} quota mode {self.mode} needs P{self.required}"
         if self.kind == "inflight" and self.cap:
-            return f"in-flight cap {self.provider} {self.cap[0]}/{self.cap[1]}"
+            return f"{INFLIGHT_NOTE_PREFIX}{self.provider} {self.cap[0]}/{self.cap[1]}"
         if self.kind == "session":
             return (f"{self.provider} session {_pct(self.headroom)} left < {_pct(self.below)} floor, "
                     f"resets {_hhmm(self.resets_at)}, needs P{self.required}")

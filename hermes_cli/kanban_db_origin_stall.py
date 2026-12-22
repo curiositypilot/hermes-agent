@@ -10,7 +10,10 @@ Episodes, each written at most once (``payload["episode"]``):
 
 - ``ready``: unclaimed and ready for ``stall_ready_minutes``, measured from the newest
   ``created|promoted|unblocked|reclaimed`` event, or from the end of a run that put the card back
-  in ``ready`` after it (crash, rate limit). Fires inside a ``routing_held`` streak too.
+  in ``ready`` after it (crash, rate limit). Fires inside a budget hold too (quota mode, headroom,
+  ``tier_exhausted``), but waiting for a free worker slot (in-flight cap) is queueing, not a stall:
+  the clock restarts at the first other hold after it. Safety net: a card held behind the cap, or
+  flipping between the cap and other holds, still stalls once ready for ``stall_queued_minutes``.
 - ``running``: the run is ``stall_running_minutes`` old and quiet for ``stall_quiet_minutes``.
   Progress is a comment, a heartbeat with a note, a review request, or a child card. Workers
   auto-heartbeat every minute, so a bare heartbeat is not progress.
@@ -29,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 STALL_EVENT = "origin_stalled"
 _READY_KINDS = ("created", "promoted", "unblocked", "reclaimed")
+_HOLD_KINDS = ("routing_held", "respawn_guarded")
 _NOTE_LIMIT = 160
 
 
@@ -38,6 +42,7 @@ class StallSettings:
     ready_seconds: int = 30 * 60
     running_seconds: int = 60 * 60
     quiet_seconds: int = 30 * 60
+    queued_seconds: int = 720 * 60
 
 
 def stall_settings(user_config: Any) -> StallSettings:
@@ -58,6 +63,7 @@ def stall_settings(user_config: Any) -> StallSettings:
         ready_seconds=seconds("stall_ready_minutes", 30),
         running_seconds=seconds("stall_running_minutes", 60),
         quiet_seconds=seconds("stall_quiet_minutes", 30),
+        queued_seconds=seconds("stall_queued_minutes", 720),
     )
 
 
@@ -68,9 +74,29 @@ def _clip(text: Any) -> Optional[str]:
     return line if len(line) <= _NOTE_LIMIT else line[: _NOTE_LIMIT - 1] + "…"
 
 
-def _ready_stall(conn: sqlite3.Connection, task_id: str, now: int, s: StallSettings) -> Optional[dict]:
+def _ready_holds(conn: sqlite3.Connection, task_id: str, since: int) -> tuple[Optional[int], Optional[str]]:
+    """``(clock, hold)`` from the card's hold rows at or after *since*. *clock* is when the wait
+    stopped being plain queueing: *since* with no queue hold, None while the newest row is one,
+    else the row right after the last one. *hold* is the newest row as text."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_routing import is_queue_hold
 
+    clock: Optional[int] = since
+    payload: dict = {}
+    marks = ",".join("?" * len(_HOLD_KINDS))
+    for row in conn.execute(
+        f"SELECT kind, payload, created_at FROM task_events WHERE task_id = ? AND kind IN ({marks}) "
+        "AND created_at >= ? ORDER BY id", (task_id, *_HOLD_KINDS, since),
+    ):
+        payload = kb._json_dict(row["payload"])
+        if row["kind"] == "routing_held" and is_queue_hold(payload):
+            clock = None
+        elif clock is None:
+            clock = int(row["created_at"])
+    return clock, ": ".join(str(p) for p in (payload.get("reason"), payload.get("note")) if p) or None
+
+
+def _ready_stall(conn: sqlite3.Connection, task_id: str, now: int, s: StallSettings) -> Optional[dict]:
     marks = ",".join("?" * len(_READY_KINDS))
     ready = conn.execute(
         f"SELECT id, created_at FROM task_events WHERE task_id = ? AND kind IN ({marks}) "
@@ -88,14 +114,9 @@ def _ready_stall(conn: sqlite3.Connection, task_id: str, now: int, s: StallSetti
         since, episode = int(run["ended_at"]), f"ready:{ready['id']}:{run['id']}"
     if now - since < s.ready_seconds:
         return None
-    held = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'routing_held' AND created_at >= ? "
-        "ORDER BY id DESC LIMIT 1", (task_id, since),
-    ).fetchone()
-    hold = None
-    if held is not None:
-        payload = kb._json_dict(held["payload"])
-        hold = ": ".join(str(p) for p in (payload.get("reason"), payload.get("note")) if p) or None
+    clock, hold = _ready_holds(conn, task_id, since)
+    if now - since < s.queued_seconds and (clock is None or now - clock < s.ready_seconds):
+        return None
     return {"stall": "ready", "since": since, "minutes": (now - since) // 60, "hold": hold,
             "episode": episode}
 
