@@ -499,23 +499,23 @@ def _fts_rebuild_status() -> Optional[dict[str, Any]]:
         _sdb.close()
 
 
-#: What the gateway's Webapp answers a caller who has not signed in: liveness, version and the
-#: sign-in shape (the native-app login probe and uptime checks read nothing else). Profile names,
-#: the install id and host figures wait for sign-in, since a Webapp on a wildcard bind is reachable
-#: by everyone on the network. The standalone dashboard keeps its public body: Hermes Cloud reads
-#: the profile list there without a session (#60585).
-_WEBAPP_SIGNED_OUT_STATUS_KEYS = frozenset({
+#: What a gated listener (standalone dashboard or the gateway's Webapp) answers a caller who has not
+#: signed in: liveness, version and the sign-in shape (the native-app login probe, uptime checks and
+#: the control panel's ``gateway_state`` probe read nothing else). Profile names, the install id and
+#: host figures wait for sign-in, since a wildcard bind is reachable by everyone on the network.
+#: Fork divergence: upstream keeps the standalone dashboard's body public for Hermes Cloud (#60585);
+#: this fork has no Hermes Cloud consumer and binds the dashboard on the LAN, so it redacts there too.
+_SIGNED_OUT_STATUS_KEYS = frozenset({
     "version", "release_date", "gateway_running", "gateway_state", "overall", "components",
     "auth_required", "auth_providers", "auth_flows"})
 
 
-async def _webapp_caller_signed_out(request: Request) -> bool:
-    """True when this request reached the gateway's Webapp behind its sign-in gate with no
-    session the gate would accept. ``/api/status`` is public, so the gate never verified one."""
+async def _caller_signed_out(request: Request) -> bool:
+    """True when this request reached a listener behind its sign-in gate with no session the
+    gate would accept. ``/api/status`` is public, so the gate never verified one. A loopback /
+    ``--insecure`` bind (``auth_required`` false) never counts as signed out."""
     from hermes_cli.web_server import _require_token
-    from hermes_cli.web_server_surface import surface
-    if request is None or surface(request.app.state) != "webapp" \
-            or not getattr(request.app.state, "auth_required", False):
+    if request is None or not getattr(request.app.state, "auth_required", False):
         return False
     if getattr(request.state, "session", None) is None:
         from hermes_cli.dashboard_auth.middleware import peek_session
@@ -532,13 +532,14 @@ async def get_status(profile: Optional[str] = None,
                      request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
     active session count and the auth-gate shape — no bodies, no session content, no secrets.
+    On a gated listener a signed-out caller gets only ``_SIGNED_OUT_STATUS_KEYS``.
 
     ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
     _profile_scope: this handler awaits the remote health probe, and _profile_scope swaps
     process-global skills-module attributes a concurrent request would cross-restore.
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
-    signed_out = await _webapp_caller_signed_out(request)
+    signed_out = await _caller_signed_out(request)
     status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
     requested_profile = "" if signed_out else (profile or "").strip()
@@ -628,7 +629,7 @@ async def get_status(profile: Optional[str] = None,
                 "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
 
         if signed_out:
-            return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
+            return {key: value for key, value in status.items() if key in _SIGNED_OUT_STATUS_KEYS}
         return status
     finally:
         if status_scope is not None:

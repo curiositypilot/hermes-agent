@@ -166,7 +166,8 @@ def test_status_surfaces_live_warning_without_host_details(homes, tmp_path, monk
     from fastapi.testclient import TestClient
     from hermes_cli import web_server
 
-    monkeypatch.setattr(web_server.app.state, "auth_required", True, raising=False)
+    # Loopback bind: a gated listener keeps the flag for signed-in callers only.
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
     client = TestClient(web_server.app)
     assert client.get("/api/status").json()["shared_profile_warning"] is False
     with running_cli(homes, tmp_path / "canary"):
