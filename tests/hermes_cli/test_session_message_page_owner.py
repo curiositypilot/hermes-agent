@@ -43,7 +43,11 @@ def test_message_pages_identify_the_serving_profile(tmp_path, monkeypatch, servi
     assert default["profile"] == "default"
     assert len(tail["messages"]) == 120
     assert len(older["messages"]) == 79
-    assert len(default["messages"]) == 1
+    # A custom HERMES_HOME is its own root, so its "default" is the serving store itself (t_9983b9fe).
+    if serving_profile:
+        assert [row["content"] for row in default["messages"]] == ["message-0"]
+    else:
+        assert default["messages"] == tail["messages"]
     assert [row["content"] for row in older["messages"] + tail["messages"]] == [
         f"message-{index}" for index in range(199)
     ]
