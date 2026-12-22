@@ -253,7 +253,7 @@ gateway:
       stall_hold: " ({hold})"
       stall_running: "running {minutes} min, no update for {quiet} min{note}"
       stall_note: "; last note: {note}"
-      guidance: "This is an automatic status notification for work the user started in this chat, not a request to decompose it again. Write the user one or two plain lines in this thread: what finished, what is left, anything they must do. No card ids, paths or model tiers. If they already have this, reply [SILENT]."
+      guidance: "This is an automatic status notification for work the user started in this chat, not a request to decompose it again. Write the user one or two plain lines in this thread, only what changed since your last message here: what finished, what is left, anything new they must do. A question you already asked here and they have not answered is still pending: do not repeat, rephrase or mention it. Bring it up again only if something new changes your recommendation or what a yes or no would do, and then say what is new. More of the same (it happened again, it is still open) is not new. A pending question with no decision card on the board gets one, silently: the card does the reminding, not this chat. No card ids, paths or model tiers. If nothing is left to say, reply [SILENT]."
     ping:
       completed: "✔ {head} terminada — {title}{handoff}"
       review_requested: "👀 {head} lista para revisión — {title}{handoff}"
