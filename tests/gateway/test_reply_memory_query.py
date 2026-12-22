@@ -137,7 +137,7 @@ async def test_queued_followup_carries_memory_query():
     turn_ctx = SimpleNamespace(
         source=source, session_id="sid", session_key="agent:main:telegram:dm:c1", run_generation=1,
         _interrupt_depth=0, history=[], _status_thread_metadata=None, context_prompt=None,
-        result_holder=[None],
+        result_holder=[None], board_wake=None,
     )
     pending_event = SimpleNamespace(
         source=source, message_id="m9", channel_prompt=None, message_type=None, internal=False, metadata={},
@@ -170,7 +170,7 @@ async def test_queued_followup_without_reply_passes_no_memory_query():
     turn_ctx = SimpleNamespace(
         source=source, session_id="sid", session_key="agent:main:telegram:dm:c1", run_generation=1,
         _interrupt_depth=0, history=[], _status_thread_metadata=None, context_prompt=None,
-        result_holder=[None],
+        result_holder=[None], board_wake=None,
     )
     pending_event = SimpleNamespace(
         source=source, message_id="m9", channel_prompt=None, message_type=None, internal=False, metadata={},

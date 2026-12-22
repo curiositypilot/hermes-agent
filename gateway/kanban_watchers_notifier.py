@@ -705,6 +705,11 @@ class _KanbanNotification:
             if not profile_exists(self.sub_profile):
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
+            from gateway.kanban_wake_hold import wake_hold
+            if await wake_hold(self.runner).absorb(
+                    self.runner._session_key_for_source(_source), self.synth, diagnostic=self.wake_diagnostic):
+                logger.info("kanban notifier: wake for %s joined the held wakes of its chat", self.task_id)
+                return
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
                                notification_category="diagnostic" if self.wake_diagnostic else "result")
         self._log_woke()

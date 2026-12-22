@@ -1,0 +1,264 @@
+{
+ "note": "Copied from kanban.db task_events (origin_woken) and state.db delivery_obligations, 2026-12-22 03:46-03:57 UTC. No card titles, no chat text. First provider success afterwards: 06:01:22 UTC.",
+ "first_success_at": 1797919282,
+ "errors": {
+  "billing": "HTTP 402: Insufficient credits.",
+  "format_error": "HTTP 400: You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."
+ },
+ "wakes": [
+  {
+   "at": 1797911208,
+   "event_id": 249918,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911217,
+   "event_id": 249928,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911267,
+   "event_id": 249981,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911337,
+   "event_id": 250042,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911341,
+   "event_id": 250045,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911342,
+   "event_id": 250048,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911402,
+   "event_id": 250106,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911404,
+   "event_id": 250108,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911406,
+   "event_id": 250109,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911408,
+   "event_id": 250110,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911461,
+   "event_id": 250161,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911462,
+   "event_id": 250163,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911519,
+   "event_id": 250218,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911523,
+   "event_id": 250221,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911589,
+   "event_id": 250278,
+   "reason": "gave_up",
+   "batch": "18356"
+  },
+  {
+   "at": 1797911680,
+   "event_id": 250356,
+   "reason": "gave_up",
+   "batch": "18176"
+  },
+  {
+   "at": 1797911682,
+   "event_id": 250357,
+   "reason": "gave_up",
+   "batch": "18321"
+  },
+  {
+   "at": 1797911689,
+   "event_id": 250362,
+   "reason": "gave_up",
+   "batch": "18340"
+  },
+  {
+   "at": 1797911693,
+   "event_id": 250367,
+   "reason": "gave_up",
+   "batch": "18351"
+  },
+  {
+   "at": 1797911696,
+   "event_id": 250368,
+   "reason": "gave_up",
+   "batch": "18156"
+  },
+  {
+   "at": 1797911803,
+   "event_id": 250461,
+   "reason": "gave_up",
+   "batch": "18156"
+  }
+ ],
+ "failed_replies": [
+  {
+   "at": 1797911217,
+   "thread": "671",
+   "chars": 505,
+   "failure_reason": "billing"
+  },
+  {
+   "at": 1797911228,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911276,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911345,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911352,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911359,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911409,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911417,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911424,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911431,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911468,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911475,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911527,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911533,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911596,
+   "thread": "2425",
+   "chars": 391,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911689,
+   "thread": "9500",
+   "chars": 391,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911690,
+   "thread": "5104",
+   "chars": 391,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911698,
+   "thread": "1",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911701,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911756,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  },
+  {
+   "at": 1797911811,
+   "thread": "671",
+   "chars": 306,
+   "failure_reason": "format_error"
+  }
+ ]
+}
