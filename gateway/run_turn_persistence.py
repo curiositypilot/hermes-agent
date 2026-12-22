@@ -588,7 +588,8 @@ class GatewayTurnPersistenceMixin:
 
         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
         # skip when the agent failed: the error text is new content streaming didn't show.
-        if agent_result.get("already_sent") and not agent_result.get("failed"):
+        if agent_result.get("already_sent") and (
+                not agent_result.get("failed") or agent_result.get("queued_reply_delivered")):
             # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
             # would upload every file a second time.
             if response and adapter and not agent_result.get("media_already_delivered"):

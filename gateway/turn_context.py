@@ -70,6 +70,8 @@ class TurnContext:
     memory_query: Optional[str] = None
     user_config: Any = None
     mute_notification_reply: bool = False
+    # The Kanban wake this turn runs (gateway/kanban_wake_hold.py): its status notices are not sent.
+    board_wake: Any = None
     voice_turn: bool = False  # a voice-note turn: runs on auxiliary.voice_chat
     enabled_toolsets: Any = None
     disabled_toolsets: Any = None
