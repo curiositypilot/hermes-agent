@@ -110,6 +110,9 @@ _BILLING_PATTERNS = (
     # OpenRouter org-level monthly cap arrives as 403 "Budget limit exceeded (monthly limit)" (#107166):
     # account exhaustion, not a credential problem.
     "budget limit exceeded",
+    # Anthropic API spend cap, sent as a 400 invalid_request_error. Full phrase only: a looser
+    # "usage limits" would catch request-validation errors.
+    "reached your specified api usage limits",
     *_FREE_TIER_REFUSAL_PATTERNS,
     # LiteLLM proxies word a hard cap as "hard billing limit" (structured twin:
     # ``terminal_quota_exhausted`` in _BILLING_ERROR_CODES). "terminal billing

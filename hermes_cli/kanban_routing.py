@@ -93,9 +93,11 @@ import math
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple, Optional
 from datetime import UTC
+
+from hermes_cli.kanban_provider_outage import PROBE_MAX_SECONDS, Outage, provider_key, provider_outages
 
 logger = logging.getLogger(__name__)
 
@@ -935,6 +937,7 @@ class RoutingContext:
         self._mode: Optional[QuotaMode] = None
         self._gate_priorities: dict[tuple[str, int], tuple[int, int, list[str]]] = {}
         self._in_flight: Optional[dict[str, int]] = None
+        self._outages: Optional[dict[str, Outage]] = None
 
     def quota_mode(self) -> QuotaMode:
         """``mode.json``, read once per context (per dispatcher tick)."""
@@ -1006,6 +1009,29 @@ class RoutingContext:
         if key:
             counts = self.in_flight()
             counts[key] = counts.get(key, 0) + 1
+            outage = self.outages().get(key)
+            if outage is not None:  # this spawn is the test card: hold the rest of the tick
+                self.outages()[key] = replace(outage, probe_started=int(self.now))
+
+    def outages(self) -> dict[str, Outage]:
+        """Providers refusing the whole board, computed once per context."""
+        if self._outages is None:
+            self._outages = provider_outages(self.conn, self.now)
+        return self._outages
+
+    def outage_refusal(self, provider: Optional[str]) -> Optional[Availability]:
+        """Refusal of a provider in outage, or None (no outage, or its test card is due).
+        Never memoised: ``note_spawn`` changes the answer within a tick."""
+        outage = self.outages().get(provider_key(provider))
+        if outage is None:
+            return None
+        if self.now < outage.next_probe:
+            return Availability(False, outage.describe(), until=outage.next_probe)
+        if outage.probe_started is None:
+            return None
+        # Fixed per test card: a drifting ``until`` would write a new hold event every tick.
+        return Availability(False, f"{outage.describe()}; test card running",
+                            until=outage.probe_started + PROBE_MAX_SECONDS)
 
     def inflight_verdict(self, provider: Optional[str]) -> Optional[QuotaVerdict]:
         """Refusal of ``provider`` while its in-flight count is at ``max_in_flight``."""
@@ -1176,7 +1202,15 @@ class RoutingContext:
         cand = decision.candidate if cand is None else cand
         refusal = check.refusal(cand.provider if cand else None)
         if refusal is None:
-            return decision if decision.lane == "review" else self._gate_fixed(task, decision)
+            if decision.lane != "review":
+                decision = self._gate_fixed(task, decision)
+            down = self.outage_refusal(cand.provider if cand else None)
+            if decision.source != "profile" or cand is None or down is None:
+                return decision
+            return RouteDecision("exhausted", lane=decision.lane, requested_tier=decision.requested_tier,
+                                 retry_at=down.until, note=decision.note, skipped=[
+                                     *decision.skipped,
+                                     {"model": cand.model, "provider": cand.provider, "reason": down.reason}])
         skipped = [*decision.skipped, {"model": cand.model if cand else None,
                                        "provider": cand.provider if cand else None, "reason": refusal}]
         return RouteDecision("exhausted", lane=decision.lane, requested_tier=decision.requested_tier,
@@ -1262,6 +1296,9 @@ class RoutingContext:
         return hits
 
     def availability(self, cand: TierCandidate, profile_home: Optional[str]) -> Availability:
+        refused = self.outage_refusal(cand.provider)
+        if refused is not None:
+            return refused
         memo_key = (cand.provider, cand.model, str(profile_home or ""))
         cached = self._memo.get(memo_key)
         if cached is not None:
