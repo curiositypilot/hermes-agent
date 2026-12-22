@@ -50,11 +50,11 @@ describe('kanban done paging', () => {
 
   it('reads the status-bar counts from /stats under the board key prefix', async () => {
     const rest = bind()
-    $boardSlug.set('ops')
+    const queryKey = statsKey('local', 'ops')
 
-    await fetchStats()
+    await fetchStats({ queryKey })
     expect(rest).toHaveBeenCalledWith('/stats?board=ops', undefined)
     // Board invalidations (prefix) must refresh the pill as well.
-    expect(statsKey('local', 'ops').slice(0, 3)).toEqual([...boardKeyPrefix('local')])
+    expect(queryKey.slice(0, 3)).toEqual([...boardKeyPrefix('local')])
   })
 })

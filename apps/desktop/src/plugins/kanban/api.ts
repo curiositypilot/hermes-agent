@@ -414,7 +414,17 @@ export const fetchBoard = (archived: boolean) =>
 /** Per-status counts (`GET /stats`, one GROUP BY) for the status-bar pill.
  *  Under the board prefix, so every board invalidation refreshes it too. */
 export const statsKey = (scope: string, slug: string) => [...boardKeyPrefix(scope), slug, 'stats'] as const
-export const fetchStats = () => call<KanbanStats>(withBoard('/stats'))
+
+export const fetchStats = async ({ queryKey }: { queryKey: ReturnType<typeof statsKey> }) => {
+  // A scheduled retry can outlive the route that admitted the query.
+  if (!routedToScope({ queryKey })) {
+    throw new Error('Kanban connection changed')
+  }
+
+  const slug = queryKey[3]
+
+  return call<KanbanStats>(slug ? `/stats?${new URLSearchParams({ board: slug })}` : '/stats')
+}
 
 export const fetchTask = async (id: string) => {
   const downloadAttachment = captureGatewayFileDownload()
