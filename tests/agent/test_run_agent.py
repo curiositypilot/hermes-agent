@@ -3724,7 +3724,7 @@ class TestRunConversation:
         mock_persist.assert_called()
 
     def test_empty_response_retry_backoff_status(self, agent, monkeypatch):
-        """Empty response retry wait updates the agent's status with wait time and sleeps."""
+        """An empty response waits out the backoff before the retry."""
         self._setup_agent(agent)
         agent.base_url = "http://127.0.0.1:1234/v1"
 
@@ -3738,24 +3738,24 @@ class TestRunConversation:
 
         monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 7.5)
 
-        # Fake clock: the retry loop gates on real time.time() < sleep_end, so
-        # a no-op sleep alone busy-spins 7.5 wall-clock seconds. Advance a fake
-        # clock by each sleep amount instead (established pattern:
-        # test_session_activity_persist.py patches run_agent.time.time).
+        # Fake clock: the retry loop gates on time.time() < sleep_end, so a no-op sleep alone
+        # busy-spins 7.5 wall-clock seconds. Advance a fake clock by each sleep instead.
         clock = {"t": time.time()}
         monkeypatch.setattr(_conv_loop.time, "time", lambda: clock["t"])
 
+        # The patch is process-wide: a background thread (the env probe's subprocess wait) must
+        # neither advance the clock nor count as backoff.
         sleep_calls = []
+        real_sleep = time.sleep
+        turn_thread = threading.current_thread()
 
         def _fake_sleep(secs):
+            if threading.current_thread() is not turn_thread:
+                return real_sleep(secs)
             sleep_calls.append(secs)
             clock["t"] += secs
 
-        monkeypatch.setattr(time, "sleep", _fake_sleep)
         monkeypatch.setattr(_conv_loop.time, "sleep", _fake_sleep)
-
-        status_messages = []
-        monkeypatch.setattr(agent, "_buffer_status", lambda status: status_messages.append(status))
 
         with (
             patch.object(agent, "_persist_session"),
@@ -3767,8 +3767,8 @@ class TestRunConversation:
         assert result["completed"] is True
         assert result["final_response"] == "Final ok response."
 
-        assert sum(sleep_calls) >= 7.5
-
+        # approx: adding 0.2 s slices to an epoch-sized float rounds, so the sum lands ~2e-6 short.
+        assert sum(sleep_calls) == pytest.approx(7.5, abs=1e-3)
 
     def test_partial_stream_recovery_on_empty_stub(self, agent):
         """When stub response has no content but text was streamed, use streamed text."""
