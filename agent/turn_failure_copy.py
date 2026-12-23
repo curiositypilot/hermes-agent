@@ -465,7 +465,10 @@ def nonretryable_copy(
     if getattr(classified, "is_auth", False):
         from agent.error_surface import auth_kind
 
-        template = _AUTH_COPY[auth_kind(str(provider or ""))]
+        # A provider with both an API key and a sign-in lists as "api_key"; its own words say
+        # which credential it refused.
+        kind = "oauth" if "oauth authentication" in summary.lower() else auth_kind(str(provider or ""))
+        template = _AUTH_COPY[kind]
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
     prefix_hint = (

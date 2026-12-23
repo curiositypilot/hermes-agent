@@ -32,9 +32,10 @@ from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_db_dispatch_argv import _absolute_hermes_path, _is_windows_batch_shim, _module_hermes_argv
-from hermes_cli.kanban_db_dispatch_holds import _record_respawn_guard, _record_routing_hold
+from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _record_respawn_guard, _record_routing_hold
 from hermes_cli.kanban_db_origin_stall import tick_origin_stalls
 from hermes_cli.kanban_db_schedule import tick_wake_quota_parks, tick_wake_scheduled
+from hermes_cli.kanban_provider_outage import failed_in_outage, provider_outages, release_outage_blocks
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -1269,8 +1270,11 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
     systemic same-error crashes (>= 3 identical fingerprints this tick) and
     terminal provider errors (credential revoked, model gone — a retry cannot
-    heal them) trip immediately.
+    heal them) trip immediately, unless the provider is refusing the whole board
+    (``kanban_provider_outage``): then no card is charged and earlier trips are undone.
     """
+    refused = any(dead.terminal_provider for _, _, _, dead in crash_details)
+    outages = provider_outages(conn, time.time()) if refused else {}
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
@@ -1309,15 +1313,14 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 },
             )
         elif dead.terminal_provider:
-            # A retry cannot heal a revoked credential or a missing model, so
-            # the whole ``failure_limit`` budget would be spent on identical
-            # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
-            # must not auto-resume it before the operator fixes the provider.
+            # A retry cannot heal this: ``force_trip`` blocks now, sticky, until
+            # the operator fixes the provider. In an outage the router holds it.
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
                 force_trip=True,
+                infrastructure=failed_in_outage(conn, tid, outages),
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
@@ -1339,6 +1342,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             )
         if tripped:
             auto_blocked.append(tid)
+    release_outage_blocks(conn, outages)
     return auto_blocked
 
 
@@ -2122,12 +2126,6 @@ def _routed_guard(
     if guard_reason is None and route is not None:
         guard_reason = _ROUTING_HOLD_REASONS.get(route.source)
     return guard_reason
-
-
-# RouteDecision.source -> guard reason for routes that hold the card (no
-# failure counted; one ``routing_held`` event per hold streak).
-# Streak ignores noise events; a changed reason, note or requested_tier writes a new hold.
-_ROUTING_HOLD_REASONS = {"exhausted": "tier_exhausted", "quota_held": "quota_hold"}
 
 
 def _record_route(conn: sqlite3.Connection, task: Task, route: _kbr.RouteDecision) -> None:

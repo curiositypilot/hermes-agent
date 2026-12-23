@@ -26,6 +26,11 @@ _HOLD_STREAK_NOISE = frozenset({
     "origin_stalled", "origin_woken",
 })
 
+# RouteDecision.source -> guard reason for routes that hold the card (no
+# failure counted; one ``routing_held`` event per hold streak).
+# Streak ignores noise events; a changed reason, note or requested_tier writes a new hold.
+_ROUTING_HOLD_REASONS = {"exhausted": "tier_exhausted", "quota_held": "quota_hold"}
+
 
 def _last_streak_event(conn: sqlite3.Connection, task_id: str) -> tuple[Optional[str], dict]:
     """``(kind, payload)`` of the newest event on the card outside ``_HOLD_STREAK_NOISE``."""
