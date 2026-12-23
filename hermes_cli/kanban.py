@@ -713,7 +713,8 @@ def _quota_gate_view(ctx: Any, cfg: Any, task: Any) -> dict:
 
 def _session_inflight_view(ctx: Any, gate: Any) -> dict:
     """``in_flight`` (per capped provider: running / cap) and ``session`` (Anthropic
-    session floor: headroom, floor, P3 when below; None = no fresh session window)."""
+    session floor: headroom, floor, P3 when below, ``old_reading`` when only a reading
+    past ``max_age_seconds`` holds it; None = no usable session window)."""
     from hermes_cli import kanban_routing as kr
 
     counts = ctx.in_flight()
@@ -721,7 +722,8 @@ def _session_inflight_view(ctx: Any, gate: Any) -> dict:
     session = None if window is None else {
         "headroom": window.headroom, "floor": gate.session_floor,
         "resets_at": int(window.resets_at) if window.resets_at else None,
-        "required_priority": kr.SESSION_FLOOR_PRIORITY if window.headroom < gate.session_floor else 0}
+        "required_priority": kr.SESSION_FLOOR_PRIORITY if window.headroom < gate.session_floor else 0,
+        "old_reading": kr.MODE_PROVIDER not in ctx.quota().sessions}
     return {"in_flight": [{"provider": p, "running": counts.get(p, 0), "cap": cap} for p, cap in gate.max_in_flight],
             "session": session, "session_floor": gate.session_floor}
 
@@ -761,7 +763,9 @@ def _print_quota_gate(q: dict) -> None:
         print("\nQuota gate: disabled (kanban.routing.quota_gate.enabled: false)")
         return
     age = f", age {q['age_seconds']}s" if q["age_seconds"] is not None else ""
-    open_note = "" if q["status"] == "ok" else " — headroom unknown, gate OPEN"
+    s = q.get("session")
+    floor_note = " except the session floor" if s and s["old_reading"] else ""
+    open_note = "" if q["status"] == "ok" else f" — headroom unknown, gate OPEN{floor_note}"
     print(f"\nQuota gate: {q['file']} ({q['status']}{age}, max {q['max_age_seconds']}s){open_note}")
     print("  level gate: " + ", ".join(f"< {lv['below'] * 100:.0f}% needs P{lv['min_priority']}"
                                        for lv in q.get("level_gate", [])))
@@ -770,19 +774,20 @@ def _print_quota_gate(q: dict) -> None:
     for row in q.get("in_flight", []):
         full = " (full: held)" if row["running"] >= row["cap"] else ""
         print(f"  in-flight cap {row['provider']}: {row['running']}/{row['cap']}{full}")
-    s = q.get("session")
     if s is None:
         print(f"  session floor {q.get('session_floor', 0) * 100:.0f}%: no fresh anthropic session window -> inert")
     else:
         need = f"needs P{s['required_priority']}" if s["required_priority"] else "no requirement"
-        print(f"  session floor {s['floor'] * 100:.0f}%: anthropic session {s['headroom'] * 100:.0f}% left -> {need}")
+        old = " (old reading, holds until the reset)" if s["old_reading"] else ""
+        print(f"  session floor {s['floor'] * 100:.0f}%: anthropic session {s['headroom'] * 100:.0f}% left -> {need}{old}")
     card_line = _card_gate_line(q)
     if card_line:
         print(f"  {card_line}")
     gate_p = q["gate_priority"]
     for p in q["providers"]:
         if p["headroom"] is None:
-            print(f"  ?  {p['provider']}: unknown ({p.get('unknown')}) -> gate open")
+            print(f"  ?  {p['provider']}: unknown ({p.get('unknown')}) -> gate open"
+                  f"{floor_note if p['provider'] == 'anthropic' else ''}")
             continue
         mark = "ok " if gate_p is None or gate_p >= p["required_priority"] else "-- "
         if p.get("mode"):
