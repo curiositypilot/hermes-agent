@@ -529,7 +529,9 @@ def _parse_iso_epoch(raw: Any) -> Optional[float]:
 class QuotaSnapshot:
     """What the headroom file says this tick. ``providers`` holds only known
     headroom; anything else (missing, no binding, a reading older than
-    ``max_age_seconds``) is unknown = gate open, listed in ``unknown`` with the reason."""
+    ``max_age_seconds``) is unknown = gate open, listed in ``unknown`` with the reason.
+    One exception: ``old_sessions`` keeps an old reading's session window, which can
+    still hold the session floor (``RoutingContext.session_window``)."""
     path: str
     status: str
     """``ok`` | ``disabled`` | ``missing`` | ``unreadable`` | ``stale``."""
@@ -543,6 +545,9 @@ class QuotaSnapshot:
     sessions: dict[str, QuotaWindow] = field(default_factory=dict)
     """provider -> its ``session`` (5 h) window, only for providers in ``providers``.
     Kept apart from ``windows`` so the level gate never reads it (session floor only)."""
+    old_sessions: dict[str, QuotaWindow] = field(default_factory=dict)
+    """provider -> the session window of a reading past ``max_age_seconds`` (file or
+    kept reading); such a provider is never in ``sessions``."""
 
 
 class QuotaWindow(NamedTuple):
@@ -602,6 +607,12 @@ def _session_window(entry: dict) -> Optional[QuotaWindow]:
     return None
 
 
+def _keep_old_session(snap: QuotaSnapshot, name: str, entry: Any) -> None:
+    session = _session_window(entry) if isinstance(entry, dict) else None
+    if session is not None:
+        snap.old_sessions[name.strip().lower()] = session
+
+
 def _window_for(windows: list[QuotaWindow], model: str) -> Optional[QuotaWindow]:
     """The window gating ``model``: the first window, in file order, with a prefix
     the id starts with (case-insensitive), else the ``"*"`` window, else None
@@ -622,7 +633,9 @@ def default_headroom_path() -> str:
 def read_headroom(gate: QuotaGateConfig, *, now: Optional[float] = None) -> QuotaSnapshot:
     """Read the quota-snapshot file. Never raises, never touches the network.
     A failed fetch keeps the last reading under its own ``fetched_at``; it counts
-    until it is ``max_age_seconds`` old (readers decide with age, design § 4.1)."""
+    until it is ``max_age_seconds`` old (readers decide with age, design § 4.1).
+    Past that age, of the file or of the reading, only the session window is kept,
+    in ``old_sessions``."""
     import os
     now = time.time() if now is None else now
     path = os.path.expanduser(gate.headroom_file) if gate.headroom_file else default_headroom_path()
@@ -642,7 +655,10 @@ def read_headroom(gate: QuotaGateConfig, *, now: Optional[float] = None) -> Quot
     except (TypeError, KeyError, ValueError):
         return QuotaSnapshot(path, "unreadable")
     if age > gate.max_age_seconds:
-        return QuotaSnapshot(path, "stale", age_seconds=age)
+        snap = QuotaSnapshot(path, "stale", age_seconds=age)
+        for name, entry in data["providers"].items():
+            _keep_old_session(snap, str(name), entry)
+        return snap
     snap = QuotaSnapshot(path, "ok", age_seconds=age)
     for name, entry in data["providers"].items():
         name = str(name)
@@ -661,6 +677,7 @@ def read_headroom(gate: QuotaGateConfig, *, now: Optional[float] = None) -> Quot
         fetched = _parse_iso_epoch(entry.get("fetched_at"))
         if not entry.get("ok") and fetched is not None and now - fetched > gate.max_age_seconds:
             snap.unknown[name] = f"last reading {int((now - fetched) // 60)} min old ({entry.get('error')})"
+            _keep_old_session(snap, name, entry)
             continue
         snap.providers[name.strip().lower()] = (headroom, _parse_iso_epoch(binding.get("resets_at")))
         windows = _match_windows(entry)
@@ -1044,11 +1061,17 @@ class RoutingContext:
         return QuotaVerdict(key, 0.0, 0.0, 0, kind="inflight", window="in-flight", cap=(running, cap))
 
     def session_window(self) -> Optional[QuotaWindow]:
-        """Anthropic's session window from a fresh snapshot, unless it has already
-        reset; None = no session requirement (fail-open, design § 4.1)."""
+        """Anthropic's session window, unless it has already reset; None = no session
+        requirement (fail-open, design § 4.1). A fresh reading wins. An old one counts
+        only when it is below ``session_floor`` and its reset is known and still ahead:
+        use inside one session only rises, so it stays below the floor until then."""
         snap = self.quota()
-        window = snap.sessions.get(MODE_PROVIDER) if snap.status == "ok" else None
-        if window is None or (window.resets_at is not None and window.resets_at <= self.now):
+        window = snap.sessions.get(MODE_PROVIDER)
+        if window is None:
+            window = snap.old_sessions.get(MODE_PROVIDER)
+            if window is None or window.resets_at is None or window.headroom >= self.cfg.quota_gate.session_floor:
+                return None
+        if window.resets_at is not None and window.resets_at <= self.now:
             return None
         return window
 

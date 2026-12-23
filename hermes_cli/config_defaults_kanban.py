@@ -169,12 +169,13 @@ KANBAN_DEFAULTS = {
             # skipped and the walk moves on; if nothing is left the card waits as quota_hold (no
             # failure counted; on_exhausted: profile does not override it). Unknown headroom
             # (missing/stale/unreadable file, provider absent, a kept reading older than
-            # max_age_seconds) = gate open.
+            # max_age_seconds) = gate open, except for the session floor below.
             "quota_gate": {
                 "enabled": False,
                 # "" = <HERMES_HOME>/data/quota/headroom.json
                 "headroom_file": "",
-                # Older file or reading = headroom unknown = gate open; older mode.json = level gate.
+                # Older file or reading = headroom unknown = gate open (except session_floor below);
+                # older mode.json = level gate.
                 "max_age_seconds": 1800,
                 # Pay-as-you-go providers a card may NOT fall through to once a gate skip happened
                 # in its walk (a plain rate-limit fallthrough still reaches them).
@@ -187,8 +188,9 @@ KANBAN_DEFAULTS = {
                 # account is shared with chats, so a per-profile cap does not bound it. `0` = off;
                 # `{provider: 0}` = no cap for it (`{}` deep-merges back to this default).
                 "max_in_flight": {"anthropic": 4},
-                # Anthropic 5 h session headroom below this (fresh snapshot only) = cards need P3 on
-                # top of the quota mode, keeping the rest for chats. 0 = off.
+                # Anthropic 5 h session headroom below this = cards need P3 on top of the quota mode,
+                # keeping the rest for chats. An old reading below the floor counts too, until its
+                # known reset; any other old reading leaves the gate open. 0 = off.
                 "session_floor": 0.30,
             },
             # Force the quota mode until the week resets (closed|critical|tight|normal|open, or
