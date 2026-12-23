@@ -9,7 +9,7 @@ import os
 import re
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from typing import Dict, List, Optional, Any, Callable
+from typing import Dict, Optional, Any, Callable
 from enum import Enum
 
 from hermes_cli.config import get_hermes_home
@@ -377,8 +377,7 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
 
 @dataclass
 class ChannelOverride:
-    """Per-channel model/provider/system_prompt/fallback_providers/data_class override
-    (``platforms.<name>.channel_overrides[channel_id]``).
+    """Per-channel runtime override (``platforms.<name>.channel_overrides[channel_id]``).
 
     ``data_class`` names a ``kanban.data_policies.classes`` key bound for every turn, slash command
     and background job of the chat, so its auxiliary calls follow that class; an unknown class fails
@@ -389,13 +388,30 @@ class ChannelOverride:
     # Same shape as the top-level key; replaces the profile chain for this chat ([] disables fallback).
     fallback_providers: Optional[list] = None
     data_class: Optional[str] = None
+    # None inherits the platform list; [] exposes no tools; a list replaces the platform list.
+    enabled_toolsets: Optional[list[str]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChannelOverride":
-        return cls(**{f.name: data.get(f.name) for f in fields(cls)}) if data else cls()
+        if not data:
+            return cls()
+        values = {f.name: data.get(f.name) for f in fields(cls)}
+        if "enabled_toolsets" in data:
+            raw = data.get("enabled_toolsets")
+            if raw is None:
+                values["enabled_toolsets"] = None
+            elif isinstance(raw, str):
+                raw = [part.strip() for part in raw.split(",")]
+                values["enabled_toolsets"] = [part for part in raw if part]
+            else:
+                values["enabled_toolsets"] = (
+                    [str(item).strip() for item in raw if str(item).strip()]
+                    if isinstance(raw, list) else []
+                )
+        return cls(**values)
 
 
 # Platforms whose primary credential is ``PlatformConfig.token`` → its env var (empty-token
