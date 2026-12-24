@@ -2210,7 +2210,7 @@ def _dispatch_lane_task(
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
         if routing is not None and route is not None and route.candidate is not None:
-            routing.note_spawn(route.candidate.provider)
+            routing.note_spawn(route.candidate.provider, task_id)
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))

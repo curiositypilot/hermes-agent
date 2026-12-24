@@ -1711,3 +1711,187 @@ def test_gate_priority_route_view(kanban_home, monkeypatch, tmp_path, capsys):
     assert run("route", alone, "--json") == 0
     flat = json.loads(capsys.readouterr().out)["quota_gate"]
     assert flat["card_priority"] == 1 and flat["gate_priority"] == 1 and flat["gate_via"] == ""
+
+
+# --- Weekly maintenance cap (pro profile, intake t_253bd26e) ---
+
+NOW = 1_798_000_000.0
+RESET = NOW + 2 * 86400
+WEEK = 7 * 86400
+_CLAUDE = ("claude-sonnet-5-6", "anthropic", "medium")
+
+
+def _pro_cfg(tmp_path, maintenance=None, *, reset: float | None = RESET, **over) -> kr.RoutingConfig:
+    """``pro`` with ``maintenance`` overrides and a stale mode file (its reset date still holds)."""
+    mode = tmp_path / "mode.json"
+    if reset is not None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))
+        mode.write_text(json.dumps({"mode": "normal", "written_at_epoch": NOW - 90_000, "resets_at": stamp}))
+    pro = over.pop("pro", {})
+    return _load_pro(tmp_path / "no_pace.json", quota_gate={"mode_file": str(mode)}, **over,
+                     profiles={"pro": {**pro, **({} if maintenance is None else {"maintenance": maintenance})}})
+
+
+def _sys_card(conn, title="new", priority=1, tenant: str | None = "ai-factory", **kw) -> str:
+    return _card(conn, title, priority, tenant=tenant, complexity="M", **kw)
+
+
+def _start(conn, tid, at=NOW - 3600, provider="anthropic") -> str:
+    conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'routed', ?, ?)",
+                 (tid, json.dumps({"provider": provider, "model": "m"}), int(at)))
+    conn.commit()
+    return tid
+
+
+def _fill(conn, n=2, **kw) -> list[str]:
+    return [_start(conn, _sys_card(conn, f"old{i}", status="done"), **kw) for i in range(n)]
+
+
+@pytest.mark.parametrize("extra", [{}, {"active_profile": "default"}, {"active_profile": "typo"}])
+def test_maintenance_cap_is_off_without_the_pro_profile(extra):
+    profiles = {"pro": {"maintenance": {"weekly_cards": 1}}}
+    assert kr.load_routing_config({"routing": {**LIVE_ROUTING, "profiles": profiles, **extra}}).maintenance is None
+
+
+@pytest.mark.parametrize(("override", "expected"), [
+    (None, kr.PRO_MAINTENANCE),
+    ({"weekly_cards": 7}, kr.MaintenanceCap(7, kr.PRO_MAINTENANCE.tenants)),
+    ({"tenants": ["a", " b "]}, kr.MaintenanceCap(kr.PRO_MAINTENANCE.weekly_cards, frozenset({"a", "b"}))),
+    ({"weekly_cards": 0}, None)])
+def test_maintenance_cap_override_per_key(tmp_path, override, expected):
+    assert _pro_cfg(tmp_path, override).maintenance == expected
+
+
+@pytest.mark.parametrize("override", [
+    "junk", [1], {"weekly_cards": -1}, {"weekly_cards": True}, {"weekly_cards": "7"}, {"weekly_cards": None},
+    {"tenants": "ai-factory"}, {"tenants": ["a", 1]}, {"tenants": None}])
+def test_malformed_maintenance_keeps_the_builtin_and_warns(tmp_path, caplog, override):
+    assert _pro_cfg(tmp_path, override).maintenance == kr.PRO_MAINTENANCE
+    assert "profiles.pro.maintenance" in caplog.text
+
+
+def test_flag_unset_ignores_started_cards_and_never_queries_them(conn, monkeypatch):
+    _pool(monkeypatch)
+    tid = _sys_card(conn)
+    cfg = kr.load_routing_config({"routing": LIVE_ROUTING})
+    before = _decide(conn, cfg, tid, now=NOW)
+    _fill(conn, 50)
+    seen: list[str] = []
+    conn.set_trace_callback(seen.append)
+    ctx = kr.RoutingContext(conn, cfg, now=NOW)
+    after = ctx.decide(_row(conn, tid))
+    ctx.note_spawn("anthropic", tid)
+    conn.set_trace_callback(None)
+    assert after == before and after.candidate == kr.TierCandidate(*_LIVE_OPUS)
+    assert seen and not any("t.tenant IN" in q or "SELECT tenant" in q for q in seen)
+
+
+def test_past_the_cap_a_system_card_takes_grok_or_waits_for_the_reset(conn, monkeypatch, tmp_path):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 2})
+    _pool(monkeypatch)
+    tid = _sys_card(conn)
+    _start(conn, _fill(conn, 1)[0])  # two runs of one card count once
+    assert _decide(conn, cfg, tid, now=NOW).candidate.provider == "anthropic"
+    _fill(conn, 1)
+    routed = _decide(conn, cfg, tid, now=NOW)
+    assert routed.source == "tier" and routed.candidate.provider == "xai-oauth"
+
+    _pool(monkeypatch, {"xai-oauth": "down"})
+    held = _decide(conn, cfg, tid, now=NOW)
+    assert held.source == "quota_held" and held.retry_at == RESET
+    assert "anthropic system-maintenance cap 2/2 this week needs P3" in held.note
+    assert not kr.is_queue_hold({"reason": "quota_hold", "note": held.note})
+    # An exempt start past the cap must not reword the hold: a new note is a new event per held card.
+    _fill(conn, 1)
+    assert _decide(conn, cfg, tid, now=NOW).note == held.note
+
+
+def test_maintenance_hold_outranks_a_full_in_flight_cap(conn, monkeypatch, tmp_path):
+    """The in-flight note comes and goes with every run; the week-long reason must stay put."""
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 2})
+    cfg.quota_gate = kr.QuotaGateConfig(enabled=True, mode_file=cfg.quota_gate.mode_file,
+                                        headroom_file=str(tmp_path / "none.json"), max_in_flight=(("anthropic", 1),))
+    _pool(monkeypatch, {"xai-oauth": "down"})
+    _fill(conn)
+    ctx = kr.RoutingContext(conn, cfg, now=NOW)
+    ctx.note_spawn("anthropic")
+    held = ctx.decide(_row(conn, _sys_card(conn)))
+    assert held.retry_at == RESET and "in-flight" not in held.note
+
+
+def test_cards_exempt_from_the_maintenance_cap(conn, monkeypatch, tmp_path):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 2})
+    _pool(monkeypatch, {"xai-oauth": "down"})
+    old = _fill(conn)
+    raised = _sys_card(conn, "raised")
+    _link(conn, raised, _card(conn, "child", 3), status="blocked")
+    _status(conn, old[0], "ready")
+    exempt = [_sys_card(conn, "other", tenant="strilka"), _sys_card(conn, "none", tenant=None),
+              _sys_card(conn, "p3", 3), raised, old[0]]
+    for tid in exempt:
+        assert _decide(conn, cfg, tid, now=NOW).candidate.provider == "anthropic", tid
+
+    new = _row(conn, _sys_card(conn))
+    ctx = kr.RoutingContext(conn, cfg, now=NOW)
+    assert ctx.decide(new).source == "quota_held"
+    review = ctx.decide_for_lane(new, "review")
+    assert review.source == "review" and review.candidate.provider == "anthropic"
+
+
+def test_starts_that_do_not_count_toward_the_cap(conn, monkeypatch, tmp_path):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 1})
+    _pool(monkeypatch)
+    _fill(conn, 1, at=RESET - WEEK - 1)
+    _fill(conn, 1, provider="xai-oauth")
+    _start(conn, _sys_card(conn, "other", tenant="strilka"))
+    tid = _sys_card(conn)
+    assert _decide(conn, cfg, tid, now=NOW).candidate.provider == "anthropic"
+    _fill(conn, 1, at=RESET - WEEK)
+    assert _decide(conn, cfg, tid, now=NOW).candidate.provider == "xai-oauth"
+
+
+def test_pinned_claude_system_card_is_held_at_the_cap(conn, monkeypatch, tmp_path):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 2})
+    _pool(monkeypatch)
+    _fill(conn)
+    pin = _task(tenant="ai-factory", model_override="claude-opus-5-6", provider_override="anthropic")
+    held = kr.RoutingContext(conn, cfg, now=NOW).decide(pin)
+    assert held.source == "quota_held" and held.retry_at == RESET and "cap 2/2" in held.note
+    pin.provider_override = "xai-oauth"
+    assert kr.RoutingContext(conn, cfg, now=NOW).decide(pin).source == "pinned"
+
+
+@pytest.mark.parametrize("reset", [None, NOW - 60])
+def test_without_a_reset_ahead_the_cap_uses_a_rolling_week(conn, monkeypatch, tmp_path, reset):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 2}, reset=reset)
+    _pool(monkeypatch, {"xai-oauth": "down"})
+    _fill(conn, 1, at=NOW - WEEK - 1)  # aged out
+    oldest = NOW - 6 * 86400
+    _start(conn, _fill(conn, 1, at=oldest)[0], at=NOW - 60)
+    tid = _sys_card(conn)
+    assert _decide(conn, cfg, tid, now=NOW).candidate.provider == "anthropic"
+    _fill(conn, 1, at=NOW - 60)
+    held = _decide(conn, cfg, tid, now=NOW)
+    assert held.source == "quota_held" and held.retry_at == oldest + WEEK
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_one_dispatch_tick_cannot_pass_the_maintenance_cap(conn, monkeypatch, tmp_path, all_assignees_spawnable,
+                                                           dry_run):
+    cfg = _pro_cfg(tmp_path, {"weekly_cards": 1}, reset=int(time.time()) + 86400, escalate=False,
+                   pro={"tiers": {"M": _lane(_CLAUDE)}})
+    monkeypatch.setattr(kr, "load_routing_config", lambda kanban_cfg=None: cfg)
+    _pool(monkeypatch)
+    seen, spawn = _spawns(monkeypatch)
+    cards = {_sys_card(conn, "a"), _sys_card(conn, "b")}
+
+    first = kbd.dispatch_once(conn, spawn_fn=spawn, dry_run=dry_run)
+    assert len(first.spawned) == 1
+    (held,) = cards - {first.spawned[0][0]}
+    assert [h[0] for h in first.quota_held] == [held]
+    if dry_run:
+        assert seen == [] and _routing_holds(conn, held) == []
+        return
+    second = kbd.dispatch_once(conn, spawn_fn=spawn)
+    assert second.spawned == [] and [h[0] for h in second.quota_held] == [held]
+    assert len(seen) == 1 and len(_routing_holds(conn, held)) == 1

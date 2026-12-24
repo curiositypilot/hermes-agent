@@ -90,6 +90,13 @@ it). ``kanban.routing.profiles.pro`` overrides single lanes. ``scripts/grok_pace
 paces Grok by editing the live tiers, which this profile does not read, so the profile
 reads the pace verdict (``data/quota/grok_pace.json``) itself. Every other key applies
 unchanged.
+
+Maintenance cap (``pro`` only, ``PRO_MAINTENANCE``; override
+``kanban.routing.profiles.pro.maintenance``): at most ``weekly_cards`` distinct cards of the
+system ``tenants`` start on Claude per Claude week. Past that a new one takes a non-Claude
+candidate of its tiers, or is ``quota_held`` until the reset. Exempt: gate priority P3+,
+cards already started this week and the review lane. Independent of ``quota_gate.enabled``
+and of the quota mode.
 """
 
 from __future__ import annotations
@@ -177,6 +184,21 @@ PRO_TIERS: dict[str, tuple[TierCandidate, ...]] = {
 PRO_REVIEW: tuple[TierCandidate, ...] = (_SONNET_MEDIUM, _OPUS_HIGH, _GROK_MEDIUM)
 
 
+@dataclass(frozen=True)
+class MaintenanceCap:
+    """Weekly cap on system-maintenance cards started on Claude (module doc)."""
+    weekly_cards: int
+    tenants: frozenset[str]
+
+
+# 40 is about a quiet week's load (47 cards in the week to 2026-12-19).
+PRO_MAINTENANCE = MaintenanceCap(40, frozenset({
+    "ai-factory", "hermes-infra", "hermes-agent", "knowledge-architecture", "home-server", "operational-security",
+}))
+MAINTENANCE_PRIORITY = 3
+_WEEK_SECONDS = 7 * 86400
+
+
 @dataclass
 class RoutingConfig:
     enabled: bool = False
@@ -189,6 +211,8 @@ class RoutingConfig:
     auto_label: bool = False
     auto_label_per_tick: int = 3
     quota_gate: QuotaGateConfig = field(default_factory=QuotaGateConfig)
+    maintenance: Optional[MaintenanceCap] = None
+    """Set only under the ``pro`` profile; None = no cap."""
 
 
 def _parse_max_in_flight(raw: Any) -> tuple[tuple[str, int], ...]:
@@ -303,12 +327,38 @@ def _grok_over_pace(pace_file: Optional[str]) -> bool:
     return isinstance(pace, dict) and pace.get("over_pace") is True
 
 
+def _pro_override(raw: dict) -> dict:
+    profiles = raw.get("profiles")
+    override = profiles.get("pro") if isinstance(profiles, dict) else None
+    return override if isinstance(override, dict) else {}
+
+
+def _pro_maintenance(raw: dict) -> Optional[MaintenanceCap]:
+    """The ``pro`` maintenance cap; ``weekly_cards: 0`` = None. A malformed key keeps its built-in value."""
+    override = _pro_override(raw).get("maintenance", {})
+    where = "kanban.routing.profiles.pro.maintenance"
+    if not isinstance(override, dict):
+        logger.warning("%s=%r is not a mapping; using the built-in cap", where, override)
+        return PRO_MAINTENANCE
+    cards = override.get("weekly_cards", PRO_MAINTENANCE.weekly_cards)
+    if isinstance(cards, bool) or not isinstance(cards, int) or cards < 0:
+        logger.warning("%s.weekly_cards=%r is not a whole number >= 0; using %d", where, cards,
+                       PRO_MAINTENANCE.weekly_cards)
+        cards = PRO_MAINTENANCE.weekly_cards
+    tenants = PRO_MAINTENANCE.tenants
+    if "tenants" in override:
+        names = override["tenants"]
+        if isinstance(names, list) and all(isinstance(t, str) for t in names):
+            tenants = frozenset(t.strip() for t in names if t.strip())
+        else:
+            logger.warning("%s.tenants=%r is not a list of strings; using the built-in list", where, names)
+    return MaintenanceCap(cards, tenants) if cards else None
+
+
 def _pro_profile(raw: dict, pace_file: Optional[str]) -> tuple[dict[str, tuple[TierCandidate, ...]],
                                                                tuple[TierCandidate, ...]]:
     """``(tiers, review)`` of the ``pro`` profile: built-in lanes, config overrides, no Fable, Grok pace."""
-    profiles = raw.get("profiles")
-    override = profiles.get("pro") if isinstance(profiles, dict) else None
-    override = override if isinstance(override, dict) else {}
+    override = _pro_override(raw)
     lanes = _parse_tiers(override.get("tiers"), "profiles.pro.tiers")
     lanes["review"] = _parse_candidates(override.get("review"), "profiles.pro.review")
     over_pace = _grok_over_pace(pace_file)
@@ -343,8 +393,10 @@ def load_routing_config(kanban_cfg: Optional[dict] = None, *, pace_file: Optiona
     raw = kanban_cfg.get("routing") if isinstance(kanban_cfg, dict) else None
     if not isinstance(raw, dict):
         return RoutingConfig()
+    maintenance = None
     if _active_profile(raw) == "pro":
         tiers, review = _pro_profile(raw, pace_file)
+        maintenance = _pro_maintenance(raw)
     else:
         tiers, review = _parse_tiers(raw.get("tiers"), "tiers"), _parse_candidates(raw.get("review"), "review")
     unlabeled = str(raw.get("unlabeled") or "profile").strip()
@@ -375,6 +427,7 @@ def load_routing_config(kanban_cfg: Optional[dict] = None, *, pace_file: Optiona
         auto_label=bool(raw.get("auto_label", False)),
         auto_label_per_tick=_int("auto_label_per_tick", 3, 1),
         quota_gate=_parse_quota_gate(raw.get("quota_gate")),
+        maintenance=maintenance,
     )
 
 
@@ -868,8 +921,8 @@ class QuotaVerdict:
     """One provider refused by the gate for one card. ``kind`` names what set the
     requirement: ``level`` (``headroom`` = binding-window headroom, ``below`` =
     the ``LEVEL_GATE`` threshold), ``mode`` (the Anthropic quota mode), ``session``
-    (``headroom`` = session headroom, ``below`` = ``session_floor``) or ``inflight``
-    (``cap`` = ``(running, cap)``)."""
+    (``headroom`` = session headroom, ``below`` = ``session_floor``), ``inflight``
+    (``cap`` = ``(running, cap)``) or ``maintenance`` (``cap`` = ``(started, weekly limit)``)."""
     provider: str
     headroom: float
     below: float
@@ -886,6 +939,11 @@ class QuotaVerdict:
             return f"{self.provider} quota mode {self.mode} needs P{self.required}"
         if self.kind == "inflight" and self.cap:
             return f"{INFLIGHT_NOTE_PREFIX}{self.provider} {self.cap[0]}/{self.cap[1]}"
+        if self.kind == "maintenance" and self.cap:
+            # Exempt cards push the count past the limit. Showing that would change the note, and
+            # so write a new hold event on every held card, each time one of them starts.
+            return (f"{self.provider} system-maintenance cap {min(self.cap)}/{self.cap[1]} this week "
+                    f"needs P{self.required}")
         if self.kind == "session":
             return (f"{self.provider} session {_pct(self.headroom)} left < {_pct(self.below)} floor, "
                     f"resets {_hhmm(self.resets_at)}, needs P{self.required}")
@@ -1021,6 +1079,13 @@ FROM tasks t
 WHERE t.status = 'running' AND t.current_run_id IS NOT NULL
 """
 
+# ``routed`` events of system-tenant cards since the week start, in every lane and card status.
+_MAINTENANCE_SQL = """
+SELECT e.task_id, e.payload, e.created_at
+FROM task_events e JOIN tasks t ON t.id = e.task_id
+WHERE e.kind = 'routed' AND e.created_at >= ? AND t.tenant IN ({})
+"""
+
 
 class RoutingContext:
     """Per-tick routing state: config, board rate-limit history, memoised checks."""
@@ -1036,6 +1101,7 @@ class RoutingContext:
         self._gate_priorities: dict[tuple[str, int], tuple[int, int, list[str]]] = {}
         self._in_flight: Optional[dict[str, int]] = None
         self._outages: Optional[dict[str, Outage]] = None
+        self._maintenance_started: Optional[dict[str, float]] = None
 
     def quota_mode(self) -> QuotaMode:
         """``mode.json``, read once per context (per dispatcher tick)."""
@@ -1101,9 +1167,11 @@ class RoutingContext:
             self._in_flight = counts
         return self._in_flight
 
-    def note_spawn(self, provider: Optional[str]) -> None:
+    def note_spawn(self, provider: Optional[str], task_id: Optional[str] = None) -> None:
         """Count a spawn routed to ``provider`` made this tick (every spawning lane)."""
         key = (provider or "").strip().lower()
+        if key == MODE_PROVIDER and task_id:
+            self._note_maintenance_start(task_id)
         if key:
             counts = self.in_flight()
             counts[key] = counts.get(key, 0) + 1
@@ -1140,6 +1208,65 @@ class RoutingContext:
         if not cap or running < cap:
             return None
         return QuotaVerdict(key, 0.0, 0.0, 0, kind="inflight", window="in-flight", cap=(running, cap))
+
+    def _claude_week(self) -> tuple[float, Optional[float]]:
+        """``(start, reset)`` of the Claude week from ``mode.json`` (a stale file is fine, its date
+        still holds); no reset ahead = a rolling 7 days, reset None."""
+        reset = self.quota_mode().resets_at
+        if reset is not None and reset > self.now:
+            return reset - _WEEK_SECONDS, reset
+        return self.now - _WEEK_SECONDS, None
+
+    def maintenance_started(self) -> dict[str, float]:
+        """System card -> its first start on Claude this week (one board query per context)
+        plus the spawns noted since (``note_spawn``). Empty without a cap."""
+        if self._maintenance_started is None:
+            started: dict[str, float] = {}
+            cap = self.cfg.maintenance
+            rows: list = []
+            if cap is not None:
+                sql = _MAINTENANCE_SQL.format(",".join("?" * len(cap.tenants)))
+                try:
+                    rows = self.conn.execute(sql, (self._claude_week()[0], *sorted(cap.tenants))).fetchall()
+                except sqlite3.Error:
+                    logger.debug("maintenance count failed; cap open this tick", exc_info=True)
+            for task_id, raw, at in rows:
+                try:
+                    payload = json.loads(raw or "{}")
+                except (TypeError, ValueError):
+                    continue
+                provider = payload.get("provider") if isinstance(payload, dict) else None
+                if str(provider or "").strip().lower() == MODE_PROVIDER:
+                    started[task_id] = min(at, started.get(task_id, at))
+            self._maintenance_started = started
+        return self._maintenance_started
+
+    def _note_maintenance_start(self, task_id: str) -> None:
+        cap = self.cfg.maintenance
+        if cap is None:
+            return
+        try:
+            row = self.conn.execute("SELECT tenant FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        except sqlite3.Error:
+            logger.debug("maintenance tenant lookup failed for %s", task_id, exc_info=True)
+            return
+        if row is not None and row[0] in cap.tenants:
+            self.maintenance_started().setdefault(task_id, self.now)
+
+    def maintenance_verdict(self, task: Any) -> Optional[QuotaVerdict]:
+        """Refusal of ``anthropic`` for a new system card past the weekly cap (module doc).
+        Ready lane only: finished work must not wait a week for its review."""
+        cap = self.cfg.maintenance
+        if cap is None or getattr(task, "tenant", None) not in cap.tenants:
+            return None
+        started = self.maintenance_started()
+        if (len(started) < cap.weekly_cards or task.id in started
+                or self.gate_priority(task)[1] >= MAINTENANCE_PRIORITY):
+            return None
+        reset = self._claude_week()[1]
+        return QuotaVerdict(MODE_PROVIDER, 0.0, 0.0, MAINTENANCE_PRIORITY,
+                            min(started.values()) + _WEEK_SECONDS if reset is None else reset,
+                            kind="maintenance", cap=(len(started), cap.weekly_cards))
 
     def session_window(self) -> Optional[QuotaWindow]:
         """Anthropic's session window, unless it has already reset; None = no session
@@ -1219,7 +1346,8 @@ class RoutingContext:
         return [(t, c) for t in tiers for c in self.order_tier(self.cfg.tiers.get(t, ()))]
 
     def _walk(self, entries: list[tuple[Optional[str], TierCandidate]], task: Any,
-              profile_home: Optional[str], check: _ClassCheck) -> _Walk:
+              profile_home: Optional[str], check: _ClassCheck,
+              maintenance: Optional[QuotaVerdict] = None) -> _Walk:
         """First usable candidate of ``(tier, candidate)`` entries in the given
         order (spend-down ordering is applied by ``_tier_entries``). The
         card's data class and its provider allowlist are both resolved under
@@ -1232,7 +1360,8 @@ class RoutingContext:
         provider: one usable credential per provider is assumed (``TierCandidate``
         has no credential identity). Quota-gate skips are not recorded there: a
         provider-wide verdict gates every tier of this walk anyway, and a
-        ``match``-window verdict belongs to its own pool."""
+        ``match``-window verdict belongs to its own pool. ``maintenance`` (ready
+        lane only) refuses every Claude candidate."""
         walk = _Walk()
         # Effective, not stored: an open higher descendant passes a hold the card itself would not.
         priority = self.gate_priority(task)[1]
@@ -1252,8 +1381,7 @@ class RoutingContext:
                 walk.skipped.append({**where, "model": cand.model, "provider": cand.provider,
                                      "reason": "quota: no paid fallthrough"})
                 continue
-            verdict = self.inflight_verdict(cand.provider) or self.quota_verdict(cand.provider, priority,
-                                                                                 model=cand.model)
+            verdict = self._refusal(cand, priority, maintenance)
             if verdict is not None:
                 walk.gated.append(verdict)
                 walk.skipped.append({**where, "model": cand.model, "provider": cand.provider,
@@ -1269,6 +1397,16 @@ class RoutingContext:
             if cand.provider and tier in TIER_ORDER:
                 unavailable_at.setdefault(cand.provider, tier)
         return walk
+
+    def _refusal(self, cand: Optional[TierCandidate], priority: int,
+                 maintenance: Optional[QuotaVerdict]) -> Optional[QuotaVerdict]:
+        """The first verdict refusing ``cand``. The maintenance cap goes first: it lasts longest, so
+        the hold note does not flip whenever an in-flight slot or the session window changes."""
+        provider = cand.provider if cand else None
+        if maintenance is not None and (provider or "").strip().lower() == maintenance.provider:
+            return maintenance
+        return self.inflight_verdict(provider) or self.quota_verdict(
+            provider, priority, model=cand.model if cand else None)
 
     def _quota_held(self, task: Any, gated: list[QuotaVerdict], *, lane: str = "ready",
                     requested_tier: Optional[str] = None, skipped: Optional[list[dict]] = None,
@@ -1288,8 +1426,7 @@ class RoutingContext:
     def _gate_fixed(self, task: Any, decision: RouteDecision) -> RouteDecision:
         """Pinned / profile routes have no alternative: a gated or capped provider holds the card."""
         cand = decision.candidate
-        verdict = self.inflight_verdict(cand.provider if cand else None) or self.quota_verdict(
-            cand.provider if cand else None, self.gate_priority(task)[1], model=cand.model if cand else None)
+        verdict = self._refusal(cand, self.gate_priority(task)[1], self.maintenance_verdict(task))
         if verdict is None:
             return decision
         skipped = [*decision.skipped, {"model": cand.model, "provider": cand.provider,
@@ -1454,7 +1591,7 @@ class RoutingContext:
             return self._profile_route(task, RouteDecision(
                 "profile", requested_tier=requested, candidate=_profile_model(profile_home),
                 note=f"no candidates configured for tier {requested}"), check)
-        walk = self._walk(self._tier_entries(tiers), task, profile_home, check)
+        walk = self._walk(self._tier_entries(tiers), task, profile_home, check, self.maintenance_verdict(task))
         if walk.chosen is not None:
             tier, cand = walk.chosen
             return RouteDecision("tier", requested_tier=requested, tier=tier, candidate=cand, skipped=walk.skipped)
