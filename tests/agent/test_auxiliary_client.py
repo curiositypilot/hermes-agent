@@ -21,6 +21,7 @@ from agent.auxiliary_client import (
     async_call_llm,
     _build_call_kwargs,
     _resolve_codex_credential_and_base,
+    _FALLBACK_REASONS,
     _is_payment_error,
     _is_rate_limit_error,
     _is_model_not_found_error,
@@ -1364,8 +1365,19 @@ class TestIsPaymentError:
         exc.status_code = 402
         assert _is_payment_error(exc) is True
 
-
-
+    @pytest.mark.parametrize("body, is_payment", [
+        ("You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.", True),
+        ("Your credit balance is too low to access the Anthropic API.", True),
+        ("temperature: unsupported_parameter", False),
+        ("tools.0.name: 'billing_lookup' is invalid", False),
+    ])
+    def test_400_is_payment_only_with_a_billing_body(self, body, is_payment):
+        """Anthropic sends its spend cap as a 400; it must still walk the fallback chain."""
+        exc = Exception(f"Error code: 400 - {{'error': {{'type': 'invalid_request_error', 'message': {body!r}}}}}")
+        exc.status_code = 400
+        label = next((name for predicate, name in _FALLBACK_REASONS if predicate(exc)), None)
+        assert _is_payment_error(exc) is is_payment
+        assert (label == "payment error") is is_payment
 
     @pytest.mark.parametrize("spelling", ["RESOURCE_EXHAUSTED", "ResourceExhausted", "resource-exhausted"])
     @pytest.mark.parametrize("status", [None, 429])
@@ -1385,17 +1397,10 @@ class TestIsPaymentError:
         exc.status_code = 403
         assert _is_payment_error(exc) is True
 
-
     def test_404_generic_not_found_is_not_payment(self):
         exc = Exception("Not Found")
         exc.status_code = 404
         assert _is_payment_error(exc) is False
-
-
-
-
-
-    # ── Daily / monthly quota exhaustion (#26803) ────────────────────────────
 
 
 class TestIsModelNotFoundError:
@@ -1411,9 +1416,6 @@ class TestIsModelNotFoundError:
         )
         exc.status_code = 404
         assert _is_model_not_found_error(exc) is True
-
-
-
 
     def test_billing_404_is_not_model_not_found(self):
         """Free-tier / credit 404s belong to _is_payment_error, not here —
@@ -1448,8 +1450,6 @@ class TestIsModelIncompatibleError:
         )
         exc.status_code = 400
         assert _is_model_incompatible_error(exc) is True
-
-
 
     def test_not_found_is_not_incompatible(self):
         """A model-does-not-exist 400 belongs to _is_model_not_found_error —
