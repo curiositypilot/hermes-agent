@@ -323,9 +323,9 @@ replacing the durable conversation. Restart-recovery freshness limits automatic
 continuation, not the history loaded when you send a message.
 
 
-## Per-Channel Model & System Prompt Overrides
+## Per-Channel Runtime Overrides
 
-Different channels can run different models and personas from a **single gateway** — e.g. a cheap fast model in `#daily` and a frontier model with a specialist prompt in `#dev`. Configure `channel_overrides` under the platform in `~/.hermes/config.yaml`:
+Different channels can run different models, personas, and tool surfaces from a **single gateway** — e.g. a cheap fast model in `#daily` and a frontier model with a specialist prompt in `#dev`. Configure `channel_overrides` under the platform in `~/.hermes/config.yaml`:
 
 ```yaml
 platforms:
@@ -336,8 +336,10 @@ platforms:
         model: anthropic/claude-sonnet-4.6
         provider: anthropic
         system_prompt: "You are the #dev channel code-review specialist."
+        enabled_toolsets: [web, file]
       "987654321098765432":
         model: openai/gpt-5-mini
+        enabled_toolsets: []        # explicitly no model tools in this channel
         fallback_providers:        # this channel's own chain
           - provider: openrouter
             model: openai/gpt-5-nano
@@ -345,6 +347,7 @@ platforms:
         provider: custom:local-llm
         model: my-local-model
         data_class: local-only     # a kanban.data_policies class (below)
+        enabled_toolsets: [terminal, no_mcp]
 
 kanban:
   data_policies:
@@ -357,12 +360,13 @@ kanban:
 
 Details:
 
-- `model`, `provider`, `system_prompt`, `fallback_providers` and `data_class` are optional — set only `model`, only `system_prompt`, or any combination. Unset fields fall back to the global defaults.
+- `model`, `provider`, `system_prompt`, `fallback_providers`, `data_class` and `enabled_toolsets` are optional — set only what that channel needs. Unset fields fall back to the global defaults.
 - Lookup order is exact channel/thread id first, then the **parent** channel/forum id — so Discord threads inherit their parent channel's override automatically.
 - Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default.
 - The `system_prompt` override replaces the global gateway prompt for that channel (it is ephemeral — injected per turn, not stored in history).
 - `fallback_providers` takes the same entries as the top-level key and replaces the global chain for that channel; `[]` disables fallback there. A custom endpoint entry carries its own `base_url` (and `key_env` when it needs a key), as in [Fallback Providers](../features/fallback-providers.md#custom-endpoint-fallback).
 - `data_class` binds a `kanban.data_policies.classes` entry for every turn, slash command and background job in that channel, so auxiliary calls (compression, titles, vision, web extraction, the background review) obey the class: with `auxiliary: same_provider_or_fail` they run on the channel's main provider instead of the configured `auxiliary.*` routes. An unknown class fails the turn closed.
+- A non-empty `enabled_toolsets` list replaces `platform_toolsets.<platform>` for that channel. An explicit empty list exposes no model tools; omitting the key inherits the platform list. Adapter route policy takes precedence, and `agent.disabled_toolsets` remains an unconditional global suppression. `no_mcp` in the list disables MCP servers for that channel.
 
 ## Security
 
