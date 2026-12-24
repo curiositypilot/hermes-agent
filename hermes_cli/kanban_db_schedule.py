@@ -22,13 +22,19 @@ Quota parks: in Anthropic quota mode ``open`` (spend-down, see
 starts cards parked for quota before their date: the latest ``scheduled``
 reason mentions quota and the wake date is no later than a day after the week
 resets. They wake in ``start`` mode whatever their ``then``.
+
+Unit waits: a card can also name the systemd user unit it waits for (``wait``
+key of its latest ``scheduled`` event). :func:`wake_ended_units` starts it on the
+first tick after that unit ends; the date stays as the fallback.
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
+import shutil
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -44,6 +50,10 @@ _UNTIL_FORMATS = ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d")
 _REASON_CAP = 500
 QUOTA_PARK_RE = re.compile(r"\bquota\b", re.IGNORECASE)
 QUOTA_PARK_SLACK_S = 86400  # a park dated up to a day after the reset still counts as waiting for it
+_UNIT_RE = re.compile(r"[A-Za-z0-9:_.@][A-Za-z0-9:_.@-]*")
+_UNIT_SUFFIXES = (".service", ".scope")
+_UNIT_ENDED_STATES = frozenset({"inactive", "failed"})
+_UNIT_PROBE_TIMEOUT_S = 5
 
 
 def parse_until(value) -> Optional[int]:
@@ -103,6 +113,42 @@ def resolve_schedule(
     return until_ts, mode or DEFAULT_SCHEDULE_THEN
 
 
+def normalize_unit(name) -> str:
+    """Systemd unit name; ``.service`` is added when it has no known suffix. Raises on anything else."""
+    raw = str(name or "").strip()
+    if not _UNIT_RE.fullmatch(raw):
+        raise ValueError(f"wait_unit must be a systemd unit name, got {name!r}")
+    return raw if raw.endswith(_UNIT_SUFFIXES) else f"{raw}.service"
+
+
+def resolve_park(
+    reason: Optional[str], until=None, then=None, wait_unit=None,
+) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    """:func:`resolve_schedule` plus the unit to wait for: ``(until, then, unit)``.
+    A unit wait resumes the work, so it is always ``start``, and it needs the fallback date."""
+    if not wait_unit:
+        return (*resolve_schedule(reason, until, then), None)
+    unit = normalize_unit(wait_unit)
+    if normalize_then(then) == "ask":
+        raise ValueError("wait_unit resumes the work when the unit ends: use then=start, not ask")
+    until_ts, _ = resolve_schedule(reason, until)
+    if until_ts is None:
+        raise ValueError("wait_unit needs a fallback date (until YYYY-MM-DD[THH:MM])")
+    return until_ts, "start", unit
+
+
+def park_payload(
+    reason: Optional[str], until_ts: Optional[int], mode: Optional[str], unit: Optional[str], **extra: Any,
+) -> dict[str, Any]:
+    """Payload of a ``scheduled`` event; the latest one is the card's whole wake plan."""
+    payload: dict[str, Any] = {"reason": reason, **extra}
+    if until_ts is not None:
+        payload.update(until=until_ts, then=mode)
+    if unit:
+        payload["wait"] = {"kind": "unit", "unit": unit}
+    return payload
+
+
 def format_until(ts: Optional[int]) -> str:
     """``YYYY-MM-DD`` at local midnight, else ``YYYY-MM-DD HH:MM``."""
     if not ts:
@@ -145,19 +191,31 @@ class Schedule:
 
 def _latest_scheduled_event(conn: sqlite3.Connection, task_id: str) -> Optional[sqlite3.Row]:
     return conn.execute(
-        "SELECT payload, created_at FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+        "SELECT id, payload, created_at FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
 
 
-def _event_reason(ev: Optional[sqlite3.Row]) -> str:
+def _event_payload(ev: Optional[sqlite3.Row]) -> dict[str, Any]:
     if ev is None:
-        return ""
+        return {}
     try:
-        payload = json.loads(ev["payload"] or "{}") or {}
+        payload = json.loads(ev["payload"] or "{}")
     except (TypeError, ValueError):
-        return ""
-    return str(payload.get("reason") or "") if isinstance(payload, dict) else ""
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _event_reason(ev: Optional[sqlite3.Row]) -> str:
+    return str(_event_payload(ev).get("reason") or "")
+
+
+def _event_unit(ev: Optional[sqlite3.Row]) -> Optional[str]:
+    """Unit named by a ``scheduled`` event's ``wait`` key, else None."""
+    wait = _event_payload(ev).get("wait")
+    if not isinstance(wait, dict) or wait.get("kind") != "unit":
+        return None
+    return str(wait.get("unit") or "") or None
 
 
 def schedule_for(
@@ -191,7 +249,12 @@ def schedule_label(conn: sqlite3.Connection, task) -> str:
         return "⏱ undated (no recheck)"
     if s.source == "undated":
         return f"⏱ → {format_until(s.wake_at)} {s.then} (undated recheck)"
-    return f"⏱ → {format_until(s.wake_at)} {s.then}"
+    unit = _event_unit(_latest_scheduled_event(conn, task.id))
+    return f"⏱ → {unit_prefix(unit)}{format_until(s.wake_at)} {s.then}"
+
+
+def unit_prefix(unit: Optional[str]) -> str:
+    return f"unit {unit} or " if unit else ""
 
 
 def due_scheduled(
@@ -287,6 +350,88 @@ def wake_due_scheduled(
     return woke
 
 
+def unit_states(names: list[str]) -> dict[str, str]:
+    """``{unit: ActiveState}`` of systemd user units, from one ``systemctl`` call. Empty when the
+    state cannot be read (no systemctl, no user bus, timeout). A unit that ended and was collected
+    reads ``inactive``."""
+    from tools.process_registry import systemd_user_bus_env
+
+    binary = shutil.which("systemctl")
+    if binary is None:
+        return {}
+    try:
+        result = subprocess.run(
+            [binary, "--user", "show", "-p", "Id,ActiveState", "--", *names],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_UNIT_PROBE_TIMEOUT_S, stdin=subprocess.DEVNULL, env=systemd_user_bus_env(), check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode != 0:
+        return {}
+    states: dict[str, str] = {}
+    for block in result.stdout.split("\n\n"):
+        props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if props.get("Id") and props.get("ActiveState"):
+            states[props["Id"]] = props["ActiveState"]
+    return states
+
+
+def require_running_unit(unit: str) -> None:
+    """Refuse (``ValueError``) to park on a unit that already ended, does not exist or cannot be read."""
+    state = unit_states([unit]).get(unit)
+    if state is None:
+        raise ValueError(f"cannot read unit state here ({unit}): park with until only")
+    if state in _UNIT_ENDED_STATES:
+        raise ValueError(f"unit {unit} is not running: read its result now instead of parking")
+
+
+def _parking_worker_alive(conn: sqlite3.Connection, task_id: str) -> bool:
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+
+    run = conn.execute(
+        "SELECT worker_pid, worker_started_at FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return run is not None and _worker_alive(run["worker_pid"], run["worker_started_at"])
+
+
+def wake_ended_units(conn: sqlite3.Connection, *, dry_run: bool = False) -> list[tuple[str, str]]:
+    """Start every scheduled card whose awaited unit has ended. Returns ``[(task_id, new_status)]``;
+    ``dry_run`` writes nothing. A card whose parking worker is still exiting waits for the next tick.
+    Opens its own IMMEDIATE txn — call OUTSIDE any write txn."""
+    from hermes_cli import kanban_db as kb
+
+    waits = []
+    for row in conn.execute(
+        "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' ORDER BY created_at"
+    ).fetchall():
+        ev = _latest_scheduled_event(conn, row["id"])
+        unit = _event_unit(ev)
+        if ev is not None and unit:
+            waits.append((ev["id"], unit, Schedule(
+                row["id"], row["scheduled_until"], "start", "column", _event_reason(ev))))
+    if not waits:
+        return []
+    states = unit_states(sorted({unit for _, unit, _ in waits}))
+    ended = [(event_id, unit, s) for event_id, unit, s in waits
+             if states.get(unit) in _UNIT_ENDED_STATES and not _parking_worker_alive(conn, s.task_id)]
+    if dry_run:
+        return [(s.task_id, "ready" if kb._parents_satisfied(conn, s.task_id) else "todo") for _, _, s in ended]
+    woke: list[tuple[str, str]] = []
+    if not ended:
+        return woke
+    with kb.write_txn(conn):
+        for event_id, unit, s in ended:
+            latest = _latest_scheduled_event(conn, s.task_id)
+            if latest is None or latest["id"] != event_id:  # re-parked since the probe
+                continue
+            status = _wake_one(conn, s, woke_by=f"unit {unit} ended")
+            if status:
+                woke.append((s.task_id, status))
+    return woke
+
+
 def quota_parks(
     conn: sqlite3.Connection, resets_at: Optional[float], now: Optional[float] = None,
 ) -> list[Schedule]:
@@ -331,11 +476,25 @@ def wake_quota_parks(
 
 
 def tick_wake_scheduled(conn: sqlite3.Connection, *, dry_run: bool) -> list[tuple[str, str]]:
-    """Dispatcher-tick dated-schedule wake pass; a failure is logged, never costs the tick."""
+    """Dispatcher-tick wake passes: dates, then ended units. A failure is logged, never costs the
+    tick or the other pass."""
+    woke: list[tuple[str, str]] = []
     try:
-        return wake_due_scheduled(conn, dry_run=dry_run)
+        woke = wake_due_scheduled(conn, dry_run=dry_run)
     except (sqlite3.Error, ValueError):  # board busy/locked or a malformed schedule: next tick retries
         logging.getLogger(__name__).exception("kanban dispatcher: scheduled wake pass failed")
+    return woke + _tick_wake_ended_units(conn, dry_run=dry_run, seen={task_id for task_id, _ in woke})
+
+
+def _tick_wake_ended_units(
+    conn: sqlite3.Connection, *, dry_run: bool, seen: set[str],
+) -> list[tuple[str, str]]:
+    """Unit pass of the tick, minus cards the dated pass already reported (a dry run wakes nothing,
+    so a card can match both)."""
+    try:
+        return [w for w in wake_ended_units(conn, dry_run=dry_run) if w[0] not in seen]
+    except Exception:  # the dated wakes are already committed: they must still reach the caller
+        logging.getLogger(__name__).exception("kanban dispatcher: unit wake pass failed")
         return []
 
 

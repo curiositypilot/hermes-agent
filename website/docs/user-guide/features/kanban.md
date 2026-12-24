@@ -1095,6 +1095,14 @@ hermes kanban create "nightly backup audit" \
   --assignee ops --scheduled-at "2026-06-01T03:00:00Z"
 ```
 
+### Waiting for a systemd unit (`wait_unit`)
+
+A parked card can wait for a systemd user unit, such as a restart job started with `systemd-run --user`. Pass `wait_unit` to `kanban_schedule`, or `--wait-unit` to `hermes kanban schedule`, together with a fallback date. The card starts on the first dispatcher tick after the unit ends, or at the fallback date if that comes first. The unit must be running when the card is parked, and a unit that ended has not necessarily succeeded, so the resumed worker checks the result. To wait for another card, link it as a parent and use `kanban_block(kind="dependency")` instead.
+
+```bash
+hermes kanban schedule t_abcd1234 --wait-unit hermes-restart --until 2026-06-01T18:00
+```
+
 ### Respawn guard
 
 The dispatcher refuses to re-spawn a ready task when it hit a quota/auth/429 error on the previous run (`blocker_auth`), or completed a run successfully within the guard window (`recent_success`), or a worker has already run on the card and a recent task comment links to a GitHub PR (`active_pr`; on a card that has never run, the link is an input and does not hold it). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).

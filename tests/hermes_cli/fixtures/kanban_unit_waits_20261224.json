@@ -1,0 +1,11 @@
+{
+ "about": "kanban cards parked on 2026-12-24 (epoch seconds) for a systemd user unit; ended = the unit's journal end; t_35091260 waited for two units, the later one is listed",
+ "columns": ["card", "parked", "until", "unit", "ended"],
+ "rows": [
+  ["t_7c4e0b19", 1798108692, 1798130400, "hermes-t_7c4e0b19-switch", 1798117090],
+  ["t_1f53a364", 1798109791, 1798131000, "hermes-t_1f53a364-switch", 1798117098],
+  ["t_35091260", 1798110245, 1798131600, "hermes-t_1f53a364-switch", 1798117098],
+  ["t_7aa8526d", 1798128713, 1798131360, "hermes-t_7aa8526d-gwrestart-retry", 1798129685],
+  ["t_8330ff5b", 1798129237, 1798131960, "hermes-t_7aa8526d-gwrestart-retry", 1798129685]
+ ]
+}

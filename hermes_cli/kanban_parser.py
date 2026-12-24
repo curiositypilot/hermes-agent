@@ -377,6 +377,9 @@ _SPECS = [
              help="On the wake date: 'start' -> ready (todo while parents are open) and the "
                   "dispatcher runs it; 'ask' (default) -> sticky blocked for a human. "
                   "Re-running schedule on a scheduled card moves its date."),
+        _arg("--wait-unit", nargs="+", metavar="UNIT",
+             help="Running systemd user unit to wait for: the card starts when the unit ends, or "
+                  "at --until (required, the fallback) if that comes first. Implies --then start."),
         _bulk_ids("schedule"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [

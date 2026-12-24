@@ -202,12 +202,13 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' while it waits for a time or external event. This ends the current run and makes the "
+        "Park your task as 'scheduled' while it waits for a time or a systemd unit. This ends the current run and makes the "
         "task non-dispatchable. With ``until`` the dispatcher wakes it on that date: ``then='start'`` "
         "returns it to ready (todo while a parent is open) so a worker resumes it, ``then='ask'`` "
         "(the default) lands it blocked for a human. A worker must pass ``until`` (with "
         "``then='start'`` to resume itself): an undated park is refused for workers, so wait for a "
-        "human with kanban_block instead."
+        "human with kanban_block instead. To wait for another card, use kanban_link and then "
+        "kanban_block(kind='dependency'), not a clock time."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -216,7 +217,12 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
         )),
         "until": _prop("string", (
             "Wake time: YYYY-MM-DD (local midnight) or YYYY-MM-DDTHH:MM (local time). "
-            "Required for workers."
+            "Required for workers. With ``wait_unit`` it is the fallback."
+        )),
+        "wait_unit": _prop("string", (
+            "Running systemd user unit to wait for (e.g. a restart job started with systemd-run "
+            "--user): the task resumes when the unit ends, or at ``until`` if that comes first. "
+            "Implies ``then='start'``. The unit ending does not mean it succeeded: check its result."
         )),
         "then": {
             "type": "string",

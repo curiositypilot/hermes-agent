@@ -3933,7 +3933,7 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until=None, then: Optional[str] = None,
-    metadata: Optional[dict] = None) -> bool:
+    metadata: Optional[dict] = None, wait_unit: Optional[str] = None) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
     ``until`` (``YYYY-MM-DD[THH:MM]`` local, or epoch) + ``then`` (``start`` |
@@ -3941,11 +3941,12 @@ def schedule_task(
     without ``until`` an ``until YYYY-MM-DD`` in ``reason`` is the date. An
     already ``scheduled`` card is re-dated in place (no unblock round-trip that
     the dispatcher could claim in between). ``unblock_task`` still releases early.
-    Raises ``ValueError`` on a malformed date/mode.
+    ``wait_unit`` starts it when that systemd user unit ends, ``until`` being the
+    fallback; a re-date without it drops the unit. Raises ``ValueError`` on bad input.
     """
-    from hermes_cli.kanban_db_schedule import resolve_schedule
+    from hermes_cli.kanban_db_schedule import park_payload, resolve_park
 
-    until_ts, mode = resolve_schedule(reason, until, then)
+    until_ts, mode, unit = resolve_park(reason, until, then, wait_unit)
     with write_txn(conn):
         if _task_status(conn, task_id) == "scheduled":
             if expected_run_id is not None:
@@ -3954,10 +3955,7 @@ def schedule_task(
                 "UPDATE tasks SET scheduled_until = ?, scheduled_then = ? WHERE id = ? AND status = 'scheduled'",
                 (until_ts, mode, task_id),
             )
-            payload: dict[str, Any] = {"reason": reason, "rescheduled": True}
-            if until_ts is not None:
-                payload.update(until=until_ts, then=mode)
-            _append_event(conn, task_id, "scheduled", payload)
+            _append_event(conn, task_id, "scheduled", park_payload(reason, until_ts, mode, unit, rescheduled=True))
             return True
         params: list[Any] = [until_ts, mode, task_id]
         sql = """
@@ -3979,10 +3977,7 @@ def schedule_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
             metadata=metadata)
-        payload = {"reason": reason}
-        if until_ts is not None:
-            payload.update(until=until_ts, then=mode)
-        _append_event(conn, task_id, "scheduled", payload, run_id=run_id)
+        _append_event(conn, task_id, "scheduled", park_payload(reason, until_ts, mode, unit), run_id=run_id)
         return True
 
 

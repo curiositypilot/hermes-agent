@@ -1024,11 +1024,12 @@ def _handle_block(args: dict, **kw) -> str:
 @_kanban_handler("kanban_schedule")
 def _handle_schedule(args: dict, **kw) -> str:
     """Park the current task; with ``until`` the dispatcher wakes it on that date
-    (``then=start`` -> ready, ``ask`` -> blocked for a human)."""
+    (``then=start`` -> ready, ``ask`` -> blocked for a human), with ``wait_unit``
+    as soon as that systemd user unit ends."""
     tid = _worker_guard("kanban_schedule", args)
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
-    for key in ("until", "then"):
+    for key in ("until", "then", "wait_unit"):
         _check(args.get(key) is None or isinstance(args[key], str), f"{key} must be a string")
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
     metadata = _stamp_worker_session_metadata(tid, None)
@@ -1042,22 +1043,30 @@ def _handle_schedule(args: dict, **kw) -> str:
                "blocker, or kanban_complete so the completion judge can evaluate it.")
         # An undated park wakes as a human ask a week later (t_3d253842 sat 7 days
         # on a 45-min wait); a worker that needs a human has kanban_block.
-        # A malformed until/then raises ValueError before any write.
-        from hermes_cli.kanban_db_schedule import resolve_schedule
-        until_ts, _ = resolve_schedule(reason, args.get("until"), args.get("then"))
-        _check(until_ts is not None or not os.environ.get("HERMES_KANBAN_TASK"),
+        # Malformed until/then/wait_unit raises ValueError before any write.
+        from hermes_cli.kanban_db_schedule import format_until, require_running_unit, resolve_park
+        worker_task = os.environ.get("HERMES_KANBAN_TASK")
+        until_ts, mode, unit = resolve_park(reason, args.get("until"), args.get("then"), args.get("wait_unit"))
+        _check(until_ts is not None or not worker_task,
                "kanban_schedule refused: no wake date. Pass until=\"YYYY-MM-DDTHH:MM\" "
                "(local time) and then=\"start\" to resume yourself, or use kanban_block "
                "to wait for a human.")
+        # A clock park outsleeps a parent that finishes early (t_d8731434).
+        parents = kb.unsatisfied_parents(conn, tid) if worker_task and mode == "start" else []
+        _check(not parents,
+               f"kanban_schedule refused: open parents {', '.join(f'{p} ({s})' for p, s in parents)}. "
+               "Use kanban_block(kind='dependency'): it resumes when they are done.")
+        if unit:
+            require_running_unit(unit)
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), metadata=metadata,
-            until=args.get("until"), then=args.get("then"))
+            until=args.get("until"), then=args.get("then"), wait_unit=unit)
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
         landed = kb.get_task(conn, tid)
         if landed and landed.scheduled_until:
-            from hermes_cli.kanban_db_schedule import format_until
+            extra = {"wait_unit": unit} if unit else {}
             return _ok_landed(kb, conn, tid, "scheduled", reason=reason,
-                              until=format_until(landed.scheduled_until), then=landed.scheduled_then)
+                              until=format_until(landed.scheduled_until), then=landed.scheduled_then, **extra)
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 

@@ -1316,28 +1316,34 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_db_schedule import format_until, resolve_schedule
+    from hermes_cli.kanban_db_schedule import format_until, require_running_unit, resolve_park, unit_prefix
 
     words = list(args.reason or [])
-    until = then = None
+    until = then = wait_unit = None
     if getattr(args, "until", None):
         until, *rest = args.until
         words += rest
     if getattr(args, "then", None):
         then, *rest = args.then
         words += rest
+    if getattr(args, "wait_unit", None):
+        wait_unit, *rest = args.wait_unit
+        words += rest
     reason = _joined_words(words)
     author = _profile_author()
     ids = _bulk_ids(args)
     try:
-        until_ts, mode = resolve_schedule(reason, until, then)
+        until_ts, mode, unit = resolve_park(reason, until, then, wait_unit)
+        if unit:
+            require_running_unit(unit)
     except ValueError as exc:
         return _err(f"kanban: {exc}", 2)
-    when = f" (⏱ → {format_until(until_ts)} {mode})" if until_ts else ""
+    when = f" (⏱ → {unit_prefix(unit)}{format_until(until_ts)} {mode})" if until_ts else ""
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until, then=then))
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until, then=then,
+            wait_unit=unit))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{when}{suffix}",
                            lambda tid: f"cannot schedule {tid}")
 

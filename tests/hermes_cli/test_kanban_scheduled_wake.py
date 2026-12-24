@@ -6,10 +6,13 @@ Behaviour contracts:
 * legacy -> no column value: ``until YYYY-MM-DD`` in the latest scheduled reason is the date.
 * undated -> ask after ``kanban.schedule_recheck_days``.
 * re-dating a scheduled card works in one call; create can park a card dated.
+* unit wait -> starts once the named systemd unit ended; the date is the fallback.
 """
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -234,3 +237,162 @@ def test_cli_create_schedule_list_show(kanban_home, capsys, monkeypatch):
     # Bad input is a usage error, not a traceback.
     assert _cli("schedule", tid, "--then", "start") == 2
     assert _cli("create", "x", "--until", "tomorrow") == 2
+
+
+UNIT = "hermes-restart.service"
+
+
+@pytest.fixture
+def units(monkeypatch) -> dict[str, str]:
+    """Unit states the probe reports; mutate it to end a unit."""
+    states: dict[str, str] = {}
+    monkeypatch.setattr(ks, "unit_states", lambda names: {n: states[n] for n in names if n in states})
+    return states
+
+
+def _park_on_unit(conn, unit=UNIT, until=FUTURE, **create) -> str:
+    t = kb.create_task(conn, title="after restart", assignee="nobody", **create)
+    assert kb.schedule_task(conn, t, reason="restart", until=until, wait_unit=unit)
+    return t
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_ended_unit_starts_card(conn, units, state):
+    t = _park_on_unit(conn, unit="hermes-restart")
+    parent = kb.create_task(conn, title="parent", assignee="nobody")
+    child = _park_on_unit(conn, parents=[parent])
+    units[UNIT] = state
+    assert dict(ks.tick_wake_scheduled(conn, dry_run=False)) == {t: "ready", child: "todo"}
+    task = kb.get_task(conn, t)
+    assert (task.status, task.scheduled_until) == ("ready", None)
+    assert _last_event(conn, t, "unblocked").payload["woke_by"] == f"unit {UNIT} ended"
+
+
+@pytest.mark.parametrize("states", [
+    {UNIT: "active"}, {UNIT: "activating"}, {UNIT: "deactivating"}, {"other.service": "inactive"}, {},
+])
+def test_unit_not_known_ended_keeps_card_until_its_date(conn, units, states):
+    t = _park_on_unit(conn)
+    units.update(states)
+    assert ks.tick_wake_scheduled(conn, dry_run=False) == []
+    assert kb.get_task(conn, t).status == "scheduled"
+    kb.schedule_task(conn, t, until=PAST, wait_unit=UNIT)
+    assert ks.tick_wake_scheduled(conn, dry_run=False) == [(t, "ready")]
+
+
+def test_unit_wake_waits_for_the_parking_worker_to_exit(conn, units):
+    t = kb.create_task(conn, title="still exiting", assignee="nobody")
+    kb.claim_task(conn, t)
+    kbd._set_worker_pid(conn, t, os.getpid())
+    assert kb.schedule_task(conn, t, reason="restart", until=FUTURE, wait_unit=UNIT)
+    units[UNIT] = "inactive"
+    assert ks.wake_ended_units(conn) == []
+    child = subprocess.Popen(["true"])
+    child.wait()
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE task_id = ?", (child.pid, t))
+    assert ks.wake_ended_units(conn) == [(t, "ready")]
+
+
+def test_repark_without_unit_drops_the_wait(conn, monkeypatch):
+    t = _park_on_unit(conn)
+    kb.schedule_task(conn, t, until=FUTURE, then="start")
+    probed = []
+    monkeypatch.setattr(ks, "unit_states", lambda names: probed.append(names) or {})
+    assert ks.wake_ended_units(conn) == []
+    assert probed == []  # no unit wait on the board: no subprocess
+
+
+def test_repark_between_probe_and_write_is_not_woken(conn, monkeypatch):
+    t = _park_on_unit(conn)
+
+    def repark_then_report(names):
+        kb.schedule_task(conn, t, until=FUTURE, wait_unit="second-restart")
+        return {UNIT: "inactive"}
+
+    monkeypatch.setattr(ks, "unit_states", repark_then_report)
+    assert ks.wake_ended_units(conn) == []
+    assert kb.get_task(conn, t).status == "scheduled"
+
+
+def test_unit_pass_failure_keeps_dated_wakes(conn, monkeypatch):
+    waiting = _park_on_unit(conn)
+    dated = kb.create_task(conn, title="dated", assignee="nobody")
+    kb.schedule_task(conn, dated, until=PAST, then="start")
+
+    def boom(names):
+        raise RuntimeError("probe broke")
+
+    monkeypatch.setattr(ks, "unit_states", boom)
+    assert ks.tick_wake_scheduled(conn, dry_run=False) == [(dated, "ready")]
+    assert kb.get_task(conn, waiting).status == "scheduled"
+
+
+def test_unit_dry_run_reports_once_and_writes_nothing(conn, units):
+    both = _park_on_unit(conn, until=PAST)  # due by date and by unit
+    unit_only = _park_on_unit(conn)
+    units[UNIT] = "inactive"
+    assert sorted(ks.tick_wake_scheduled(conn, dry_run=True)) == sorted([(both, "ready"), (unit_only, "ready")])
+    assert {kb.get_task(conn, t).status for t in (both, unit_only)} == {"scheduled"}
+
+
+def test_unit_wait_needs_a_date_and_start(conn):
+    t = kb.create_task(conn, title="bad unit wait", assignee="nobody")
+    for bad in ({}, {"until": FUTURE, "then": "ask"}):
+        with pytest.raises(ValueError):
+            kb.schedule_task(conn, t, wait_unit=UNIT, **bad)
+    assert kb.get_task(conn, t).status == "ready"
+
+
+def test_unit_wait_label(conn):
+    t = _park_on_unit(conn)
+    assert ks.schedule_label(conn, kb.get_task(conn, t)) == f"⏱ → unit {UNIT} or {FUTURE} start"
+
+
+def test_normalize_unit():
+    assert ks.normalize_unit("hermes-t_1-switch") == "hermes-t_1-switch.service"
+    assert ks.normalize_unit("a@b.service") == "a@b.service"
+    assert ks.normalize_unit("run-1.scope") == "run-1.scope"
+    for bad in ("", "-p", "--all", "a b", "a;b", "../x", "a\nb"):
+        with pytest.raises(ValueError):
+            ks.normalize_unit(bad)
+
+
+def test_unit_states_parses_one_systemctl_call(monkeypatch):
+    calls = []
+    result = subprocess.CompletedProcess(
+        [], 0, stdout="Id=a.service\nActiveState=active\n\nId=b.service\nActiveState=inactive\n", stderr="")
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(ks.shutil, "which", lambda name: "/usr/bin/systemctl")
+    monkeypatch.setattr(ks.subprocess, "run", run)
+    assert ks.unit_states(["a.service", "b.service"]) == {"a.service": "active", "b.service": "inactive"}
+    assert len(calls) == 1 and calls[0][-3:] == ["--", "a.service", "b.service"]
+    result.returncode = 1
+    assert ks.unit_states(["a.service"]) == {}
+    result = subprocess.TimeoutExpired("systemctl", 5)
+    assert ks.unit_states(["a.service"]) == {}
+
+
+def test_replay_20261224_unit_waits(conn, monkeypatch):
+    """Five recorded parks: each slept to its clock time although its unit had ended."""
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "kanban_unit_waits_20261224.json").read_text())
+    for card, _parked, until, unit, ended in fixture["rows"]:
+        unit = ks.normalize_unit(unit)
+        clock = {"now": ended - 60}
+        monkeypatch.setattr(ks.time, "time", lambda: clock["now"])
+        monkeypatch.setattr(ks, "unit_states", lambda names: {
+            n: "inactive" if n == unit and clock["now"] >= ended else "active" for n in names})
+        waits = kb.create_task(conn, title=card, assignee="nobody")
+        clock_only = kb.create_task(conn, title=f"{card} old", assignee="nobody")
+        kb.schedule_task(conn, waits, until=until, wait_unit=unit)
+        kb.schedule_task(conn, clock_only, until=until, then="start")
+        assert ks.tick_wake_scheduled(conn, dry_run=False) == [], card
+        clock["now"] = ended + 60
+        assert ks.tick_wake_scheduled(conn, dry_run=False) == [(waits, "ready")], card
+        kb.unblock_task(conn, clock_only)

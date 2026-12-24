@@ -624,6 +624,54 @@ def test_schedule_rejects_bad_until_then_without_parking(worker_env, args, error
         assert kb.get_task(conn, worker_env).status == "running"
 
 
+def test_schedule_wait_unit_parks_until_the_unit_ends(monkeypatch, worker_env):
+    from hermes_cli import kanban_db_schedule as kbs
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kbs, "unit_states", lambda names: dict.fromkeys(names, "active"))
+    out = json.loads(kt._handle_schedule({"until": "2099-01-01", "wait_unit": "hermes-restart"}))
+
+    assert (out["status"], out["until"], out["then"], out["wait_unit"]) == (
+        "scheduled", "2099-01-01", "start", "hermes-restart.service")
+
+
+@pytest.mark.parametrize("state, args, error", [
+    ("active", {}, "wait_unit needs a fallback date"),
+    ("active", {"until": "2099-01-01", "then": "ask"}, "use then=start"),
+    ("inactive", {"until": "2099-01-01"}, "is not running: read its result now"),
+    (None, {"until": "2099-01-01"}, "cannot read unit state here"),
+])
+def test_schedule_wait_unit_refused_without_parking(monkeypatch, worker_env, state, args, error):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_schedule as kbs
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kbs, "unit_states", lambda names: dict.fromkeys(names, state) if state else {})
+    out = json.loads(kt._handle_schedule({"wait_unit": "hermes-restart", **args}))
+
+    assert error in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
+
+
+def test_schedule_worker_start_with_open_parent_refused(worker_env):
+    """t_d8731434 slept to a clock time hours after the parent it waited for was done."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="re-test", assignee="peer")
+        with kb.write_txn(conn):
+            conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+    out = json.loads(kt._handle_schedule({"until": "2099-01-01", "then": "start"}))
+
+    assert parent in out["error"] and "kind='dependency'" in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
+
+
 def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
