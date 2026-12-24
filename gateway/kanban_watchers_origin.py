@@ -14,7 +14,9 @@ batch of events earns a wake of the origin session:
     an ``origin_fail`` child -> wake now, once per card per kind per 24 h. ``crashed`` and
     ``timed_out`` stay silent (the dispatcher retries them). ``origin_stalled`` events
     (``hermes_cli/kanban_db_origin_stall.py``) of one batch claimed in the same tick share one wake.
-    The wake also lists the batch's finished cards that were never reported.
+    The wake also lists the batch's finished cards that were never reported. A budget pause holds
+    every card of a batch, so each batch hears about it once: a card that stalls on a later tick
+    of the same pause (same cause and lift time) adds no line; a moved lift time is a new pause.
 
 After every accepted wake each card it covered gets an ``origin_woken`` event
 ``{"reason": <fail kind>|"all_done"|"finished", "event_ids": [...], "batch": <origin_batch>}``,
@@ -27,7 +29,10 @@ exactly as it would have live. Wake times are written to the subscriptions' deli
 """
 from __future__ import annotations
 
+import hashlib
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Optional
 
 from agent.i18n import t
@@ -42,6 +47,12 @@ _STUCK_STATUSES = frozenset({"blocked", "triage", "scheduled"})
 # Delivery-metadata keys (scalar values only: ``_encode_notify_delivery_metadata``).
 DONE_WAKE_KEY = "origin_done_wake"
 FAIL_WAKE_PREFIX = "origin_fail_wake_"
+# Budget pauses the batch already heard about: comma-separated ``_hold_episode`` keys, oldest first.
+HOLD_EPISODES_KEY = "origin_hold_episodes"
+# The batch those keys belong to: a card created under a parent card copies the parent's metadata,
+# and a card of another batch still needs its own announcement.
+HOLD_BATCH_KEY = "origin_hold_batch"
+_MAX_EPISODES = 8
 _MAX_LISTED = 12
 
 
@@ -70,6 +81,9 @@ class OriginWake:
     covered: dict = field(default_factory=dict)
     # Claims of the stall subs this wake absorbed: they ride on it and rewind with it.
     riders: list = field(default_factory=list)
+    # ``_hold_episode`` keys of its own card's stall lines, and those ``records`` already stamps.
+    episodes: list = field(default_factory=list)
+    stamped: list = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -114,8 +128,38 @@ def _stall_reason(payload: dict) -> str:
                  quiet=_int(payload.get("quiet_minutes")),
                  note=t("gateway.kanban.origin.stall_note", note=note) if note else "")
     hold = _first_line(payload.get("hold") or "", 160)
-    return t("gateway.kanban.origin.stall_ready", minutes=_int(payload.get("minutes")),
-             hold=t("gateway.kanban.origin.stall_hold", hold=hold) if hold else "")
+    waiting = t("gateway.kanban.origin.stall_ready", minutes=_int(payload.get("minutes")),
+                hold=t("gateway.kanban.origin.stall_hold", hold=hold) if hold else "")
+    retry_at = payload.get("retry_at")
+    return waiting + t("gateway.kanban.origin.stall_lifts", time=_clock(retry_at)) if retry_at else waiting
+
+
+def _clock(at: int) -> str:
+    """*at* as local ``HH:MM``, with the date when that is not today."""
+    from hermes_time import now
+    current = now()
+    local = datetime.fromtimestamp(at, tz=current.tzinfo)
+    return local.strftime("%H:%M" if local.date() == current.date() else "%Y-%m-%d %H:%M")
+
+
+def _hold_episode(payload: dict) -> str:
+    """Key of the budget pause behind a stall: its cause and lift time, without the card's own
+    priority. "" when it is none: a run, a respawn guard, no hold, or a wait for a free slot."""
+    from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS
+    from hermes_cli.kanban_routing import is_queue_hold
+    hold = str(payload.get("hold") or "")
+    reason, _, note = hold.partition(": ")
+    if (payload.get("stall") != "ready" or reason not in _ROUTING_HOLD_REASONS.values()
+            or is_queue_hold({"reason": reason, "note": note})):
+        return ""
+    cause = re.sub(r" \(card P\d+\)$", "", hold)
+    return hashlib.sha256(f"{cause}|{payload.get('retry_at') or ''}".encode()).hexdigest()[:16]
+
+
+def _announced_episodes(meta: dict) -> list[str]:
+    if meta.get(HOLD_BATCH_KEY) != meta.get("origin_batch"):
+        return []
+    return [key for key in str(meta.get(HOLD_EPISODES_KEY) or "").split(",") if key]
 
 
 def _int(value: Any) -> int:
@@ -232,10 +276,23 @@ class OriginPlanner:
         if wake.kinds == {"origin_stalled"} and batch and group in self._stall_wakes:
             self.absorbed_into = self._stall_wakes[group]
             self.absorbed_into.absorb(wake)
+            self._stamp_episodes(self.absorbed_into, sub, batch, wake.episodes)
             return None  # this card's stall rides on the batch's wake planned earlier this tick
         if "origin_stalled" in wake.kinds and batch:
             self._stall_wakes.setdefault(group, wake)
+            self._stamp_episodes(wake, sub, batch, wake.episodes)
         return wake
+
+    def _stamp_episodes(self, wake: OriginWake, sub: dict, batch: str, episodes: list) -> None:
+        """Have *wake*, once accepted, mark *episodes* as heard on every card of the batch."""
+        new = [key for key in episodes if key not in wake.stamped]
+        if not new:
+            return
+        wake.stamped += new
+        for m in self._batch_members(sub, batch):
+            seen = [key for key in _announced_episodes(m["delivery_metadata"]) if key not in wake.stamped]
+            wake.records.append((_sub_ref(m), {
+                HOLD_BATCH_KEY: batch, HOLD_EPISODES_KEY: ",".join([*seen, *wake.stamped][-_MAX_EPISODES:])}))
 
     def _plan_failures(self, wake: OriginWake, sub: dict, task: Any, meta: dict, events: list) -> list:
         """Fail lines for *events*; adds their kinds, wake stamps and coverage to *wake*."""
@@ -254,6 +311,9 @@ class OriginPlanner:
             if last and ev.created_at - last < FAIL_REPEAT_SECONDS:
                 continue
             payload = ev.payload or {}
+            episode = _hold_episode(payload) if ev.kind == "origin_stalled" else ""
+            if episode and episode in _announced_episodes(meta):
+                continue  # the batch heard about this pause on an earlier tick
             reason = (_stall_reason(payload) if ev.kind == "origin_stalled"
                       else _first_line(payload.get("reason") or payload.get("error") or "", 300))
             lines.append(t(f"gateway.kanban.origin.fail_{ev.kind}", title=title,
@@ -261,6 +321,8 @@ class OriginPlanner:
             kinds.add(ev.kind)
             event_ids.append(ev.id)
             patch[FAIL_WAKE_PREFIX + ev.kind] = int(ev.created_at)
+            if episode:
+                wake.episodes.append(episode)
         if patch:
             wake.kinds |= kinds
             wake.records.append((_sub_ref(sub), patch))

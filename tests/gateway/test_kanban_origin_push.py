@@ -476,3 +476,111 @@ def test_dependency_cycle_ends_and_counts_as_movable(board):
     for tid in (one, two):
         _status(conn, tid, "todo")
     assert tick() == []
+
+
+# -- one wake per batch per budget pause --
+
+CLOSED = "quota_hold: anthropic quota mode closed needs P4 (card P2)"
+
+
+@pytest.fixture
+def at(monkeypatch):
+    """``at(stamp)`` sets the local clock (UTC) that wake texts are rendered with."""
+    from datetime import UTC, datetime
+
+    def set_clock(stamp):
+        moment = datetime.fromtimestamp(_utc(stamp), tz=UTC)
+        monkeypatch.setattr("hermes_time.now", lambda: moment)
+        return _utc(stamp)
+    return set_clock
+
+
+def _budget_stall(conn, tid, when, lifts, hold=CLOSED):
+    payload = {"stall": "ready", "minutes": 30, "hold": hold}
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "origin_stalled", {**payload, "retry_at": _utc(lifts)} if lifts else payload)
+    _stamp_last_event(conn, tid, when)
+
+
+def _cards(conn, *titles):
+    return [_origin_card(conn, title, _utc("2026-12-21 20:40:00")) for title in titles]
+
+
+def test_replay_1221_closed_quota_mode_wakes_once_per_lift_time(board, at):
+    """Batch 18156: four stall instants of one closed quota mode, whose lift time moved once."""
+    conn, _, tick = board
+    cards = _cards(conn, "One", "Two", "Three", "Four", "Five")
+    now = at("2026-12-21 21:12:50")
+    for tid in cards[:2]:
+        _budget_stall(conn, tid, now, "2026-12-22 00:50:00")
+    (first,) = tick()
+    assert "Stalled: One" in first and "Stalled: Two" in first
+    assert first.count("needs P4 (card P2)), lifts at 2026-12-22 00:50") == 2
+
+    moved = "2026-12-26 04:00:00"
+    _budget_stall(conn, cards[2], at("2026-12-21 22:34:24"), moved)
+    (second,) = tick()
+    assert "Stalled: Three" in second and "lifts at 2026-12-26 04:00" in second
+
+    _budget_stall(conn, cards[3], at("2026-12-21 22:45:30"), moved)
+    assert tick() == []
+    _budget_stall(conn, cards[4], at("2026-12-21 23:03:49"), moved, hold=CLOSED.replace("card P2", "card P1"))
+    assert tick() == [], "the card's own priority does not make it another pause"
+    assert [len(_woken(conn, tid)) for tid in cards] == [1, 1, 1, 0, 0]
+    assert tick() == [], "a skipped stall is consumed, not retried"
+
+
+def test_lift_time_today_has_no_date(board, at):
+    conn, _, tick = board
+    (tid,) = _cards(conn, "One")
+    _budget_stall(conn, tid, at("2026-12-22 00:10:00"), "2026-12-22 00:50:00")
+    (text,) = tick()
+    assert "lifts at 00:50" in text
+
+
+def test_refused_budget_wake_leaves_no_stamp(board, at):
+    conn, _, tick = board
+    one, two = _cards(conn, "One", "Two")
+    _budget_stall(conn, one, at("2026-12-21 21:12:50"), "2026-12-22 00:50:00")
+    assert len(tick(via=RefusingAdapter())) == 1
+    for tid in (one, two):
+        assert "origin_hold_episodes" not in kbn.list_notify_subs(conn, tid)[0]["delivery_metadata"]
+    _budget_stall(conn, two, at("2026-12-21 21:13:50"), "2026-12-22 00:50:00")
+    (text,) = tick()
+    assert "Stalled: One" in text and "Stalled: Two" in text
+
+
+def test_two_pauses_in_one_tick_are_both_remembered(board, at):
+    conn, _, tick = board
+    cards = _cards(conn, "One", "Two", "Three", "Four")
+    lifts = ["2026-12-22 00:50:00", "2026-12-26 04:00:00"]
+    now = at("2026-12-21 21:12:50")
+    for tid, lift in zip(cards[:2], lifts):
+        _budget_stall(conn, tid, now, lift)
+    assert len(tick()) == 1
+    for tid, lift in zip(cards[2:], lifts):
+        _budget_stall(conn, tid, now + 600, lift)
+    assert tick() == []
+
+
+def test_every_batch_hears_about_the_pause_itself(board, at):
+    conn, _, tick = board
+    (parent,) = _cards(conn, "Parent")
+    now = at("2026-12-21 21:12:50")
+    _budget_stall(conn, parent, now, "2026-12-22 00:50:00")
+    assert len(tick()) == 1
+    # A later chat turn adds a card under it: the new sub starts from a copy of the parent's metadata.
+    child = _origin_card(conn, "Child", now + 60, batch="msg-2", parents=[parent])
+    assert "origin_hold_episodes" in kbn.list_notify_subs(conn, child)[0]["delivery_metadata"]
+    _budget_stall(conn, child, now + 600, "2026-12-22 00:50:00")
+    (text,) = tick()
+    assert "Stalled: Child" in text
+
+
+@pytest.mark.parametrize("hold", [None, "active_pr", "quota_hold: in-flight cap anthropic 8/8 (card P2)"])
+def test_a_stall_that_is_no_budget_pause_wakes_for_every_card(board, at, hold):
+    conn, _, tick = board
+    now = at("2026-12-21 21:12:50")
+    for i, tid in enumerate(_cards(conn, "One", "Two")):
+        _budget_stall(conn, tid, now + i * 600, None, hold=hold)
+        assert len(tick()) == 1
