@@ -14,6 +14,16 @@ import sqlite3
 from typing import Optional
 
 
+def _never_ran(conn: sqlite3.Connection, task_id: str) -> bool:
+    """No worker has ever started on this card, so a PR URL in its comments is an
+    input (a filer's reading list, a parent's PR), not a PR its worker opened.
+    An unfinished run counts as a run; ``spawn_failed`` never reached a worker."""
+    return conn.execute(
+        "SELECT 1 FROM task_runs WHERE task_id = ? AND outcome IS NOT 'spawn_failed' LIMIT 1",
+        (task_id,),
+    ).fetchone() is None
+
+
 def _clean_park_resume(
     conn: sqlite3.Connection, task_id: str, comment_at: int,
     latest_run: Optional[sqlite3.Row],

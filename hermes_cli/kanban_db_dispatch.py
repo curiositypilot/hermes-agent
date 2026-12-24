@@ -27,7 +27,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_run_scopes import _restart_safe_worker_argv, reap_ended_run_scopes
-from hermes_cli.kanban_db_respawn_pr import _clean_park_resume, _is_handoff_event
+from hermes_cli.kanban_db_respawn_pr import _clean_park_resume, _is_handoff_event, _never_ran
 from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -1595,10 +1595,10 @@ def check_respawn_guard(
     (quota/auth stamp, unless the latest run crashed or ended cleanly), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR; or the worker parked cleanly after it — run ended ``blocked``, then
-    ``promoted``/``unblocked`` — which is the intended resume on that PR).
+    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless no
+    worker ever ran (the URL is an input); a handoff event followed the comment:
+    the named profile must work on that PR; or the worker parked cleanly after it
+    — run ended ``blocked``, then ``promoted``/``unblocked`` — the intended resume).
     The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
@@ -1675,7 +1675,7 @@ def check_respawn_guard(
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
+    if pr_times and not _never_ran(conn, task_id):  # no run yet: the URL is an input
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),

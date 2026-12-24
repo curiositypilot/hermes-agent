@@ -453,6 +453,8 @@ def test_respawn_guards_compare_mixed_int_and_iso_times_by_value(conn) -> None:
         old_pr, guarded = card("old pr"), card("guarded")
         comment(old_pr, iso(90 * 86400))
         comment(guarded, now - 60)
+        conn.execute("INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) VALUES (?, 'reclaimed', 'reclaimed', ?, ?)",
+                     (guarded, now - 7200, now - 7100))
         conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES "
                      "(?, 'assigned', '{\"assignee\": \"ops\", \"from\": \"dev\"}', ?)", (guarded, iso(7200)))
     assert kbd.check_respawn_guard(conn, old_pr) is None
