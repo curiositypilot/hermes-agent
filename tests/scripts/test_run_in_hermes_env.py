@@ -83,6 +83,7 @@ def checkout(tmp_path: Path) -> Path:
         "import sys\n"
         "assert sys.argv[1:] == ['--format', 'sh'], sys.argv\n"
         f"print(\"export __HERMES_ACTIVATED='{posix(root)}/state/facts.json'\")\n"
+        f"print(\"export __HERMES_TEST_PYTHON='{posix(root)}/shim/python3'\")\n"
         f"print('export PATH=\"{posix(root)}/shim:$PATH\"')\n",
         encoding="utf-8",
     )
@@ -95,12 +96,15 @@ def _record(root: Path, *, test_environment: bool = True) -> None:
                              test_environment=test_environment)
 
 
-def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json"):
+def _run_in(root: Path, *command: str, sentinel: str | None = "{root}/state/facts.json",
+            extra_env: dict[str, str] | None = None):
     """Drive the runner as a caller would; the shim dir is on PATH like any tool dir."""
     env = {**os.environ, "PATH": f"{posix(root / 'shim')}{os.pathsep}{os.environ.get('PATH', '')}"}
     env.pop("__HERMES_ACTIVATED", None)
+    env["__HERMES_TEST_PYTHON"] = posix(root / "shim" / "python3")
     if sentinel is not None:
         env["__HERMES_ACTIVATED"] = sentinel.replace("{root}", posix(root))
+    env.update(extra_env or {})
     return subprocess.run(
         [bash(), posix(root / "scripts" / RUNNER.name), *command],
         capture_output=True, text=True, cwd=posix(root), env=env, timeout=60,
@@ -178,3 +182,41 @@ def test_no_command_is_a_usage_error(checkout: Path):
     run = _run_in(checkout, sentinel=None)
     assert run.returncode == 2
     assert "usage" in run.stderr
+
+
+@pytest.mark.parametrize("value", ["", "{root}/gone/python3"], ids=["unset", "dangling"])
+def test_lost_test_interpreter_resyncs(checkout: Path, value: str):
+    """The stamps still match after the tool store behind the test environment was deleted (t_eb02cb50)."""
+    _record(checkout)
+    run = _run_in(checkout, "true", extra_env={"__HERMES_TEST_PYTHON": value.replace("{root}", posix(checkout))})
+    assert run.returncode == 0, run.stderr
+    assert "SYNCED" in run.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the account store layout is POSIX")
+@pytest.mark.parametrize("case, kept", [
+    ("installed", False), ("profile-home", False),
+    ("no-stamp", True), ("no-own-store", True), ("custom-home", True), ("own-store", True),
+])
+def test_installed_checkout_drops_a_private_tool_store(checkout: Path, tmp_path: Path, case: str, kept: bool):
+    """Setup, the composed environment and the command all see the same store; only the
+    account's installed checkout ignores a foreign HERMES_RUNTIME_DIR (t_eb02cb50)."""
+    home, private = tmp_path / "home", tmp_path / "private"
+    own = home / ".hermes" / "tools"
+    own.mkdir(parents=True)
+    private.mkdir()
+    if case != "no-own-store":
+        (own / "facts.json").touch()
+    if case != "no-stamp":
+        (checkout / "install-stamp.json").touch()
+    with (checkout / "setup-hermes.sh").open("a", encoding="utf-8") as setup:
+        setup.write('echo "SETUP=${HERMES_RUNTIME_DIR-unset}" >&2\n')
+    store = own if case == "own-store" else private
+    hermes_home = {"custom-home": tmp_path / "elsewhere", "profile-home": home / ".hermes/profiles/dev"}.get(case)
+    run = _run_in(checkout, "bash", "-c", 'echo "${HERMES_RUNTIME_DIR-unset}"', sentinel=None, extra_env={
+        "HOME": str(home), "HERMES_HOME": str(hermes_home or home / ".hermes"), "HERMES_RUNTIME_DIR": str(store)})
+    assert run.returncode == 0, run.stderr
+    expected = str(store) if kept else "unset"
+    assert run.stdout.strip() == expected
+    assert f"SETUP={expected}" in run.stderr
+    assert ("ignoring HERMES_RUNTIME_DIR" in run.stderr) is not kept
