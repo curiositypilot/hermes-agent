@@ -88,14 +88,10 @@ if _shared="$(_account_tool_store)"; then
     export UV_PYTHON_INSTALL_DIR="$_account/.local/share/uv/python"
   fi
   echo "▶ faked HOME: using the account's tool store $HERMES_RUNTIME_DIR"
-elif _private="$(_private_tool_store)"; then
-  mkdir -p "$_private" && touch "$_private"
-  find "${_private%/*}" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + \
-    || echo "warning: could not prune idle stores under ${_private%/*}" >&2
-  export HERMES_RUNTIME_DIR="$_private"
-  echo "▶ pins differ from the account tool store: using private store $HERMES_RUNTIME_DIR (first run downloads ~1 GB)"
+else
+  _use_private_tool_store
 fi
-unset _account _shared _private
+unset _account _shared
 if [ -z "${__HERMES_ACTIVATED:-}" ] && _has_pytest "${HERMES_PYTHON:-}"; then
   PYTHON="$HERMES_PYTHON"
   echo "▶ not activated — using HERMES_PYTHON: $PYTHON"
