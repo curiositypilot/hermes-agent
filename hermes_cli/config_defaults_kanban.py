@@ -145,6 +145,12 @@ KANBAN_DEFAULTS = {
             # set they replace the card's pinned model and reasoning for the reviewer; empty =
             # reviewers keep the card pin / profile model. on_exhausted applies here too.
             "review": [],
+            # Named routing profile: "" (or "default") = the tiers/review above; "pro" = the built-in
+            # Claude Pro lanes (kanban_routing.PRO_TIERS/PRO_REVIEW), which replace both.
+            "active_profile": "",
+            # Overrides per named profile, e.g. {pro: {tiers: {S: [...]}, review: [...]}}; a lane left
+            # out keeps the built-in one. Read only while that profile is active.
+            "profiles": {},
             # Unlabeled cards: "profile" (assignee's own model) or a tier name (S/M/L).
             "unlabeled": "profile",
             # When every candidate of the requested tier is unavailable, try the next larger tier.
