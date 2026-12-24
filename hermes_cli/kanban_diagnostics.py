@@ -16,6 +16,7 @@ import json
 import time
 
 from hermes_cli.kanban_db_dispatch_holds import _HOLD_STREAK_NOISE
+from hermes_cli.kanban_routing import is_queue_hold
 
 
 # Least → most urgent; sorted outputs put critical first.
@@ -681,20 +682,25 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
     )]
 
 
-def _deliberate_hold_retry_at(events, last_ready_ts: int) -> Optional[int]:
-    """``retry_at`` of the dispatcher hold the card is in, else None.
+def _deliberate_hold_until(events, last_ready_ts: int, queued_seconds: float) -> Optional[float]:
+    """When the dispatcher hold the card is in should have ended, else None.
 
     The dispatcher writes one ``routing_held`` event per hold streak; the streak
     lasts while the newest event outside ``_HOLD_STREAK_NOISE`` is that hold.
-    A hold without an int ``retry_at`` does not count."""
+    That is its int ``retry_at``. An in-flight-cap hold never has one (the slot frees
+    when a run ends), so it counts for ``queued_seconds`` from its own row: a new row
+    proves the dispatcher just looked at the card. Any other hold does not count."""
     for ev in reversed(list(events)):
         kind = _event_kind(ev)
         if kind in _HOLD_STREAK_NOISE:
             continue
         if kind != "routing_held" or _event_ts(ev) < last_ready_ts:
             return None
-        retry_at = _parse_payload(ev).get("retry_at")
-        return retry_at if isinstance(retry_at, int) and not isinstance(retry_at, bool) else None
+        payload = _parse_payload(ev)
+        retry_at = payload.get("retry_at")
+        if isinstance(retry_at, int) and not isinstance(retry_at, bool):
+            return retry_at
+        return _event_ts(ev) + queued_seconds if is_queue_hold(payload) else None
     return None
 
 
@@ -705,8 +711,9 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     pools alike without a registry to curate. Unassigned tasks are excluded —
     the dispatcher's ``skipped_unassigned`` already covers them. Cards the
     dispatcher holds on purpose (a ``routing_held`` streak: ``quota_hold``,
-    ``tier_exhausted``) are excluded until ``retry_at`` + threshold; a hold
-    with no ``retry_at`` or one that overran that still fires."""
+    ``tier_exhausted``) are excluded until ``retry_at`` + threshold, or, queued
+    behind the in-flight cap, until the hold row + cfg["stranded_queued_seconds"]
+    (default 6h) + threshold. Any other hold, or one that overran that, still fires."""
     threshold_seconds = float(cfg.get("stranded_threshold_seconds", 30 * 60))
     if _task_field(task, "status") != "ready":
         return []
@@ -729,8 +736,9 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     age_seconds = now - last_ready_ts
     if age_seconds < threshold_seconds:
         return []
-    retry_at = _deliberate_hold_retry_at(events, last_ready_ts)
-    if retry_at is not None and now < retry_at + threshold_seconds:
+    queued_seconds = float(cfg.get("stranded_queued_seconds", 6 * 3600))
+    hold_until = _deliberate_hold_until(events, last_ready_ts, queued_seconds)
+    if hold_until is not None and now < hold_until + threshold_seconds:
         return []
 
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
@@ -859,6 +867,9 @@ DEFAULT_CONFIG = {
     # Below 30 min the signal is dominated by tasks about to be claimed on
     # the next dispatcher tick.
     "stranded_threshold_seconds": 30 * 60,
+    # How long one unchanged in-flight-cap hold row counts as normal queueing.
+    # The longest such streak among 1930 recorded was 2.9 h.
+    "stranded_queued_seconds": 6 * 3600,
     # The dispatcher reclaims an expired claim on its own next tick, so a card
     # still `running` an hour past its expiry means every reclaim path declined
     # it. Same hour the heartbeat backstop uses.
