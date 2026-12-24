@@ -3336,7 +3336,7 @@ def _contains_any(text: str, needles: tuple[str, ...]) -> bool:
     return any(kw in text for kw in needles)
 
 
-# Billing-body markers (credit exhaustion wrapped in 402/403/404/429 bodies). The main classifier's
+# Billing-body markers (credit exhaustion wrapped in 400/402/403/404/429 bodies). The main classifier's
 # ``_BILLING_PATTERNS`` is the single source (#107166: the two lists had drifted, so OpenRouter's org
 # "Budget limit exceeded" / "Key limit exceeded" 403s were billing for the main loop but not for the aux
 # ladder, and aux fallback never fired); the aux list only adds broader phrasings and daily/weekly quota
@@ -3354,11 +3354,11 @@ _PAYMENT_KEYWORDS = _BILLING_PATTERNS + (
 
 
 def _is_payment_error(exc: Exception) -> bool:
-    """Payment/credit/quota exhaustion: HTTP 402, or a billing/quota body on 403/404/429/no-status."""
+    """Payment/credit/quota exhaustion: HTTP 402, or a billing/quota body on 400/403/404/429/no-status."""
     status = getattr(exc, "status_code", None)
-    return status == 402 or (
-        status in {403, 404, 429, None} and _contains_any(str(exc).lower(), _PAYMENT_KEYWORDS)
-    )
+    # Validation 400s echo request fields, so bare words like "billing" don't count there.
+    needles = _BILLING_PATTERNS if status == 400 else _PAYMENT_KEYWORDS
+    return status == 402 or (status in {400, 403, 404, 429, None} and _contains_any(str(exc).lower(), needles))
 
 
 def _nous_portal_account_has_fresh_paid_access() -> bool:
@@ -3583,7 +3583,7 @@ def _is_model_incompatible_error(exc: Exception) -> bool:
     err_lower = str(exc).lower()
     if _is_model_not_found_error(exc):
         return False
-    # Billing keywords checked directly: _is_payment_error is status-gated and misses 400-coded billing bodies.
+    # Billing keywords checked directly: _is_payment_error reads only _BILLING_PATTERNS on a 400.
     if _contains_any(err_lower, (
         "credits", "insufficient funds", "billing", "out of funds", "balance_depleted",
         "no usable credits", "payment required", "free tier", "free-tier",
