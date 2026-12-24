@@ -185,6 +185,11 @@ def test_failure_type_classification(monkeypatch, tmp_path):
         ("Provider read timed out after 60s", "timeout"),
         ("authentication failed: invalid API key", "auth"),
         ("HTTP 429: rate limit exceeded", "rate_limit"),
+        ("RuntimeError: Anthropic account is rate-limited until 15:59 UTC (~4h): the subscription window is "
+         "spent for every Claude model, another model will not help (see `hermes auth list`).", "rate_limit"),
+        ("Anthropic credentials are rate-limited for claude-opus-5-6 until 15:59 UTC (~4h); Claude models "
+         "not listed here are not benched (see `hermes auth list`).", "rate_limit"),
+        ("No Anthropic credentials found. Run hermes auth add anthropic", "auth"),
         ("configuration validation blocked the run", "config"),
         ("script exited with code 1", "script"),
         ("agent crashed mid-conversation", "agent"),

@@ -22,6 +22,9 @@ def cron_output_dir_display(job_id: str) -> str:
 
 _HTTP_STATUS_IN_TEXT = re.compile(r"(?:\bHTTP\b|\bError code\b|\bstatus(?: code)?\b)\W{0,3}(\b[45]\d\d\b)", re.IGNORECASE)
 _LEADING_EXC_TYPE = re.compile(r"^(?:[\w.]+\.)?([A-Z]\w*(?:Error|Timeout|Exception))\s*:")
+# Opening of Hermes's own bench message (hermes_cli/runtime_provider.py::_anthropic_bench_message).
+# Not a bare "rate-limited": that also appears in sign-in failures.
+_ANTHROPIC_BENCH_TEXT = re.compile(r"\banthropic (?:account is|credentials are) rate-limited\b", re.IGNORECASE)
 
 
 def _json_body_in_text(text: str) -> Optional[dict]:
@@ -44,7 +47,8 @@ def classify_cron_failure_reason(text: str, provider: str = "") -> str:
     ``status`` (a bare ``429`` inside a job id or hash never counts, #83188) and a leading
     ``ReadTimeout:``-style type prefix. An embedded JSON error body and the job's ``provider``
     are passed on too: provider-scoped codes (xAI's 403 ``personal-team-blocked:spending-limit``
-    is out-of-credits, not a rejected sign-in) only classify with both."""
+    is out-of-credits, not a rejected sign-in) only classify with both. Hermes's own Anthropic
+    bench message carries no code, so an otherwise unknown failure that quotes it is a rate limit."""
     from agent.error_classifier import classify_api_error
 
     status = _HTTP_STATUS_IN_TEXT.search(text)
@@ -56,7 +60,10 @@ def classify_cron_failure_reason(text: str, provider: str = "") -> str:
     body = _json_body_in_text(text)
     if body is not None:
         exc.body = body
-    return classify_api_error(exc, provider=provider or "").reason.value
+    reason = classify_api_error(exc, provider=provider or "").reason.value
+    if reason == "unknown" and _ANTHROPIC_BENCH_TEXT.search(text):
+        return "rate_limit"
+    return reason
 
 
 # What happened, per reason: the one gloss table shared with subagent notices lives in

@@ -166,6 +166,8 @@ def test_oauth_account_wall_benches_every_model(pool, tmp_path, monkeypatch):
 def test_account_wall_error_names_the_account_not_other_models(pool, tmp_path, monkeypatch):
     import time
     from hermes_cli.auth import AuthError
+    from cron.incidents import _classify_failure_type
+    from cron.scheduler_failure_copy import classify_cron_failure_reason
     from hermes_cli.runtime_provider import _anthropic_token_or_raise
 
     oauth = _write_row(tmp_path, "oauth", OAUTH_TOKEN)
@@ -179,6 +181,9 @@ def test_account_wall_error_names_the_account_not_other_models(pool, tmp_path, m
     text = str(raised.value)
     assert text.startswith("Anthropic account is rate-limited until ") and " UTC " in text
     assert "remain available" not in text and "not listed here" not in text
+    # Cron matches this wording to file the failure as a rate limit; rewording it must fail here.
+    assert classify_cron_failure_reason(text) == "rate_limit"
+    assert _classify_failure_type(text) == "rate_limit"
 
 
 def _unified_error(claim, reset, message=ACCOUNT_MSG):
