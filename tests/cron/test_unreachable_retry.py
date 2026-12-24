@@ -13,7 +13,11 @@ import pytest
 import cron.scheduler as sched
 from cron import unreachable_retry as ur
 from cron.scheduler_bookkeeping import finish_completed_run
-from cron.jobs import create_job, get_due_jobs, get_job, load_jobs, mark_job_run, save_jobs
+from cron.jobs import (
+    claim_job_for_fire, compute_next_run, create_job, get_due_jobs, get_job, load_jobs,
+    mark_job_run, save_jobs, trigger_job,
+)
+from cron.occurrences import scheduled_instant
 
 
 @pytest.fixture
@@ -77,35 +81,83 @@ def test_unreachable_failure_pulls_next_run_earlier_then_ladder_exhausts(
     assert weekly["id"] not in {due["id"] for due in get_due_jobs()}
 
 
-def test_will_retry_mirrors_plan_retry_yield(tmp_cron_home):
-    """``will_retry`` answers True only when ``plan_retry`` would park a re-run. Called after
-    ``mark_job_run`` — valid, the predictor reads only persisted job state."""
-    fast = create_job("fast poll", "every 2m")
-    assert mark_job_run(fast["id"], False, "ConnectError: dns", model_unreachable=True)
-    j = get_job(fast["id"])
-    assert j is not None
-    assert j.get(ur.STATE_KEY) is None, "2m cadence beats the 5m rung: plan_retry yields"
-    assert ur.will_retry(j) is False, "yielded: no re-run is scheduled, notice must go out"
+def _failed_run(job_id: str) -> bool:
+    """One dispatched run that never reached the model; returns whether its notice is held."""
+    snap = dict(get_job(job_id))
+    snap["_scheduled_instant"] = scheduled_instant(snap["next_run_at"])
+    held = ur.will_retry(snap)
+    assert mark_job_run(job_id, False, "ConnectError: dns", model_unreachable=True,
+                        ladder_rung=ur.is_retry_run(snap))
+    return held
 
-    slow = create_job("nightly report", "every 24h")
-    assert mark_job_run(slow["id"], False, "ConnectError: dns", model_unreachable=True)
-    js = get_job(slow["id"])
-    assert js is not None
-    assert js[ur.STATE_KEY]["attempt"] == 1
-    assert ur.will_retry(js) is True, "5m rung beats the 24h cadence: re-run is scheduled"
 
-    mid = create_job("ten minute sync", "every 10m")
-    assert mark_job_run(mid["id"], False, "ConnectError: dns", model_unreachable=True)
-    jm = get_job(mid["id"])
-    assert jm is not None
-    # 10m cadence beats the 15m and 30m rungs: the ladder can never climb past attempt 1,
-    # so the exhaustion escape is unreachable. At attempt 1 the next (15m) rung loses to the
-    # 10m run, so this failure's notice goes out rather than being held for a retry.
-    assert jm[ur.STATE_KEY]["attempt"] == 1
-    assert ur.will_retry(jm) is False, "10m cadence beats the 15m rung: yielded, notice goes out"
+@pytest.mark.parametrize("schedule", ["every 2m", "every 5m", "every 10m", "every 15m",
+                                      "*/15 * * * *", "every 30m", "every 24h"])
+def test_every_cadence_alerts_exactly_once_per_ladder(tmp_cron_home, monkeypatch, schedule):
+    """A natural occurrence at or before the rung is that rung: it spends an attempt instead of
+    resetting the ladder. Three failures are held, the fourth alerts, on every cadence, and an
+    outage that never ends keeps alerting."""
+    clock = [datetime(2026, 12, 24, 5, 0, 17, tzinfo=UTC)]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: clock[0])
+    job_id = create_job("poll", schedule)["id"]
+    held = []
+    for _ in range(8):
+        nxt = datetime.fromisoformat(get_job(job_id)["next_run_at"])
+        natural = datetime.fromisoformat(compute_next_run(get_job(job_id)["schedule"], clock[0].isoformat()))
+        assert nxt <= natural, "a rung never fires past the schedule's own next occurrence"
+        clock[0] = nxt + timedelta(seconds=30)
+        held.append(_failed_run(job_id))
+        assert held[-1] is (ur.STATE_KEY in get_job(job_id)), "will_retry must mirror plan_retry"
+    assert held == [True, True, True, False] * 2
 
-    last = create_job("final run", "every 24h", repeat=1)
-    assert ur.will_retry(get_job(last["id"])) is False, "final finite repeat completes the job"
+
+def test_final_finite_repeat_is_never_held(tmp_cron_home):
+    """A natural occurrence that spends a rung still counts toward ``repeat``; the run that uses
+    up the budget has no re-run left, so its notice goes out."""
+    job_id = create_job("two runs", "every 5m", repeat=2)["id"]
+    assert _failed_run(job_id) is True
+    assert _failed_run(job_id) is False, "final finite repeat completes the job"
+    assert get_job(job_id)["repeat"]["completed"] == 2
+
+
+def test_failed_manual_run_keeps_the_parked_rung(tmp_cron_home, monkeypatch):
+    """A manual run that fails while a rung is parked leaves that rung pending and still due: its
+    notice is held, so re-anchoring a weekly job to its next week would silence the outage."""
+    clock = [datetime(2026, 9, 18, 12, 1, tzinfo=UTC)]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: clock[0])
+    job_id = create_job("weekly digest", "0 12 * * 5")["id"]
+    assert _failed_run(job_id)
+    parked = get_job(job_id)["next_run_at"]
+
+    clock[0] += timedelta(minutes=1)
+    trigger_job(job_id)
+    assert claim_job_for_fire(job_id)
+    assert ur.will_retry(get_job(job_id))
+    assert mark_job_run(job_id, False, "ConnectError: dns", model_unreachable=True)
+    assert get_job(job_id)["next_run_at"] == parked
+    clock[0] = datetime.fromisoformat(parked) + timedelta(seconds=1)
+    assert job_id in {due["id"] for due in get_due_jobs()}
+
+
+def test_replay_2026_12_24_fifteen_minute_job(tmp_cron_home, monkeypatch):
+    """Recorded runs of a 15-minute job on 2026-12-24 (t_3d9a86a2): 06:16:16 alerted after one
+    re-run although two rungs were left; the job recovered at 06:38:21."""
+    clock = [datetime(2026, 12, 24, 5, 0, 17, tzinfo=UTC)]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: clock[0])
+    job_id = create_job("orchestrator", "every 15m")["id"]
+    held = {}
+    for at, ok in [("05:16:16", False), ("05:22:16", True), ("05:38:19", True), ("05:54:16", True),
+                   ("06:10:16", False), ("06:16:16", False), ("06:32:17", False), ("06:38:21", True)]:
+        clock[0] = datetime.fromisoformat(f"2026-12-24T{at}+00:00")
+        if ok:
+            assert mark_job_run(job_id, True)
+        else:
+            held[at] = _failed_run(job_id)
+    assert held == dict.fromkeys(["05:16:16", "06:10:16", "06:16:16", "06:32:17"], True)
+    assert ur.STATE_KEY not in get_job(job_id)
 
 
 def test_reaching_the_model_resets_ladder_and_oneshots_never_retry(tmp_cron_home):

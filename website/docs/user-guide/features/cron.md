@@ -500,7 +500,9 @@ the real result when a re-run succeeds, or a normal failure alert once the
 ladder is exhausted. Any run that reaches the model (success or failure)
 resets the ladder. One-shot jobs are excluded: their dispatch accounting is
 at-most-times and a consumed dispatch is never resurrected. Retries never
-fire past the schedule's own next occurrence when that comes sooner.
+fire past the schedule's own next occurrence: when that comes sooner, it takes the
+re-run's place, uses up one of the three and counts toward `repeat` as usual. A job
+that runs every few minutes therefore also alerts on the fourth failure in a row.
 
 ```yaml
 cron:
