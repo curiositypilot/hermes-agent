@@ -159,6 +159,87 @@ def test_config_parses_review_candidates():
     assert [c.model for c in single.review] == ["rev-1"]
 
 
+def _lane(*pairs: tuple[str, str, str]) -> list[dict]:
+    return [{"model": m, "provider": p, "reasoning": r} for m, p, r in pairs]
+
+
+_LIVE_GROK, _LIVE_OPUS = ("grok-4.7", "xai-oauth", "high"), ("claude-opus-5-6", "anthropic", "high")
+LIVE_ROUTING = {
+    "enabled": True,
+    "tiers": {"S": _lane(_LIVE_GROK, _LIVE_OPUS), "M": _lane(_LIVE_OPUS, _LIVE_GROK), "L": _lane(_LIVE_OPUS, _LIVE_GROK),
+              "XL": _lane(("claude-fable-5-2", "anthropic", "high"), _LIVE_OPUS, _LIVE_GROK)},
+    "review": _lane(_LIVE_OPUS, _LIVE_GROK),
+}
+
+
+def _load_pro(pace_file: Path, **over) -> kr.RoutingConfig:
+    return kr.load_routing_config({"routing": {**LIVE_ROUTING, "active_profile": "pro", **over}},
+                                  pace_file=str(pace_file))
+
+
+def _lanes(cfg: kr.RoutingConfig) -> dict[str, tuple[kr.TierCandidate, ...]]:
+    return {**cfg.tiers, "review": cfg.review}
+
+
+@pytest.mark.parametrize("extra", [{}, {"active_profile": None}, {"active_profile": ""},
+                                   {"active_profile": "default"}, {"active_profile": "typo"}])
+def test_inactive_profile_keeps_live_lists_and_never_reads_pace(monkeypatch, extra):
+    def _no_open(path, *_a, **_k):
+        raise AssertionError(f"{path} opened without the pro profile")
+
+    monkeypatch.setattr(kr, "open", _no_open, raising=False)
+    pro_override = {"profiles": {"pro": {"tiers": {"M": _lane(_LIVE_GROK)}}}}
+    cfg = kr.load_routing_config({"routing": {**LIVE_ROUTING, **pro_override, **extra}})
+    expected = {lane: tuple(kr.TierCandidate(**c) for c in cands)
+                for lane, cands in {**LIVE_ROUTING["tiers"], "review": LIVE_ROUTING["review"]}.items()}
+    assert _lanes(cfg) == expected and cfg.enabled is True
+
+
+def test_pro_profile_replaces_every_lane_without_fable(tmp_path):
+    cfg = _load_pro(tmp_path / "missing.json")
+    assert cfg.tiers == kr.PRO_TIERS and cfg.review == kr.PRO_REVIEW
+    assert {lane: cands[0].model for lane, cands in _lanes(cfg).items()} == {
+        "S": "grok-4.7", "M": "claude-sonnet-5-6", "L": "claude-opus-5-6", "XL": "claude-sonnet-5-6",
+        "review": "claude-sonnet-5-6"}
+    assert not any("fable" in c.model for cands in _lanes(cfg).values() for c in cands)
+
+
+@pytest.mark.parametrize(("content", "grok_kept"), [
+    ('{"over_pace": true}', False), ('{"over_pace": false}', True), ("not json", True), ("[true]", True),
+    (None, True)])
+def test_pro_profile_honours_grok_pace(kanban_home, content, grok_kept):
+    """Read from the default path under HERMES_HOME, where scripts/grok_pace.py writes it."""
+    pace = kanban_home / "data" / "quota" / "grok_pace.json"
+    pace.parent.mkdir(parents=True)
+    if content is not None:
+        pace.write_text(content)
+    cfg = kr.load_routing_config({"routing": {**LIVE_ROUTING, "active_profile": "pro"}})
+    for cands in _lanes(cfg).values():
+        assert cands and any(c.provider == "xai-oauth" for c in cands) is grok_kept
+
+
+def test_pro_profile_override_is_per_lane_and_drops_fable(tmp_path):
+    fable = ("Claude-FABLE-5-2", "anthropic", "high")
+    cfg = _load_pro(tmp_path / "missing.json", profiles={"pro": {
+        "tiers": {"M": _lane(fable, _LIVE_OPUS), "XL": _lane(fable)}}})
+    assert cfg.tiers["M"] == (kr.TierCandidate(*_LIVE_OPUS),)
+    assert cfg.tiers["XL"] == kr.PRO_TIERS["XL"]  # emptied by the Fable drop -> built-in
+    assert cfg.tiers["S"] == kr.PRO_TIERS["S"] and cfg.review == kr.PRO_REVIEW
+
+
+def test_pro_override_emptied_by_grok_pace_keeps_the_builtin_claude_lane(tmp_path):
+    pace = tmp_path / "pace.json"
+    pace.write_text('{"over_pace": true}')
+    cfg = _load_pro(pace, profiles={"pro": {"review": _lane(_LIVE_GROK)}})
+    assert cfg.review == tuple(c for c in kr.PRO_REVIEW if c.provider != "xai-oauth")
+
+
+@pytest.mark.parametrize("profiles", ["junk", {"pro": "junk"}, {"pro": {"tiers": "junk", "review": 7}}])
+def test_malformed_pro_override_falls_back_to_builtin(tmp_path, profiles):
+    cfg = _load_pro(tmp_path / "missing.json", profiles=profiles)
+    assert cfg.tiers == kr.PRO_TIERS and cfg.review == kr.PRO_REVIEW
+
+
 # ---------------------------------------------------------------------------
 # Pool availability (read-only)
 # ---------------------------------------------------------------------------

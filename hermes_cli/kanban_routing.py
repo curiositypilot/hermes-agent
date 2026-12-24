@@ -82,6 +82,14 @@ rules protect it, because MB's chats share the Anthropic account (t_ca1570d0):
   cards need P3 on top of the mode (the higher requirement wins). No session
   window in the snapshot (the usage API omits it at times) = no requirement:
   the floor is inert and only the cap applies.
+
+Named profile (``kanban.routing.active_profile``, unset = the live ``tiers``/``review``):
+``pro`` swaps both for the built-in ``PRO_TIERS``/``PRO_REVIEW``, sized for a Claude Pro
+plan: Sonnet first, Opus for L and as the fallback, never Fable (Pro does not include
+it). ``kanban.routing.profiles.pro`` overrides single lanes. ``scripts/grok_pace.py``
+paces Grok by editing the live tiers, which this profile does not read, so the profile
+reads the pace verdict (``data/quota/grok_pace.json``) itself. Every other key applies
+unchanged.
 """
 
 from __future__ import annotations
@@ -153,6 +161,20 @@ class QuotaGateConfig:
 
     def in_flight_cap(self, provider: str) -> int:
         return dict(self.max_in_flight).get(provider, 0)
+
+
+_GROK_MEDIUM = TierCandidate("grok-4.7", "xai-oauth", "medium")
+_SONNET_MEDIUM = TierCandidate("claude-sonnet-5-6", "anthropic", "medium")
+_OPUS_HIGH = TierCandidate("claude-opus-5-6", "anthropic", "high")
+# Built-in ``pro`` profile (module doc). S keeps Grok first: Sonnet there would spend Pro on
+# work Grok already does.
+PRO_TIERS: dict[str, tuple[TierCandidate, ...]] = {
+    "S": (_GROK_MEDIUM, _SONNET_MEDIUM, _OPUS_HIGH),
+    "M": (_SONNET_MEDIUM, _OPUS_HIGH, _GROK_MEDIUM),
+    "L": (_OPUS_HIGH, _GROK_MEDIUM),
+    "XL": (_SONNET_MEDIUM, _OPUS_HIGH, _GROK_MEDIUM),
+}
+PRO_REVIEW: tuple[TierCandidate, ...] = (_SONNET_MEDIUM, _OPUS_HIGH, _GROK_MEDIUM)
 
 
 @dataclass
@@ -247,8 +269,71 @@ def _parse_candidates(entries: Any, where: str) -> tuple[TierCandidate, ...]:
     return tuple(c for c in parsed if c is not None)
 
 
-def load_routing_config(kanban_cfg: Optional[dict] = None) -> RoutingConfig:
-    """Parse ``kanban.routing``; any malformed piece degrades to disabled/defaults, never raises."""
+def _parse_tiers(raw_tiers: Any, where: str) -> dict[str, tuple[TierCandidate, ...]]:
+    tiers: dict[str, tuple[TierCandidate, ...]] = {}
+    for key, entries in (raw_tiers.items() if isinstance(raw_tiers, dict) else ()):
+        tier = str(key).strip().upper()
+        if tier not in TIER_ORDER:
+            logger.warning("kanban.routing.%s: unknown tier %r (expected %s)", where, key, ", ".join(TIER_ORDER))
+            continue
+        tiers[tier] = _parse_candidates(entries, f"{where}.{tier}")
+    return tiers
+
+
+def _active_profile(raw: dict) -> str:
+    """``pro`` or ``default``; an unknown name warns and stays on the live lists (a typo must not switch)."""
+    name = str(raw.get("active_profile") or "default").strip().lower() or "default"
+    if name not in ("default", "pro"):
+        logger.warning("kanban.routing.active_profile=%r unknown (expected default or pro); using the live tiers",
+                       raw.get("active_profile"))
+        return "default"
+    return name
+
+
+def _grok_over_pace(pace_file: Optional[str]) -> bool:
+    """The Grok pace verdict; a missing or unreadable file means not over pace."""
+    if pace_file is None:
+        from hermes_constants import get_hermes_home
+        pace_file = str(get_hermes_home() / "data" / "quota" / "grok_pace.json")
+    try:
+        with open(pace_file, encoding="utf-8-sig") as fh:
+            pace = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(pace, dict) and pace.get("over_pace") is True
+
+
+def _pro_profile(raw: dict, pace_file: Optional[str]) -> tuple[dict[str, tuple[TierCandidate, ...]],
+                                                               tuple[TierCandidate, ...]]:
+    """``(tiers, review)`` of the ``pro`` profile: built-in lanes, config overrides, no Fable, Grok pace."""
+    profiles = raw.get("profiles")
+    override = profiles.get("pro") if isinstance(profiles, dict) else None
+    override = override if isinstance(override, dict) else {}
+    lanes = _parse_tiers(override.get("tiers"), "profiles.pro.tiers")
+    lanes["review"] = _parse_candidates(override.get("review"), "profiles.pro.review")
+    over_pace = _grok_over_pace(pace_file)
+
+    def _lane(name: str, builtin: tuple[TierCandidate, ...]) -> tuple[TierCandidate, ...]:
+        kept = []
+        for cand in lanes.get(name, ()):
+            if "fable" in cand.model.lower():
+                logger.warning("kanban.routing.profiles.pro %s: dropped %s (Pro does not include Fable)",
+                               name, cand.label)
+            else:
+                kept.append(cand)
+        if not over_pace:
+            return tuple(kept) or builtin
+        # An override left empty (Fable or paced-out Grok only) must not fall through to the profile model.
+        return (tuple(c for c in kept if c.provider != "xai-oauth")
+                or tuple(c for c in builtin if c.provider != "xai-oauth"))
+
+    return {tier: _lane(tier, PRO_TIERS[tier]) for tier in TIER_ORDER}, _lane("review", PRO_REVIEW)
+
+
+def load_routing_config(kanban_cfg: Optional[dict] = None, *, pace_file: Optional[str] = None) -> RoutingConfig:
+    """Parse ``kanban.routing``; any malformed piece degrades to disabled/defaults, never raises.
+
+    ``pace_file`` (default ``<HERMES_HOME>/data/quota/grok_pace.json``) is read only under the ``pro`` profile."""
     if kanban_cfg is None:
         try:
             from hermes_cli.config import load_config_readonly
@@ -258,14 +343,10 @@ def load_routing_config(kanban_cfg: Optional[dict] = None) -> RoutingConfig:
     raw = kanban_cfg.get("routing") if isinstance(kanban_cfg, dict) else None
     if not isinstance(raw, dict):
         return RoutingConfig()
-    tiers: dict[str, tuple[TierCandidate, ...]] = {}
-    raw_tiers = raw.get("tiers")
-    for key, entries in (raw_tiers.items() if isinstance(raw_tiers, dict) else ()):
-        tier = str(key).strip().upper()
-        if tier not in TIER_ORDER:
-            logger.warning("kanban.routing.tiers: unknown tier %r (expected %s)", key, ", ".join(TIER_ORDER))
-            continue
-        tiers[tier] = _parse_candidates(entries, f"tiers.{tier}")
+    if _active_profile(raw) == "pro":
+        tiers, review = _pro_profile(raw, pace_file)
+    else:
+        tiers, review = _parse_tiers(raw.get("tiers"), "tiers"), _parse_candidates(raw.get("review"), "review")
     unlabeled = str(raw.get("unlabeled") or "profile").strip()
     unlabeled = unlabeled.upper() if unlabeled.upper() in TIER_ORDER else unlabeled.lower()
     if unlabeled not in VALID_UNLABELED:
@@ -286,7 +367,7 @@ def load_routing_config(kanban_cfg: Optional[dict] = None) -> RoutingConfig:
     return RoutingConfig(
         enabled=bool(raw.get("enabled", False)),
         tiers=tiers,
-        review=_parse_candidates(raw.get("review"), "review"),
+        review=review,
         unlabeled=unlabeled,
         escalate=bool(raw.get("escalate", True)),
         on_exhausted=on_exhausted,
