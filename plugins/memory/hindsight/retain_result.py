@@ -21,8 +21,8 @@ STORED = "Memory stored successfully."
 NOT_STORED = (
     "Memory NOT stored: Hindsight extracted no fact from this text. The bank drops progress and "
     "task status (passed QA, sent, done, pending) and plain accounts of what an agent did; put "
-    "those on the Kanban card or in the project README's ## Now. A decision keeps MB's words and "
-    "its reason; a lesson names its cause."
+    "those on the Kanban card (its summary, or a comment on a parked card). A decision keeps MB's "
+    "words and its reason; a lesson names its cause."
 )
 _NOTHING_REPLACED = "Nothing replaced it."
 _LISTED_MAX = 5

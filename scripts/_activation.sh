@@ -8,6 +8,7 @@
 #   hermes_activation_current REPO  is the inherited environment still REPO's?
 #   hermes_ensure_env REPO          sync, compose and apply unless it is current
 #   hermes_own_store REPO           the installed checkout drops a foreign HERMES_RUNTIME_DIR
+#   hermes_private_store REPO       any other checkout on other pins gets its own tool store
 #
 # pm records, beside the installed-state file named by __HERMES_ACTIVATED, one
 # stamp per dependency input carrying the exact mtime that input had when the
@@ -37,6 +38,23 @@ hermes_own_store() {
     unset HERMES_RUNTIME_DIR
 }
 
+# hermes_private_store REPO: a checkout that is not the installed one and whose
+# pins the account's tool store lacks provisions into a private store, so it
+# never re-points the live install (scripts/_tool_store.sh, t_7a4da632). Exports
+# HERMES_RUNTIME_DIR, so setup, the composed environment and the command agree.
+# The subshell keeps the chooser's helpers out of an activated user shell.
+hermes_private_store() {
+    local store
+    [ ! -e "$1/install-stamp.json" ] && [ -f "$1/scripts/_tool_store.sh" ] || return 0
+    store="$(
+        REPO_ROOT="$1"
+        . "$1/scripts/_tool_store.sh"
+        _use_private_tool_store || exit 1
+        printf '%s' "${HERMES_RUNTIME_DIR:-}"
+    )" || return 1
+    if [ -n "$store" ]; then export HERMES_RUNTIME_DIR="$store"; else unset HERMES_RUNTIME_DIR; fi
+}
+
 # hermes_sync REPO [--test-environment[=EXTRAS]]: run setup in a child, so a
 # failure cannot exit or half-change the caller's shell and setup never
 # republishes launchers or shell config. Progress goes to stderr.
@@ -45,6 +63,7 @@ hermes_sync() {
     (
         unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
         hermes_own_store "$repo"
+        hermes_private_store "$repo" || exit 1
         bash "$repo/setup-hermes.sh" --runtime-only "$test_environment"
     ) >&2
 }
@@ -72,6 +91,7 @@ hermes_bootstrap_python() {
 hermes_compose_env() {
     local repo="$1" dialect="$2" python script
     hermes_own_store "$repo" 2>/dev/null
+    hermes_private_store "$repo" 2>/dev/null || return 1
     python="$(hermes_bootstrap_python "$repo")" || {
         echo "no bootstrap Python found; run setup-hermes.sh" >&2
         return 1
@@ -143,6 +163,7 @@ hermes_ensure_env() {
     local repo="$1" script
     hermes_own_store "$repo"
     hermes_activation_current "$repo" && return 0
+    hermes_private_store "$repo" || return 1
     hermes_sync "$repo" || {
         echo "setup failed" >&2
         return 1

@@ -33,9 +33,9 @@ logger = logging.getLogger("cron.scheduler")
 RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
-# retries already scheduled>, "at": <ISO instant of the pending retry>, "expr": <the cron
-# expression it was planned under>}. Cleared by any run
-# that reached the model.
+# retries already scheduled>, "at": <ISO instant of the last parked retry>, "expr": <the cron
+# expression it was planned under>}. ``at``/``expr`` are absent when every retry so far was a
+# natural occurrence. Cleared by any run that reached the model.
 STATE_KEY = "unreachable_retry"
 
 
@@ -102,10 +102,10 @@ def _ladder_applies(job: dict[str, Any]) -> bool:
 
 def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
                     now: datetime) -> Optional[datetime]:
-    """The ladder instant ``plan_retry`` parks for this flagged failure, or None when it
-    parks nothing: not recurring, paused, disabled, ladder exhausted, or the schedule's
-    own *natural_next* fires at or before the rung. The single source of that decision
-    for ``plan_retry`` and ``will_retry``."""
+    """The instant of this flagged failure's next re-run, or None when there is none: not
+    recurring, paused, disabled or ladder exhausted. When the schedule's own *natural_next*
+    fires at or before the rung, that occurrence is the rung and *natural_next* itself is
+    returned. The single source of that decision for ``plan_retry`` and ``will_retry``."""
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
     if attempt >= len(RETRY_DELAYS_SECONDS) or not _ladder_applies(job):
         return None
@@ -114,13 +114,14 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
 
     retry_dt = _seconds_after(now, RETRY_DELAYS_SECONDS[attempt])
     if natural_next is not None and _instant_at_or_before(natural_next, retry_dt):
-        return None  # the natural occurrence IS the retry
+        return natural_next  # the natural occurrence IS the retry
     return retry_dt
 
 
 def will_retry(job: dict[str, Any]) -> bool:
-    """True iff ``plan_retry`` will park a re-run for this flagged failure, so the scheduler
-    may hold the interim notice. Called before ``mark_job_run``."""
+    """True iff ``plan_retry`` will spend a rung on this flagged failure (a parked re-run or a
+    sooner natural occurrence), so the scheduler may hold the interim notice. Called before
+    ``mark_job_run``."""
     repeat = job.get("repeat") or {}
     times = repeat.get("times")
     counted = 0 if is_retry_run(job) else 1  # a ladder re-run does not count (``ladder_rung``)
@@ -167,11 +168,13 @@ def plan_retry(job: dict[str, Any]) -> bool:
     """Called under the jobs lock AFTER ``_advance_after_run`` computed the schedule's
     natural ``next_run_at`` for a failed, flagged run. Pulls ``next_run_at`` earlier to
     the ladder instant when that is sooner than the natural occurrence; exhausted or
-    inapplicable cycles clear state and leave the schedule untouched. Returns True when
-    a retry was scheduled."""
+    inapplicable cycles clear state and leave the schedule untouched. A natural occurrence at
+    or before the rung keeps its slot and only spends the attempt, so a short-cadence job
+    climbs the same bounded ladder. Returns True when a rung was spent."""
     from cron.jobs import _parse_aware  # late: jobs imports this module's helpers
 
-    retry_dt = _ladder_instant(job, _parse_aware(job.get("next_run_at")), _hermes_now())
+    natural_next = _parse_aware(job.get("next_run_at"))
+    retry_dt = _ladder_instant(job, natural_next, _hermes_now())
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
     if retry_dt is None:
         if attempt >= len(RETRY_DELAYS_SECONDS) and _ladder_applies(job):
@@ -183,6 +186,18 @@ def plan_retry(job: dict[str, Any]) -> bool:
                 job.get("name", job.get("id", "?")), attempt, job.get("next_run_at"))
         clear_state(job)
         return False
+    if retry_dt is natural_next:
+        # The pending fire comes first and spends the rung. Its instant is not stored as ``at``:
+        # a natural occurrence counts toward ``repeat`` like any other (is_retry_run). An earlier
+        # ``at`` is kept: after a manual run the pending fire can be that still-parked rung, which
+        # without it reads as a stale expression edit and is re-anchored unfired (is_retry_fire).
+        job[STATE_KEY] = {**(job.get(STATE_KEY) or {}), "attempt": attempt + 1}
+        logger.info(
+            "Job '%s': model unreachable with zero API calls — the scheduled occurrence at %s "
+            "is re-run %d/%d",
+            job.get("name", job.get("id", "?")), job.get("next_run_at"), attempt + 1,
+            len(RETRY_DELAYS_SECONDS))
+        return True
     delay = RETRY_DELAYS_SECONDS[attempt]
     retry_at = retry_dt.isoformat()
     job[STATE_KEY] = {"attempt": attempt + 1, "at": retry_at, "expr": job["schedule"].get("expr")}

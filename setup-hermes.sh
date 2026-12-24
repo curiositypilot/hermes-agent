@@ -106,6 +106,13 @@ uv_version="$(pin version)"
 py_version="$(pin version python | cut -d+ -f1 | cut -d. -f1,2)"
 [ -n "$uv_version" ] || { echo -e "${RED}✗${NC} no uv pin in pm/lock.json" >&2; exit 1; }
 
+# A worktree or archive tree on other pins must not re-stage the live install's
+# store (t_7a4da632). A full setup publishes this checkout's launchers, which bind
+# the default store, so only --runtime-only chooses.
+if [ "$runtime_only" = true ] && [ -f "$SCRIPT_DIR/scripts/_activation.sh" ]; then
+  . "$SCRIPT_DIR/scripts/_activation.sh"
+  hermes_private_store "$SCRIPT_DIR"
+fi
 store="${HERMES_RUNTIME_DIR:-$HOME/.hermes/tools}"
 entry="$store/uv-$uv_version-$target"
 uv="$entry/uv"; [ "$os" = win32 ] && uv="$entry/uv.exe"

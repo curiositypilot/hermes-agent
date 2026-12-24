@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
@@ -164,6 +165,30 @@ def ctx_renders_in_full(task: Task, comments: list, runs: list) -> set[str]:
     return full
 
 
+def _ctx_sparse_line(task: Task) -> Optional[str]:
+    """What a sparse worktree leaves out, or ``None``. Fail-soft: it must never cost a worker its card.
+
+    "Before" matters: git skips a left-out tracked path, so a file written over one shows in no
+    ``git status`` and lands in no commit.
+    """
+    if task.workspace_kind != "worktree" or not task.workspace_path:
+        return None
+    from hermes_cli.kanban_db_workspace import main_repo_root, sparse_excluded_dirs
+    try:
+        excluded = sparse_excluded_dirs(Path(task.workspace_path).expanduser())
+        if not excluded:
+            return None
+        main_checkout = main_repo_root(task.workspace_path)
+    except (OSError, ValueError, RuntimeError) as exc:  # unreadable or undecodable patterns, no home for ``~``
+        _kb._log.debug("sparse worktree check failed for %s: %s", task.workspace_path, exc)
+        return None
+    return (
+        f"Not checked out here: {', '.join(f'`{d}`' for d in excluded)}. They are not deleted: read them in "
+        f"the main checkout{f' ({main_checkout})' if main_checkout else ''}. BEFORE creating or editing a file "
+        "in one, run `git sparse-checkout add /<dir>/` in the worktree, or git will not commit the change."
+    )
+
+
 def _ctx_header(lines: list[str], task: Task, conn: sqlite3.Connection,
                 body_cap: int = _CTX_MAX_BODY_BYTES) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
@@ -173,6 +198,9 @@ def _ctx_header(lines: list[str], task: Task, conn: sqlite3.Connection,
     if task.tenant:
         lines.append(f"Tenant:   {task.tenant}")
     lines.append(f"Workspace: {task.workspace_kind} @ {task.workspace_path or '(unresolved)'}")
+    sparse_line = _ctx_sparse_line(task)
+    if sparse_line:
+        lines.append(sparse_line)
     if task.max_runtime_seconds is not None:
         terminal_timeout = _kb._worker_terminal_timeout_env(
             task.max_runtime_seconds, os.environ.get("TERMINAL_TIMEOUT"),

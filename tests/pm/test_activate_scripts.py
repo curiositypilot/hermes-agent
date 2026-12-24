@@ -174,7 +174,8 @@ def test_powershell_scripts_parse():
 def test_powershell_activate_exports_and_deactivates(tmp_path: Path):
     # Native venv redirectors resolve the base DLLs/stdlib without copying CPython.
     root = isolated_checkout(tmp_path)
-    env = bash_env(tmp_path / "store")
+    store, _ = fake_store(tmp_path)
+    env = bash_env(store)
     subprocess.run(
         [str(spawnable_python()), "-m", "venv", "--without-pip", str(root / ".venv")],
         check=True, capture_output=True, env=env, timeout=60,

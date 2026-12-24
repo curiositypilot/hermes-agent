@@ -1020,6 +1020,16 @@ You can also list gitignored files to copy into worktrees via `.worktreeinclude`
 node_modules/
 ```
 
+For Kanban worktree cards, list tracked directories to leave out via `.worktreeexclude` in your repo root. This keeps card worktrees small in a repo that tracks a lot of data next to its code:
+
+```
+# .worktreeexclude
+data
+assets/recordings
+```
+
+One directory per line, relative to the repo root; patterns (`*`, `!`), absolute paths and `..` are skipped with a warning. It applies only to Kanban worktree cards, and only when the card's branch is new. The directories stay in git and in every commit; the card tells the worker which ones are missing. To bring one back, run `git sparse-checkout add /data/` in the worktree **before** creating or editing files in it: git ignores changes to a directory that is left out.
+
 ## Context Compression
 
 Hermes automatically compresses long conversations to stay within your model's context window. The compression summarizer is a separate LLM call — you can point it at any provider or endpoint.

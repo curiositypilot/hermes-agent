@@ -1,4 +1,4 @@
-"""Matrix E2EE crypto state-store shim handed to mautrix's OlmMachine."""
+"""Matrix E2EE helpers for mautrix's OlmMachine: state-store shim and late-room-key wait."""
 
 from __future__ import annotations
 
@@ -7,6 +7,29 @@ from contextlib import suppress
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Longest key delay seen live is 600 ms; mautrix's bridge code waits 3 s, then 22 s more.
+_LATE_ROOM_KEY_TIMEOUT_S = 10.0
+
+
+def _wait_for_late_room_keys(machine: Any, timeout: float = _LATE_ROOM_KEY_TIMEOUT_S) -> None:
+    """Make ``machine.decrypt_megolm_event`` wait up to *timeout* seconds for a missing room key.
+
+    mautrix stores to-device keys and decrypts room events in independent background tasks that
+    ``handle_sync`` does not return, and its DecryptionDispatcher drops an undecryptable event
+    without a retry. So a room's first message was lost whenever its key was stored later, even
+    from the same sync. The wait runs in that background task and does not block the sync loop.
+    """
+    decrypt = machine.decrypt_megolm_event
+
+    async def decrypt_when_key_arrives(evt: Any) -> Any:
+        session_id = getattr(evt.content, "session_id", None)
+        if session_id and not await machine.crypto_store.has_group_session(evt.room_id, session_id):
+            await machine.wait_for_session(evt.room_id, session_id, timeout=timeout)
+        # Also after a timeout: the original raises SessionNotFound, which mautrix logs.
+        return await decrypt(evt)
+
+    machine.decrypt_megolm_event = decrypt_when_key_arrives
 
 
 class _CryptoStateStore:
