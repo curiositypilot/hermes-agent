@@ -252,6 +252,7 @@ gateway:
       fail_origin_stalled: "Stalled: {title} — {reason}"
       stall_ready: "waiting to start for {minutes} min{hold}"
       stall_hold: " ({hold})"
+      stall_lifts: ", lifts at {time}"
       stall_running: "running {minutes} min, no update for {quiet} min{note}"
       stall_note: "; last note: {note}"
       held_note: "These updates have waited since {time} because the model provider was unavailable. Card states may have changed since: check the board before you write."

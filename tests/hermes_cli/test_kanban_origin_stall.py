@@ -94,6 +94,21 @@ def _held(conn, tid, at, note):
     _event(conn, tid, "routing_held", at, {"reason": "quota_hold", "note": note, "lane": "ready"})
 
 
+def test_ready_stall_carries_the_lift_time_of_its_newest_hold(tmp_path, monkeypatch):
+    conn = _conn(tmp_path, monkeypatch)
+    ready, lifts = _utc("2026-12-21 22:04:00"), _utc("2026-12-26 04:00")
+    note = "anthropic quota mode closed needs P4 (card P2)"
+    known, unknown = _card(conn, ready), _card(conn, ready)
+    for tid, last in ((known, {"retry_at": lifts}), (unknown, {})):
+        _event(conn, tid, "routing_held", ready + 30, {
+            "reason": "quota_hold", "note": note, "retry_at": _utc("2026-12-22 00:50")})
+        _event(conn, tid, "routing_held", ready + 60, {"reason": "quota_hold", "note": note, **last})
+    assert len(detect_origin_stalls(conn, now=ready + 30 * MIN, cfg=ON)) == 2
+    assert _stalls(conn, known)[0]["retry_at"] == lifts
+    assert "retry_at" not in _stalls(conn, unknown)[0]
+    assert {s["hold"] for tid in (known, unknown) for s in _stalls(conn, tid)} == {f"quota_hold: {note}"}
+
+
 def test_card_queued_behind_the_inflight_cap_is_not_stalled(tmp_path, monkeypatch):
     """Replay of t_ea058478: capped from the first tick, claimed after 199 minutes."""
     conn = _conn(tmp_path, monkeypatch)

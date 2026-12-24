@@ -74,10 +74,12 @@ def _clip(text: Any) -> Optional[str]:
     return line if len(line) <= _NOTE_LIMIT else line[: _NOTE_LIMIT - 1] + "…"
 
 
-def _ready_holds(conn: sqlite3.Connection, task_id: str, since: int) -> tuple[Optional[int], Optional[str]]:
-    """``(clock, hold)`` from the card's hold rows at or after *since*. *clock* is when the wait
-    stopped being plain queueing: *since* with no queue hold, None while the newest row is one,
-    else the row right after the last one. *hold* is the newest row as text."""
+def _ready_holds(conn: sqlite3.Connection, task_id: str,
+                 since: int) -> tuple[Optional[int], Optional[str], Optional[int]]:
+    """``(clock, hold, retry_at)`` from the card's hold rows at or after *since*. *clock* is when the
+    wait stopped being plain queueing: *since* with no queue hold, None while the newest row is one,
+    else the row right after the last one. *hold* is the newest row as text, *retry_at* the epoch
+    that row says it lifts at (None when it does not say)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_routing import is_queue_hold
 
@@ -93,7 +95,9 @@ def _ready_holds(conn: sqlite3.Connection, task_id: str, since: int) -> tuple[Op
             clock = None
         elif clock is None:
             clock = int(row["created_at"])
-    return clock, ": ".join(str(p) for p in (payload.get("reason"), payload.get("note")) if p) or None
+    hold = ": ".join(str(p) for p in (payload.get("reason"), payload.get("note")) if p) or None
+    retry_at = payload.get("retry_at")
+    return clock, hold, retry_at if type(retry_at) is int else None
 
 
 def _ready_stall(conn: sqlite3.Connection, task_id: str, now: int, s: StallSettings) -> Optional[dict]:
@@ -114,11 +118,12 @@ def _ready_stall(conn: sqlite3.Connection, task_id: str, now: int, s: StallSetti
         since, episode = int(run["ended_at"]), f"ready:{ready['id']}:{run['id']}"
     if now - since < s.ready_seconds:
         return None
-    clock, hold = _ready_holds(conn, task_id, since)
+    clock, hold, retry_at = _ready_holds(conn, task_id, since)
     if now - since < s.queued_seconds and (clock is None or now - clock < s.ready_seconds):
         return None
-    return {"stall": "ready", "since": since, "minutes": (now - since) // 60, "hold": hold,
-            "episode": episode}
+    stall = {"stall": "ready", "since": since, "minutes": (now - since) // 60, "hold": hold,
+             "episode": episode}
+    return stall if retry_at is None else {**stall, "retry_at": retry_at}
 
 
 def _last_progress(conn: sqlite3.Connection, task_id: str, run_id: int, since: int) -> tuple[int, Optional[str]]:
