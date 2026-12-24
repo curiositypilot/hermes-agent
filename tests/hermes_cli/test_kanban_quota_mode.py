@@ -17,6 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_routing as kr
+from hermes_cli.kanban_db_schedule import waits_for_week_reset
 
 _LOAD = kr.load_routing_config
 RESET = "2026-10-17T04:00:00+00:00"
@@ -212,6 +213,87 @@ def test_open_wakes_quota_parks_only(files, conn, monkeypatch, all_assignees_spa
     assert woke and woke[-1].payload["woke_by"] == "quota mode open"
     assert {tid for tid, _ in seen} == {quota, near}
     assert all(model == "claude-opus-l" for _, model in seen)
+
+
+# Recorded ``scheduled`` events: (card, wake date, Anthropic week reset, wakes early, reason).
+REPLAY = [
+    ("t_66040e23", 1791068400, 1791000000, True,
+     "until 2026-10-04: queued by MB 2026-10-02 for 2026-10-03 (no Anthropic quota on 10-02); a "
+     "one-shot cron releases it 2026-10-03 09:00. If it woke as blocked, the release failed — unblock"
+     " it."),
+    ("t_1099d5c5", 1791300600, 1791604800, False,
+     "Gemini quota is expected to reset around 2026-10-06 15:00Z. Verify quota availability, then "
+     "resume the live backfill at concurrency 2; if still exhausted, record the evidence and "
+     "reschedule rather than switching models."),
+    ("t_5ae5c737", 1793491200, 1793419200, False,
+     "until 2026-11-01: gemini quota resets ~13:10 WET; probe gemini-3.8-flash, then run the tagging"),
+    ("t_ee2e6fa7", 1794024300, 1794024000, True,
+     "2026-11-02 orchestrator: not stranded — router quota_hold (anthropic tight mode needs P2, card "
+     "is P1; xai pool exhausted), retry_at 2026-11-07 04:00 = quota reset. Scheduled to start then; "
+     "no MB action."),
+    ("t_88cca87a", 1794009600, 1794024000, True,
+     "until 2026-11-07: Anthropic weekly quota reset; then run the critique stage per body (dry-run "
+     "first)"),
+    ("t_53c3fc47", 1794628800, 1794628800, True,
+     "orchestrator: not stranded — dispatcher held it on Anthropic quota (tight mode needs P2, card "
+     "is P1 XL); routing_held retry_at = Sat 14 Nov 04:00, the weekly reset. Scheduled to start then;"
+     " no unblock, no error routing."),
+    ("t_6c91ad5e", 1795233600, 1795233600, True,
+     "until 2026-11-21: restart after Anthropic quota reset (crashed on rate limit 18 Nov)"),
+    ("t_23066175", 1796531400, 1797048000, False,
+     "2026-12-05 night was quota-held (weekly quota exhausted until 03:59:59), so phase 10 was "
+     "skipped and no dry-run plan exists; steps 5-7 wait for the 2026-12-06 03:15 night."),
+    ("t_ca8e4675", 1797901200, 1798257600, False,
+     "until 2026-12-22 01:00: Anthropic session quota resets 00:50 UTC; then resume from "
+     "NOTES-working.md in the output dir"),
+    ("t_899e754b", 1797902400, 1798257600, False,
+     "Memory, files and skill are done and read back; the project page still shows stale claims "
+     "because the bank's model is out of session quota until 00:50 UTC. unit "
+     "hermes-t_899e754b-refresh retries the page refresh at 00:58 UTC; resume then to re-read the "
+     "page, re-run the recall tests and finish the report."),
+    ("t_806f3434", 1798106100, 1798257600, False,
+     "Everything is built and tested except the trial on one finished QA card. The Anthropic session "
+     "quota is just under the limit the plan sets, so the trial waits for the reset at 09:50 and then"
+     " runs by itself. Nothing is needed from MB."),
+]
+
+
+@pytest.mark.parametrize("wake_at,resets_at,early,reason", [row[1:] for row in REPLAY], ids=[row[0] for row in REPLAY])
+def test_recorded_parks_wake_early_only_for_week_reset(wake_at, resets_at, early, reason):
+    assert waits_for_week_reset(reason, wake_at, resets_at) is early
+
+
+@pytest.mark.parametrize("reason,early", [
+    ("waiting for Quota to reset", True),
+    ("xai quota out, anthropic quota resets Sat", True),
+    ("resume session abc after the quota reset", True),
+    ("Anthropic weekly quota reset, then a new session window", True),
+    ("5-hour quota window", False),
+    ("session limit; quota back at 14:50", False),
+    ("gemini quota", False),
+    ("waiting on MB", False),
+])
+def test_park_reason_names_the_quota_window(reason, early):
+    assert waits_for_week_reset(reason, 1_800_000_000, 1_800_000_000) is early
+
+
+@pytest.mark.parametrize("offset,early", [
+    (-12 * 3600 - 1, False), (-12 * 3600, True), (DAY, True), (DAY + 1, False),
+])
+def test_park_date_must_be_near_the_week_reset(offset, early):
+    assert waits_for_week_reset("anthropic quota", 1_800_000_000 + offset, 1_800_000_000) is early
+
+
+@pytest.mark.parametrize("reset_in", [2 * DAY, 6 * 3600])
+def test_open_leaves_session_park_until_its_date(files, conn, monkeypatch, reset_in, all_assignees_spawnable):
+    _use(monkeypatch, files)
+    now = time.time()
+    files("open", resets_at=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + reset_in)))
+    tid = _park(conn, "s", "Anthropic session quota resets 09:50", now + 3600, then="start")
+    seen: list = []
+    res = kbd.dispatch_once(conn, spawn_fn=lambda t, w, board=None: seen.append(t.id) or 4242)
+    assert tid not in dict(res.woke_scheduled) and kb.get_task(conn, tid).status == "scheduled"
+    assert seen == []
 
 
 @pytest.mark.parametrize("mode", ["normal", "critical"])

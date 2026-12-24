@@ -19,9 +19,10 @@ and claiming, so a start-mode card can spawn on the tick it wakes.
 
 Quota parks: in Anthropic quota mode ``open`` (spend-down, see
 ``kanban_routing``) the dispatcher also calls :func:`wake_quota_parks`, which
-starts cards parked for quota before their date: the latest ``scheduled``
-reason mentions quota and the wake date is no later than a day after the week
-resets. They wake in ``start`` mode whatever their ``then``.
+starts cards parked for the Anthropic week reset before their date
+(:func:`waits_for_week_reset` reads the latest ``scheduled`` reason and the wake
+date). They wake in ``start`` mode whatever their ``then``. Parks for the 5-hour
+session or for another provider's quota wait for their date.
 """
 from __future__ import annotations
 
@@ -44,6 +45,13 @@ _UNTIL_FORMATS = ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d")
 _REASON_CAP = 500
 QUOTA_PARK_RE = re.compile(r"\bquota\b", re.IGNORECASE)
 QUOTA_PARK_SLACK_S = 86400  # a park dated up to a day after the reset still counts as waiting for it
+QUOTA_PARK_EARLY_S = 12 * 3600  # ... and one dated up to 12 h before it ("until <reset day>" is midnight)
+_SESSION_PARK_RE = re.compile(
+    r"\bsession (?:quota|limit|window|reset|headroom)\b|\b5[- ]?h(?:ours?)?\b", re.IGNORECASE)
+_WEEK_RE = re.compile(r"\bweek(?:ly)?\b", re.IGNORECASE)
+_OTHER_PROVIDER_RE = re.compile(
+    r"\b(?:gemini|google|antigravity|openai|codex|gpt|xai|grok|openrouter)\b", re.IGNORECASE)
+_ANTHROPIC_RE = re.compile(r"\b(?:anthropic|claude)\b", re.IGNORECASE)
 
 
 def parse_until(value) -> Optional[int]:
@@ -287,11 +295,25 @@ def wake_due_scheduled(
     return woke
 
 
+def waits_for_week_reset(reason: str, wake_at: float, resets_at: float) -> bool:
+    """True when a park dated ``wake_at`` waits for the Anthropic week reset at ``resets_at``:
+    the reason mentions quota, the date is near the reset, and the reason names neither the
+    5-hour session (without the week) nor only another provider. The session check matters in
+    the last hours of the week, where the date alone cannot tell the two windows apart."""
+    if not QUOTA_PARK_RE.search(reason):
+        return False
+    if not resets_at - QUOTA_PARK_EARLY_S <= wake_at <= resets_at + QUOTA_PARK_SLACK_S:
+        return False
+    if _SESSION_PARK_RE.search(reason) and not _WEEK_RE.search(reason):
+        return False
+    return not _OTHER_PROVIDER_RE.search(reason) or bool(_ANTHROPIC_RE.search(reason))
+
+
 def quota_parks(
     conn: sqlite3.Connection, resets_at: Optional[float], now: Optional[float] = None,
 ) -> list[Schedule]:
-    """Scheduled cards waiting on quota: future wake no later than ``resets_at`` +
-    ``QUOTA_PARK_SLACK_S`` and a latest ``scheduled`` reason that mentions quota.
+    """Scheduled cards with a future wake date that wait for the Anthropic week reset
+    (:func:`waits_for_week_reset`); session and other-provider parks wait for their date.
     Undated parks never match (nothing says they wait for this reset)."""
     now = time.time() if now is None else now
     if resets_at is None:
@@ -302,8 +324,8 @@ def quota_parks(
     ).fetchall():
         s = schedule_for(conn, row["id"], scheduled_until=row["scheduled_until"],
                          scheduled_then=row["scheduled_then"], recheck_days=0)
-        if (s.wake_at is not None and s.source != "undated" and now < s.wake_at <= resets_at + QUOTA_PARK_SLACK_S
-                and QUOTA_PARK_RE.search(s.reason)):
+        if (s.wake_at is not None and s.source != "undated" and now < s.wake_at
+                and waits_for_week_reset(s.reason, s.wake_at, resets_at)):
             out.append(s)
     return out
 
