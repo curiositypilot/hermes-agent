@@ -7,17 +7,19 @@ batch of events earns a wake of the origin session:
 
 (a) a batch card completes and every card of its batch (same chat + ``origin_batch``) is done
     or archived -> one all-done wake;
-(b) a batch card completes, the batch is still open, at least ``progress_min_open_minutes``
-    old, and its last wake was at least ``progress_interval_minutes`` ago (or never) -> one
-    progress wake;
+(b) a batch card completes or fails without a fail line of its own (c), no open card of the
+    batch can move any more, and a finished card was never reported -> one ``origin_settled``
+    wake with those results. A completion in a batch that can still move starts no turn;
 (c) ``gave_up`` / ``block_loop_detected`` / ``blocked`` / ``origin_stalled`` on a batch card or
     an ``origin_fail`` child -> wake now, once per card per kind per 24 h. ``crashed`` and
     ``timed_out`` stay silent (the dispatcher retries them). ``origin_stalled`` events
     (``hermes_cli/kanban_db_origin_stall.py``) of one batch claimed in the same tick share one wake.
+    The wake also lists the batch's finished cards that were never reported.
 
 After every accepted wake each card it covered gets an ``origin_woken`` event
-``{"reason": <fail kind>|"all_done"|"progress", "event_ids": [...], "batch": <origin_batch>}``,
-so other readers (the orchestrator brief) can skip what the chat already heard.
+``{"reason": <fail kind>|"all_done"|"finished", "event_ids": [...], "batch": <origin_batch>}``,
+so other readers (the orchestrator brief) can skip what the chat already heard. A finished card is
+unreported while no such row holds the id of its latest ``completed`` event.
 
 Decisions use the triggering event's timestamp, so a gateway catching up after downtime decides
 exactly as it would have live. Wake times are written to the subscriptions' delivery metadata
@@ -32,10 +34,12 @@ from agent.i18n import t
 
 ORIGIN_MODES = frozenset({"origin", "origin_fail"})
 FAIL_KINDS = ("gave_up", "block_loop_detected", "blocked", "origin_stalled")
+_BATCH_KINDS = frozenset({"completed", *FAIL_KINDS})
 FAIL_REPEAT_SECONDS = 24 * 3600
 _DONE_STATUSES = frozenset({"done", "archived"})
+# A card here (or a ``todo`` card behind one) stays put until somebody acts on it or its date comes.
+_STUCK_STATUSES = frozenset({"blocked", "triage", "scheduled"})
 # Delivery-metadata keys (scalar values only: ``_encode_notify_delivery_metadata``).
-LAST_WAKE_KEY = "origin_last_wake"
 DONE_WAKE_KEY = "origin_done_wake"
 FAIL_WAKE_PREFIX = "origin_fail_wake_"
 _MAX_LISTED = 12
@@ -44,8 +48,6 @@ _MAX_LISTED = 12
 @dataclass(frozen=True)
 class OriginSettings:
     enabled: bool = True
-    progress_min_open_seconds: int = 30 * 60
-    progress_interval_seconds: int = 45 * 60
 
 
 def origin_settings(user_config: Any) -> OriginSettings:
@@ -54,19 +56,7 @@ def origin_settings(user_config: Any) -> OriginSettings:
         if isinstance(user_config, dict) else {}
     if not isinstance(section, dict):
         section = {}
-
-    def minutes(key: str, default: int) -> int:
-        try:
-            value = float(section.get(key, default))
-        except (TypeError, ValueError):
-            return default * 60
-        return int(value * 60) if value >= 0 else default * 60
-
-    return OriginSettings(
-        enabled=bool(section.get("enabled", True)),
-        progress_min_open_seconds=minutes("progress_min_open_minutes", 30),
-        progress_interval_seconds=minutes("progress_interval_minutes", 45),
-    )
+    return OriginSettings(enabled=bool(section.get("enabled", True)))
 
 
 @dataclass
@@ -110,6 +100,10 @@ def _first_line(text: Any, limit: int) -> str:
 def _sub_ref(row: dict) -> dict:
     return {"task_id": row["task_id"], "platform": row["platform"], "chat_id": row["chat_id"],
             "thread_id": row.get("thread_id") or ""}
+
+
+def _batch_group(sub: dict, batch: Any) -> tuple:
+    return (sub["platform"], sub["chat_id"], sub.get("thread_id") or "", batch)
 
 
 def _stall_reason(payload: dict) -> str:
@@ -189,6 +183,35 @@ class OriginPlanner:
             summary = (payload or {}).get("summary") or "" if isinstance(payload, dict) else ""
         return _first_line(summary or getattr(task, "result", "") or "", 200)
 
+    def _unreported(self, done: list) -> list[tuple[dict, int]]:
+        """``(member, completed event id)`` of the *done* members no accepted wake has covered."""
+        found = []
+        for m in done:
+            completed_id = self._completed_id(m["task"])
+            if completed_id is None:
+                continue
+            rows = self.conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'origin_woken'", (m["task_id"],))
+            if not any(completed_id in self.kb._json_dict(row["payload"]).get("event_ids", ()) for row in rows):
+                found.append((m, completed_id))
+        return found
+
+    def _can_move(self, task: Any) -> bool:
+        """False when *task*, or an ancestor its ``todo`` chain waits on, needs somebody to act."""
+        queue, seen = [task], {task.id}
+        while queue:
+            current = queue.pop()
+            if current.status in _STUCK_STATUSES:
+                return False
+            if current.status != "todo":
+                continue
+            for parent_id in self.kb.parent_ids(self.conn, current.id):
+                parent = None if parent_id in seen else self.kb.get_task(self.conn, parent_id)
+                seen.add(parent_id)
+                if parent is not None:
+                    queue.append(parent)
+        return True
+
     # -- decisions --
 
     def plan(self, sub: dict, task: Any, events: list) -> Optional[OriginWake]:
@@ -201,13 +224,11 @@ class OriginPlanner:
         batch = meta.get("origin_batch")
         wake = OriginWake(parts=[], kinds=set())
         fail_lines = self._plan_failures(wake, sub, task, meta, events)
-        completed = [ev for ev in events if ev.kind == "completed"]
-        if sub.get("delivery_mode") == "origin" and batch and completed:
-            wake.parts.append(self._plan_batch(wake, sub, batch, completed[-1]))
+        batch_text = self._plan_batch(wake, sub, batch, events, failed=bool(fail_lines)) if batch else ""
         if not wake.kinds:
             return None
-        wake.parts = [p for p in (*wake.parts, *fail_lines) if p]
-        group = (sub["platform"], sub["chat_id"], sub.get("thread_id") or "", batch)
+        wake.parts = [p for p in (batch_text, *fail_lines) if p]
+        group = _batch_group(sub, batch)
         if wake.kinds == {"origin_stalled"} and batch and group in self._stall_wakes:
             self.absorbed_into = self._stall_wakes[group]
             self.absorbed_into.absorb(wake)
@@ -247,53 +268,58 @@ class OriginPlanner:
             wake.cover(sub["task_id"], _sub_ref(sub), first, event_ids, meta.get("origin_batch"))
         return lines
 
-    def _plan_batch(self, wake: OriginWake, sub: dict, batch: str, ev: Any) -> str:
-        """Batch text for a batch card's completion event *ev* ("" = no batch wake); adds the
-        batch kind, wake stamps and the done cards' coverage to *wake*."""
-        group = (sub["platform"], sub["chat_id"], sub.get("thread_id") or "", batch)
-        if group in self._batches_planned:
+    def _plan_batch(self, wake: OriginWake, sub: dict, batch: str, events: list, *, failed: bool) -> str:
+        """Batch text for a batch card's claimed *events* ("" = nothing to say about the batch);
+        adds the batch kind, wake stamp and the listed cards' coverage to *wake*. *failed*: this
+        sub's fail lines already earn the wake, the batch text only adds unreported results."""
+        group = _batch_group(sub, batch)
+        if group in self._batches_planned or not any(ev.kind in _BATCH_KINDS for ev in events):
             return ""
         members = self._batch_members(sub, batch)
         if not members:
             return ""
-        now = int(ev.created_at)
-        last_wake = max(_int(m["delivery_metadata"].get(LAST_WAKE_KEY)) for m in members)
         done = [m for m in members if m["task"].status in _DONE_STATUSES]
-        if len(done) == len(members):
-            last_done = max(_int(m["delivery_metadata"].get(DONE_WAKE_KEY)) for m in members)
-            if last_done >= now:
-                return ""  # this completion already produced the all-done wake
-            kind, patch = "origin_all_done", {LAST_WAKE_KEY: now, DONE_WAKE_KEY: now}
-        else:
-            opened = min(_int(m["task"].created_at) for m in members)
-            if now - opened < self.settings.progress_min_open_seconds:
-                return ""
-            if last_wake and now - last_wake < self.settings.progress_interval_seconds:
-                return ""
-            kind, patch = "origin_progress", {LAST_WAKE_KEY: now}
-        self._batches_planned.add(group)
-        wake.kinds.add(kind)
-        wake.records.extend((_sub_ref(m), patch) for m in members)
-        reason = kind.removeprefix("origin_")
-        for m in done[:_MAX_LISTED]:  # the cards whose handoff line the wake shows
-            completed_id = self._completed_id(m["task"])
-            wake.cover(m["task_id"], _sub_ref(m), reason, [completed_id] if completed_id else [], batch)
-        return self._batch_text(kind, members, done)
-
-    def _batch_text(self, kind: str, members: list, done: list) -> str:
-        lines = [t(f"gateway.kanban.origin.{kind}", done=len(done), total=len(members))]
-        for m in done[:_MAX_LISTED]:
-            handoff = self._handoff(m["task"])
-            title = _first_line(m["task"].title, 120)
-            lines.append(t("gateway.kanban.origin.finished_item", title=title,
-                           handoff=(" — " + handoff) if handoff else ""))
         left = [m for m in members if m not in done]
-        if left:
+        completed_at = max((int(ev.created_at) for ev in events if ev.kind == "completed"), default=0)
+        if not left and completed_at and sub.get("delivery_mode") == "origin":
+            if max(_int(m["delivery_metadata"].get(DONE_WAKE_KEY)) for m in members) >= completed_at:
+                return ""  # this completion already produced the all-done wake
+            kind, reason = "origin_all_done", "all_done"
+            listed = [(m, self._completed_id(m["task"])) for m in done]
+            wake.records.extend((_sub_ref(m), {DONE_WAKE_KEY: completed_at}) for m in members)
+        else:
+            listed = self._unreported(done)
+            if not listed or not (failed or (left and not any(self._can_move(m["task"]) for m in left))):
+                return ""
+            kind, reason = "" if failed else "origin_settled", "finished"
+        if kind:
+            wake.kinds.add(kind)
+        self._batches_planned.add(group)
+        for m, completed_id in listed[:_MAX_LISTED]:  # the cards whose handoff line the wake shows
+            wake.cover(m["task_id"], _sub_ref(m), reason, [completed_id] if completed_id else [], batch)
+        return self._batch_text(kind, len(done), len(members), [m["task"] for m, _ in listed],
+                                [m["task"] for m in left])
+
+    def _batch_text(self, kind: str, done: int, total: int, listed: list, left: list) -> str:
+        """Headline of *kind* ("" = none, the text joins a fail wake), the *listed* finished tasks
+        and, for a settled batch, the tasks *left* open."""
+        lines = [t(f"gateway.kanban.origin.{kind}", done=done, total=total)] if kind else []
+        if kind != "origin_all_done":
+            lines.append(t("gateway.kanban.origin.finished_header"))
+        lines += self._capped([self._finished_item(task) for task in listed])
+        if kind == "origin_settled":
             lines.append(t("gateway.kanban.origin.left_header"))
-            for m in left[:_MAX_LISTED]:
-                lines.append(t("gateway.kanban.origin.left_item", title=_first_line(m["task"].title, 120),
-                               status=m["task"].status))
-        hidden = max(len(done) - _MAX_LISTED, 0) + max(len(left) - _MAX_LISTED, 0)
-        if hidden:
-            lines.append(t("gateway.kanban.origin.more", count=hidden))
+            lines += self._capped([t("gateway.kanban.origin.left_item", title=_first_line(task.title, 120),
+                                     status=task.status) for task in left])
         return "\n".join(lines)
+
+    def _finished_item(self, task: Any) -> str:
+        handoff = self._handoff(task)
+        return t("gateway.kanban.origin.finished_item", title=_first_line(task.title, 120),
+                 handoff=(" — " + handoff) if handoff else "")
+
+    @staticmethod
+    def _capped(items: list) -> list:
+        """At most ``_MAX_LISTED`` *items*, then how many were left out."""
+        hidden = len(items) - _MAX_LISTED
+        return items if hidden <= 0 else [*items[:_MAX_LISTED], t("gateway.kanban.origin.more", count=hidden)]
