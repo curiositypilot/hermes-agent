@@ -321,7 +321,7 @@ def test_unit_pass_failure_keeps_dated_wakes(conn, monkeypatch):
     kb.schedule_task(conn, dated, until=PAST, then="start")
 
     def boom(names):
-        raise RuntimeError("probe broke")
+        raise OSError("probe broke")
 
     monkeypatch.setattr(ks, "unit_states", boom)
     assert ks.tick_wake_scheduled(conn, dry_run=False) == [(dated, "ready")]

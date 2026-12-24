@@ -493,7 +493,7 @@ def _tick_wake_ended_units(
     so a card can match both)."""
     try:
         return [w for w in wake_ended_units(conn, dry_run=dry_run) if w[0] not in seen]
-    except Exception:  # the dated wakes are already committed: they must still reach the caller
+    except (sqlite3.Error, OSError, ValueError):  # dated wakes are committed and must reach the caller
         logging.getLogger(__name__).exception("kanban dispatcher: unit wake pass failed")
         return []
 
