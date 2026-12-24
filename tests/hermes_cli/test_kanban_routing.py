@@ -640,6 +640,7 @@ def test_respawn_guard_event_written_once_per_streak(conn, monkeypatch, all_assi
     one per tick; a comment between ticks does not restart the streak (t_6190ed34)."""
     seen, spawn = _spawns(monkeypatch)
     tid = kb.create_task(conn, title="already PRed", assignee="w")
+    conn.execute("INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) VALUES (?, 'reclaimed', 'reclaimed', 1, 2)", (tid,))
     kb.add_comment(conn, tid, "w", "Opened https://github.com/example/repo/pull/123")
 
     for i in range(3):
