@@ -1020,14 +1020,14 @@ class RoutingContext:
             self._in_flight = counts
         return self._in_flight
 
-    def note_spawn(self, provider: Optional[str]) -> None:
+    def note_spawn(self, provider: Optional[str], task_id: Optional[str] = None) -> None:
         """Count a spawn routed to ``provider`` made this tick (every spawning lane)."""
         key = (provider or "").strip().lower()
         if key:
             counts = self.in_flight()
             counts[key] = counts.get(key, 0) + 1
             outage = self.outages().get(key)
-            if outage is not None:  # this spawn is the test card: hold the rest of the tick
+            if outage is not None and outage.holds(task_id):  # the test card: hold the rest of the tick
                 self.outages()[key] = replace(outage, probe_started=int(self.now))
 
     def outages(self) -> dict[str, Outage]:
@@ -1036,11 +1036,12 @@ class RoutingContext:
             self._outages = provider_outages(self.conn, self.now)
         return self._outages
 
-    def outage_refusal(self, provider: Optional[str]) -> Optional[Availability]:
+    def outage_refusal(self, provider: Optional[str], task_id: Optional[str] = None) -> Optional[Availability]:
         """Refusal of a provider in outage, or None (no outage, or its test card is due).
-        Never memoised: ``note_spawn`` changes the answer within a tick."""
+        Without ``holds_all`` only a card the outage stranded is refused: a fallback still
+        serves the others. Never memoised: ``note_spawn`` changes the answer within a tick."""
         outage = self.outages().get(provider_key(provider))
-        if outage is None:
+        if outage is None or not (outage.holds_all or task_id in outage.cards):
             return None
         if self.now < outage.next_probe:
             return Availability(False, outage.describe(), until=outage.next_probe)
@@ -1178,7 +1179,7 @@ class RoutingContext:
                 walk.skipped.append({**where, "model": cand.model, "provider": cand.provider,
                                      "reason": f"quota: {verdict.describe()}"})
                 continue
-            avail = self.availability(cand, profile_home)
+            avail = self.availability(cand, profile_home, getattr(task, "id", None))
             if avail.available:
                 walk.chosen = (tier, cand)
                 return walk
@@ -1227,7 +1228,7 @@ class RoutingContext:
         if refusal is None:
             if decision.lane != "review":
                 decision = self._gate_fixed(task, decision)
-            down = self.outage_refusal(cand.provider if cand else None)
+            down = self.outage_refusal(cand.provider if cand else None, getattr(task, "id", None))
             if decision.source != "profile" or cand is None or down is None:
                 return decision
             return RouteDecision("exhausted", lane=decision.lane, requested_tier=decision.requested_tier,
@@ -1318,8 +1319,9 @@ class RoutingContext:
             hits.append((row["routed"], int(row["created_at"] or 0)))
         return hits
 
-    def availability(self, cand: TierCandidate, profile_home: Optional[str]) -> Availability:
-        refused = self.outage_refusal(cand.provider)
+    def availability(self, cand: TierCandidate, profile_home: Optional[str],
+                     task_id: Optional[str] = None) -> Availability:
+        refused = self.outage_refusal(cand.provider, task_id)
         if refused is not None:
             return refused
         memo_key = (cand.provider, cand.model, str(profile_home or ""))
@@ -1358,7 +1360,7 @@ class RoutingContext:
                 return gated
             # A pin is an explicit choice: never walk tiers or fall to the profile
             # (its fallback_providers would run the card elsewhere) — hold it.
-            avail = self.availability(cand, profile_home)
+            avail = self.availability(cand, profile_home, getattr(task, "id", None))
             if avail.available:
                 return gated
             return RouteDecision("exhausted", candidate=cand, retry_at=avail.until, note=PINNED_UNAVAILABLE_NOTE,

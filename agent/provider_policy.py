@@ -19,6 +19,9 @@ from hermes_cli.config_defaults import DEFAULT_CONFIG
 _LOG = logging.getLogger(__name__)
 _DEFAULT_POLICIES = DEFAULT_CONFIG["kanban"]["data_policies"]
 
+# Stored in ``provider_denied`` events; ``hermes_cli.kanban_provider_outage`` matches on it.
+FALLBACK_DISABLED_REASON = "fallback is disabled for this data class"
+
 
 class ProviderDenied(ValueError):
     """Raised when a provider route is not allowed for a data class."""
@@ -109,7 +112,7 @@ def assert_fallback_allowed(provider: str, data_class: str) -> None:
     if not fallback_allowed(data_class):
         _deny(
             str(provider or "").strip().lower(), data_class,
-            reason="fallback is disabled for this data class", phase="fallback",
+            reason=FALLBACK_DISABLED_REASON, phase="fallback",
         )
 
 

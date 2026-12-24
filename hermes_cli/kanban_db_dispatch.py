@@ -2210,7 +2210,7 @@ def _dispatch_lane_task(
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
         if routing is not None and route is not None and route.candidate is not None:
-            routing.note_spawn(route.candidate.provider)
+            routing.note_spawn(route.candidate.provider, task_id)
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
@@ -2513,21 +2513,20 @@ def _dispatch_once_locked(
         return result
 
     routing = _routing_context(conn)
+    if routing is not None and not dry_run:  # a switch, not only a crash, can open an outage
+        release_outage_blocks(conn, routing.outages())
     # Quota mode open (spend-down): start quota-parked cards before the ready lane is read.
     result.woke_scheduled.extend(tick_wake_quota_parks(conn, routing, dry_run=dry_run))
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
     review_rows = _lane_rows(conn, "review") if review_dispatch_enabled() else []
-    # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
+    # Per-profile cap (#21582): a fan-out must not melt one profile's local model / API quota /
+    # browser pool while other profiles idle. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
     per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
