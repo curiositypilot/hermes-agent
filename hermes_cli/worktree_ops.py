@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, Optional
 
 from hermes_cli._subprocess_compat import noninteractive_git_env
@@ -305,20 +305,41 @@ def ensure_worktrees_excluded(repo_root) -> None:
         logger.debug("Could not add .worktrees/ to info/exclude in %s: %s", repo_root, e)
 
 
-def _worktreeinclude_entries(repo_root) -> list:
-    """Non-blank, non-comment entries of *repo_root*/``.worktreeinclude`` (``[]`` when absent).
+def _list_file_entries(path: Path) -> list[str]:
+    """Non-blank, non-comment lines of *path* (``[]`` when absent).
 
     utf-8-sig, not the locale default: a cp1251/GBK locale would mojibake or raise on a UTF-8
     list, and a Notepad BOM would glue to the first entry.
     """
-    include_file = Path(repo_root) / ".worktreeinclude"
-    if not include_file.is_file():
+    if not path.is_file():
         return []
     entries = []
-    for line in include_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         entry = line.strip()
         if entry and not entry.startswith("#"):
             entries.append(entry)
+    return entries
+
+
+def _worktreeinclude_entries(repo_root) -> list:
+    """Entries of *repo_root*/``.worktreeinclude`` (``[]`` when absent)."""
+    return _list_file_entries(Path(repo_root) / ".worktreeinclude")
+
+
+def _worktreeexclude_entries(repo_root) -> list[str]:
+    """Tracked directories *repo_root*/``.worktreeexclude`` leaves out of a Kanban worktree.
+
+    Plain directories relative to the repo root, not sparse-checkout patterns: a wrong pattern
+    list makes git check out an empty tree and still exit 0.
+    """
+    entries = []
+    for entry in _list_file_entries(Path(repo_root) / ".worktreeexclude"):
+        directory = PurePosixPath(entry)
+        if (directory.is_absolute() or not directory.parts or ".." in directory.parts
+                or any(char in entry for char in "*?[]!\\")):
+            logger.warning("Skipping invalid .worktreeexclude entry (want a directory like `data`): %s", entry)
+            continue
+        entries.append(directory.as_posix())
     return entries
 
 
