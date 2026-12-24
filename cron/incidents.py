@@ -31,7 +31,11 @@ EXECUTIONS_FILE: Optional[Path] = None
 # and wants it silent. Only ``closed`` is terminal; a repeat of a resolved error re-opens it.
 INCIDENT_STATES = ("detected", "alerted", "resolved", "closed")
 _FAILURE_TYPE_ORDER = (
-    ("rate_limit", (r"\b429\b", "rate limit", "usage limit", "quota")),
+    ("rate_limit", (
+        r"\b429\b", "rate limit", "usage limit", "quota",
+        # Hermes's own bench message; it ends in "`hermes auth list`", which would read as auth.
+        r"\banthropic (?:account is|credentials are) rate-limited\b",
+    )),
     ("timeout", ("timeout", "timed out")),
     ("auth", (r"\b401\b", "unauthorized", "authentication", "auth")),
     ("delivery", ("delivery", "deliver", "delivering")),

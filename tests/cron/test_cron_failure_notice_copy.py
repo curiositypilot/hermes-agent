@@ -55,6 +55,36 @@ def test_rate_and_usage_limit_phrases_still_yield_a_provider_notice(monkeypatch)
         assert "`hermes cron run ab12cd34`" in msg or "`hermes cron edit ab12cd34" in msg, msg
 
 
+def test_anthropic_bench_message_reads_like_the_http_429(monkeypatch):
+    """The same wall gets the same notice whether Anthropic's 429 or Hermes's credential resolver
+    words it; otherwise the error router files a known limit as a new error."""
+    _no_chain(monkeypatch)
+    expected = _summarize_cron_failure_for_delivery(
+        JOB, "HTTP 429: This request would exceed your account's rate limit. Please try again later.")
+    account = (
+        "RuntimeError: Anthropic account is rate-limited until 15:59 UTC ({}): the subscription window is "
+        "spent for every Claude model, another model will not help (see `hermes auth list`).")
+    for text in (
+        account.format("~4h"),
+        account.format("~16 min"),
+        "RuntimeError: Anthropic credentials are rate-limited for claude-opus-5-6 until 15:59 UTC (~4h); "
+        "Claude models not listed here are not benched (see `hermes auth list`).",
+    ):
+        assert _summarize_cron_failure_for_delivery(JOB, text) == expected, text
+
+
+def test_other_mentions_of_rate_limited_are_not_a_rate_limit():
+    from cron.scheduler_failure_copy import classify_cron_failure_reason
+
+    for text in (
+        "token expired; rate-limited fallback skipped",
+        "the account is not rate-limited, sign-in was refused",
+        "No Anthropic credentials found. Run hermes auth add anthropic",
+        "HTTP 401: invalid key; other key rate-limited until 15:59 UTC",
+    ):
+        assert classify_cron_failure_reason(text) != "rate_limit", text
+
+
 def test_cron_cause_gloss_is_the_shared_table():
     """Cron, subagent and chat notices read one reason->cause table (agent/turn_failure_copy.py)."""
     from agent.turn_failure_copy import FAILURE_CAUSE_GLOSS
