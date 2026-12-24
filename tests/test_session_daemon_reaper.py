@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -45,3 +46,19 @@ def test_session_teardown_terminates_daemons_under_the_session_basetemp_only(tmp
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.live_system_guard_bypass  # signals only the child this test spawned
+def test_scan_ignores_a_live_profile_process_without_touching_its_home(tmp_path):
+    """A gateway running for a real profile is on the host during most local runs; the scan reads
+    its HERMES_HOME as text only, so the home I/O guard has nothing to refuse."""
+    live_profile = suite_conftest._REAL_HERMES_ROOT_CANDIDATES[0] / "profiles" / "live-elsewhere"
+    proc = _detached(live_profile, "live-profile")
+    try:
+        wait_until(lambda: f"HERMES_HOME={live_profile}".encode() in Path(f"/proc/{proc.pid}/environ").read_bytes(),
+                   timeout=10, what="the profile child started")
+        assert proc.pid not in suite_conftest._processes_with_hermes_home_under([tmp_path])
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)

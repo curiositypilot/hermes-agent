@@ -1177,7 +1177,9 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
     """
     if not sys.platform.startswith("linux") or not os.path.isdir("/proc"):
         return []
-    resolved = [Path(r).resolve() for r in roots if r]
+    # Compared as text: resolving another process's home would do file I/O on it, and a live
+    # profile process (HERMES_HOME=~/.hermes/profiles/<name>) then trips the home I/O guard.
+    bounds = {Path(os.path.abspath(p)) for r in roots if r for p in (r, Path(r).resolve())}
     found = []
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
@@ -1190,11 +1192,8 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
         home = next((item[12:] for item in environ if item.startswith(b"HERMES_HOME=")), None)
         if not home:
             continue
-        try:
-            path = Path(os.fsdecode(home)).resolve()
-        except (OSError, ValueError):
-            continue
-        if any(path == root or path.is_relative_to(root) for root in resolved):
+        path = Path(os.path.normpath(os.fsdecode(home)))
+        if any(path.is_relative_to(root) for root in bounds):
             found.append(int(entry.name))
     return found
 
