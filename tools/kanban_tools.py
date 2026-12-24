@@ -20,6 +20,7 @@ from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
+from hermes_cli.kanban_test_gate import TIMEOUT_SECONDS as _TEST_GATE_TIMEOUT_S
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
@@ -1429,8 +1430,11 @@ from tools.kanban_tools_slim import slim as _slim
 
 # Run-type-specific lifecycle tools: loaded only on the worker runs that can use them.
 _RUN_GATED_TOOLS = {"kanban_request_changes": _check_kanban_review_mode}
+# These two run the card's ``test:`` contract inside the call: the generic sequential deadline would
+# report a timeout while the gate runs on and moves the card. 300 s covers the work around the gate.
+_EXECUTION_TIMEOUTS = dict.fromkeys(("kanban_complete", "kanban_request_review"), _TEST_GATE_TIMEOUT_S + 300)
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _RUN_GATED_TOOLS.get(
         _name, _check_kanban_mode)
     registry.register(name=_name, toolset="kanban", schema=_slim(_sch), handler=_handler, emoji=_emoji,
-                      check_fn=_gate)
+                      check_fn=_gate, execution_timeout=_EXECUTION_TIMEOUTS.get(_name))
