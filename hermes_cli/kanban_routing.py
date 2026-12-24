@@ -97,6 +97,12 @@ system ``tenants`` start on Claude per Claude week. Past that a new one takes a 
 candidate of its tiers, or is ``quota_held`` until the reset. Exempt: gate priority P3+,
 cards already started this week and the review lane. Independent of ``quota_gate.enabled``
 and of the quota mode.
+
+Upkeep hold (``kanban.routing.upkeep_hold``, off by default; intake t_1559d4b3): while priority 2+
+work is queued (``_QUEUED_PRIORITY_SQL``), a priority 0-1 card nobody has begun waits as
+``upkeep_held``, at most ``max_wait_hours`` per card. Never held: the review lane, a card priority 2+
+work depends on, a card that has run or whose direct parent has, and cards of ``exempt_creators``.
+Urgent upkeep (security, breakage) is recognised by priority 2+ alone.
 """
 
 from __future__ import annotations
@@ -199,6 +205,21 @@ MAINTENANCE_PRIORITY = 3
 _WEEK_SECONDS = 7 * 86400
 
 
+@dataclass(frozen=True)
+class UpkeepHoldConfig:
+    """Hold on new low-priority cards while priority 2+ work is queued (module doc)."""
+    enabled: bool = False
+    max_wait_hours: float = 48
+    """Safety valve: a card waits at most this long, even if a queued card never starts."""
+    exempt_creators: frozenset[str] = frozenset({"user", "auto-decomposer"})
+    """``created_by`` values of cards the user filed himself."""
+
+
+UPKEEP_PRIORITY = 2
+# Constant on purpose: ids or counts here would write a new hold row whenever the queue changes.
+UPKEEP_NOTE = "upkeep waits while priority 2+ work is queued"
+
+
 @dataclass
 class RoutingConfig:
     enabled: bool = False
@@ -213,6 +234,7 @@ class RoutingConfig:
     quota_gate: QuotaGateConfig = field(default_factory=QuotaGateConfig)
     maintenance: Optional[MaintenanceCap] = None
     """Set only under the ``pro`` profile; None = no cap."""
+    upkeep_hold: UpkeepHoldConfig = field(default_factory=UpkeepHoldConfig)
 
 
 def _parse_max_in_flight(raw: Any) -> tuple[tuple[str, int], ...]:
@@ -264,6 +286,32 @@ def _parse_quota_gate(raw: Any) -> QuotaGateConfig:
         max_in_flight=_parse_max_in_flight(raw.get("max_in_flight", dict(DEFAULT_MAX_IN_FLIGHT))),
         session_floor=_parse_session_floor(raw.get("session_floor", DEFAULT_SESSION_FLOOR)),
     )
+
+
+def _parse_upkeep_hold(raw: Any) -> UpkeepHoldConfig:
+    """``kanban.routing.upkeep_hold``; a malformed key warns and keeps its default."""
+    default, where = UpkeepHoldConfig(), "kanban.routing.upkeep_hold"
+    if raw is None:
+        return default
+    if not isinstance(raw, dict):
+        logger.warning("%s=%r is not a mapping; upkeep hold off", where, raw)
+        return default
+    enabled = raw.get("enabled", default.enabled)
+    if not isinstance(enabled, bool):
+        logger.warning("%s.enabled=%r is not true or false; using %s", where, enabled, default.enabled)
+        enabled = default.enabled
+    hours = raw.get("max_wait_hours", default.max_wait_hours)
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours < math.inf:
+        logger.warning("%s.max_wait_hours=%r is not a number > 0; using %s", where, hours, default.max_wait_hours)
+        hours = default.max_wait_hours
+    creators = default.exempt_creators
+    if "exempt_creators" in raw:
+        names = raw["exempt_creators"]
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            creators = frozenset(n.strip() for n in names if n.strip())
+        else:
+            logger.warning("%s.exempt_creators=%r is not a list of strings; using the default", where, names)
+    return UpkeepHoldConfig(enabled, hours, creators)
 
 
 def _parse_candidate(raw: Any, where: str) -> Optional[TierCandidate]:
@@ -428,6 +476,7 @@ def load_routing_config(kanban_cfg: Optional[dict] = None, *, pace_file: Optiona
         auto_label_per_tick=_int("auto_label_per_tick", 3, 1),
         quota_gate=_parse_quota_gate(raw.get("quota_gate")),
         maintenance=maintenance,
+        upkeep_hold=_parse_upkeep_hold(raw.get("upkeep_hold")),
     )
 
 
@@ -578,7 +627,8 @@ class RouteDecision:
     """``pinned`` (card has model_override) | ``tier`` | ``review`` (review-lane
     candidate) | ``profile`` (unlabeled or fallback) | ``exhausted`` (every
     candidate unavailable; card held) | ``quota_held`` (nothing usable and the
-    quota gate refused at least one candidate; card held)."""
+    quota gate refused at least one candidate; card held) | ``upkeep_held`` (new
+    low-priority card waiting behind queued priority 2+ work; no model was chosen)."""
     lane: str = "ready"
     requested_tier: Optional[str] = None
     tier: Optional[str] = None
@@ -594,6 +644,8 @@ class RouteDecision:
     def label(self) -> str:
         if self.source == "quota_held":
             return f"quota held — {self.note}" if self.note else "quota held"
+        if self.source == "upkeep_held":
+            return f"upkeep held — {self.note}"
         if self.source == "review" and self.candidate:
             return f"review -> {self.candidate.label}"
         if self.source == "exhausted" and (self.note or "").endswith(CLASS_HELD_SUFFIX):
@@ -1086,6 +1138,36 @@ FROM task_events e JOIN tasks t ON t.id = e.task_id
 WHERE e.kind = 'routed' AND e.created_at >= ? AND t.tenant IN ({})
 """
 
+# Queued priority 2+ cards: ready or in review, or ``todo`` with every open ancestor moving. A card
+# behind a blocked or scheduled ancestor waits on a person or a date, so it does not count; nor does
+# one whose open ancestors are all ``todo`` (nothing is moving it).
+_QUEUED_PRIORITY_SQL = f"""
+WITH RECURSIVE up(card, id) AS (
+    SELECT l.child_id, l.parent_id FROM task_links l JOIN tasks t ON t.id = l.child_id
+    WHERE t.priority >= {UPKEEP_PRIORITY} AND t.status = 'todo' AND t.assignee IS NOT NULL
+    UNION
+    SELECT up.card, l.parent_id FROM up JOIN task_links l ON l.child_id = up.id
+)
+SELECT up.card FROM up JOIN tasks a ON a.id = up.id
+WHERE a.status NOT IN ('done', 'archived')
+GROUP BY up.card
+HAVING SUM(a.status NOT IN ('todo', 'ready', 'review', 'running')) = 0 AND SUM(a.status <> 'todo') > 0
+UNION
+SELECT id FROM tasks
+WHERE priority >= {UPKEEP_PRIORITY} AND status IN ('ready', 'review') AND assignee IS NOT NULL
+"""
+
+_PARENT_BEGUN_SQL = """
+SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id
+WHERE l.child_id = ? AND p.started_at IS NOT NULL LIMIT 1
+"""
+
+_FIRST_UPKEEP_HOLD_SQL = """
+SELECT json_extract(payload, '$.retry_at') FROM task_events
+WHERE task_id = ? AND kind = 'routing_held' AND json_extract(payload, '$.reason') = 'upkeep_hold'
+ORDER BY id LIMIT 1
+"""
+
 
 class RoutingContext:
     """Per-tick routing state: config, board rate-limit history, memoised checks."""
@@ -1102,6 +1184,7 @@ class RoutingContext:
         self._in_flight: Optional[dict[str, int]] = None
         self._outages: Optional[dict[str, Outage]] = None
         self._maintenance_started: Optional[dict[str, float]] = None
+        self._queued_priority: Optional[list[str]] = None
 
     def quota_mode(self) -> QuotaMode:
         """``mode.json``, read once per context (per dispatcher tick)."""
@@ -1631,8 +1714,41 @@ class RoutingContext:
         return RouteDecision("exhausted", lane="review", skipped=walk.skipped,
                              retry_at=min(walk.waits) if walk.waits else None)
 
+    def queued_priority_work(self) -> list[str]:
+        """Ids of queued priority 2+ cards (``_QUEUED_PRIORITY_SQL``), one query per context."""
+        if self._queued_priority is None:
+            try:
+                self._queued_priority = [row[0] for row in self.conn.execute(_QUEUED_PRIORITY_SQL)]
+            except sqlite3.Error:
+                logger.debug("queued priority work query failed; upkeep hold open this tick", exc_info=True)
+                self._queued_priority = []
+        return self._queued_priority
+
+    def upkeep_verdict(self, task: Any) -> Optional[RouteDecision]:
+        """The upkeep hold on a ready-lane card, or None (module doc)."""
+        cfg = self.cfg.upkeep_hold
+        if (not cfg.enabled or self.gate_priority(task)[1] >= UPKEEP_PRIORITY
+                or task.started_at is not None or task.created_by in cfg.exempt_creators):
+            return None
+        try:
+            if self.conn.execute(_PARENT_BEGUN_SQL, (task.id,)).fetchone() or not self.queued_priority_work():
+                return None
+            first = self.conn.execute(_FIRST_UPKEEP_HOLD_SQL, (task.id,)).fetchone()
+        except sqlite3.Error:
+            logger.debug("upkeep hold lookup failed for %s; not held this tick", task.id, exc_info=True)
+            return None
+        # The valve time is fixed by the first hold: a moving ``retry_at`` would write a new hold
+        # row every tick and never arrive.
+        if first is not None and isinstance(first[0], int):
+            valve = first[0]
+        else:
+            valve = int(self.now + cfg.max_wait_hours * 3600)
+        return RouteDecision("upkeep_held", retry_at=valve, note=UPKEEP_NOTE) if self.now < valve else None
+
     def decide_for_lane(self, task: Any, lane: str, profile_home: Optional[str] = None) -> Optional[RouteDecision]:
-        return self.decide_review(task, profile_home) if lane == "review" else self.decide(task, profile_home)
+        if lane == "review":
+            return self.decide_review(task, profile_home)
+        return self.upkeep_verdict(task) or self.decide(task, profile_home)
 
 
 def apply_route(task: Any, decision: Optional[RouteDecision]) -> None:

@@ -831,6 +831,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
                            "until": int(avail.until) if avail.until else None})
         lane = "review" if task is not None and task.status == "review" else "ready"
         decision = ctx.decide_for_lane(task, lane, home) if task is not None else None
+        queued = ctx.queued_priority_work() if decision is not None and decision.source == "upkeep_held" else []
         quota = _quota_gate_view(ctx, cfg, task)
     if getattr(args, "json", False):
         _print_json({
@@ -868,8 +869,10 @@ def _cmd_route(args: argparse.Namespace) -> int:
             print("  -> pinned / profile model (no kanban.routing.review)")
             return 0
         print(f"  -> {decision.label()}")
-        if decision.source == "quota_held" and decision.retry_at:
+        if decision.source in ("quota_held", "upkeep_held") and decision.retry_at:
             print(f"     retry ~{_fmt_ts(int(decision.retry_at))}")
+        if queued:
+            print(f"     queued: {', '.join(queued[:5])}")
         for s in decision.skipped:
             where = f"{s['tier']} " if s.get("tier") else ""
             print(f"     skipped {where}{s.get('provider') or ''}:{s['model']} ({s['reason']})")

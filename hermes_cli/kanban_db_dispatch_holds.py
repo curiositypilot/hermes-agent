@@ -29,7 +29,7 @@ _HOLD_STREAK_NOISE = frozenset({
 # RouteDecision.source -> guard reason for routes that hold the card (no
 # failure counted; one ``routing_held`` event per hold streak).
 # Streak ignores noise events; a changed reason, note or requested_tier writes a new hold.
-_ROUTING_HOLD_REASONS = {"exhausted": "tier_exhausted", "quota_held": "quota_hold"}
+_ROUTING_HOLD_REASONS = {"exhausted": "tier_exhausted", "quota_held": "quota_hold", "upkeep_held": "upkeep_hold"}
 
 
 def _last_streak_event(conn: sqlite3.Connection, task_id: str) -> tuple[Optional[str], dict]:
@@ -87,6 +87,22 @@ def _record_routing_hold(
         _kb._log.debug("kanban routing: could not record hold for %s", task_id, exc_info=True)
 
 
+def _record_guard(conn: sqlite3.Connection, result: DispatchResult, task_id: str, reason: str,
+                  route: Optional[RouteDecision], *, dry_run: bool) -> None:
+    """A row the tick skipped for *reason*: on ``result``, and (not on a dry run) as an event so
+    ``hermes kanban tail`` shows why the task looks stuck, once per streak."""
+    result.respawn_guarded.append((task_id, reason))
+    held = {"quota_hold": result.quota_held, "upkeep_hold": result.upkeep_held}.get(reason)
+    if held is not None and route is not None:
+        held.append((task_id, route.note or "", int(route.retry_at) if route.retry_at else None))
+    if dry_run:
+        return
+    if reason in _ROUTING_HOLD_REASONS.values():
+        _record_routing_hold(conn, task_id, route, reason)
+    else:
+        _record_respawn_guard(conn, task_id, reason)
+
+
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
@@ -116,17 +132,18 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
 
 
 def quota_held_ids(results: Iterable[Optional[DispatchResult]], now: Optional[int] = None) -> frozenset[str]:
-    """Ids the tick(s) held at the quota gate with a retry time still ahead.
+    """Ids the tick(s) held at the quota gate or behind queued priority 2+ work
+    (``upkeep_held``) with a retry time still ahead.
 
-    The "dispatcher stuck" probes skip these: a deliberate quota hold is not a
+    The "dispatcher stuck" probes skip these: a deliberate hold is not a
     dispatcher that fails to spawn (intake t_7933f77e). A hold with no
     ``retry_at``, or one already passed, is not exempt: stale quota data must
-    still warn. Only ``quota_held`` counts; ``tier_exhausted`` and cooldowns do not.
+    still warn. ``tier_exhausted`` and cooldowns do not count.
     """
     now = int(time.time()) if now is None else now
     return frozenset(
         task_id
         for res in results if res is not None
-        for task_id, _why, retry_at in res.quota_held
+        for task_id, _why, retry_at in (*res.quota_held, *res.upkeep_held)
         if isinstance(retry_at, int) and retry_at > now
     )

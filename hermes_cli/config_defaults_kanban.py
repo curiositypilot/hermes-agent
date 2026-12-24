@@ -196,6 +196,15 @@ KANBAN_DEFAULTS = {
                 # known reset; any other old reading leaves the gate open. 0 = off.
                 "session_floor": 0.30,
             },
+            # While priority 2+ work is queued, priority 0-1 cards nobody has begun wait. Never held:
+            # cards such work depends on, retries, later stages of begun work, the review lane.
+            "upkeep_hold": {
+                "enabled": False,
+                # Longest wait per card, in case a queued card never starts.
+                "max_wait_hours": 48,
+                # `created_by` values never held: the user's own cards.
+                "exempt_creators": ["user", "auto-decomposer"],
+            },
             # Force the quota mode until the week resets (closed|critical|tight|normal|open, or
             # null). Read by scripts/quota_mode.py, not by the dispatcher.
             "quota_mode_override": None,
