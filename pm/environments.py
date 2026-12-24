@@ -592,6 +592,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Print the composed activation environment.")
     parser.add_argument("--format", choices=["json", *_SHELL_DIALECTS], default="json")
     options = parser.parse_args(argv)
+    # An environment without PM's Python still sets PYTHONPATH, so the caller's `python3` would be
+    # the system one importing Hermes. Refuse: callers sync on failure (t_821d3142).
+    from pm.install import installed_package
+
+    if installed_package("python") is None:
+        parser.exit(1, "the tool store does not hold the pinned Python\n")
     env = activation_environment(Path(__file__).resolve().parents[1])
     print(json.dumps(env) if options.format == "json" else shell_exports(env, options.format))
 

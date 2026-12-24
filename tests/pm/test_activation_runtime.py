@@ -67,6 +67,7 @@ def test_bash_cold_sync_changed_input_and_warm_noop(tmp_path, canary):
 @pytest.mark.parametrize("already_active", [False, True])
 def test_bash_setup_failure_preserves_caller(tmp_path, already_active):
     root, env = sync_checkout(tmp_path)
+    fake_store(tmp_path)
     activate = shlex.quote(str(root / "activate"))
     script = f'''
         set -e
@@ -98,6 +99,7 @@ def test_bash_setup_failure_preserves_caller(tmp_path, already_active):
 def test_powershell_cold_sync_changed_input_warm_and_failure(tmp_path):
     # Native child-process and venv semantics cannot be reproduced by faking win32.
     root, env = sync_checkout(tmp_path)
+    fake_store(tmp_path)
     ps = powershell()
     assert ps, "native Windows test requires PowerShell"
     script = tmp_path / "run.ps1"
