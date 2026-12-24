@@ -171,6 +171,11 @@ try:
 except AttributeError:
     pass
 
+# Children that tests crash on purpose must not file host crash reports (t_1e22c587).
+from tests._fixtures.core_dumps import keep_crashes_from_host_collector
+
+keep_crashes_from_host_collector()
+
 # Subprocess-surviving isolation marker (#82770). PYTEST_CURRENT_TEST /
 # PYTEST_VERSION are pytest's own vars, and tests that spawn children
 # routinely rebuild the child env and strip them ("the subprocess must look
