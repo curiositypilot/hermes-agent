@@ -32,7 +32,7 @@ from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_db_dispatch_argv import _absolute_hermes_path, _is_windows_batch_shim, _module_hermes_argv
-from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _record_respawn_guard, _record_routing_hold
+from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _record_guard
 from hermes_cli.kanban_db_origin_stall import tick_origin_stalls
 from hermes_cli.kanban_db_schedule import tick_wake_quota_parks, tick_wake_scheduled
 from hermes_cli.kanban_provider_outage import failed_in_outage, provider_outages, release_outage_blocks
@@ -160,6 +160,9 @@ class DispatchResult:
     (``kanban.routing.quota_gate``): every usable provider is below a headroom
     band the card's priority does not meet. Also listed in
     ``respawn_guarded`` as ``quota_hold``."""
+    upkeep_held: list[tuple[str, str, Optional[int]]] = field(default_factory=list)
+    """Same shape: new low-priority cards waiting behind queued priority 2+ work
+    (``kanban.routing.upkeep_hold``). In ``respawn_guarded`` as ``upkeep_hold``."""
     routed: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, decision_label)`` for every spawn (or dry-run spawn) that went
     through ``kanban.routing``: which tier/model the worker got and why."""
@@ -2117,7 +2120,7 @@ def _routed_guard(
     """:func:`check_respawn_guard` adjusted for the route: a card whose last run hit
     a quota wall escapes the cooldown when routed to another model, a route
     with no available candidate holds it as ``tier_exhausted``, and a route the
-    quota gate refused holds it as ``quota_hold``."""
+    quota gate or the upkeep rule refused holds it as ``quota_hold`` / ``upkeep_hold``."""
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason == "rate_limit_cooldown" and _route_leaves_limited_model(conn, task_id, route):
         # The last run hit a quota wall on a model this route no longer uses:
@@ -2193,15 +2196,7 @@ def _dispatch_lane_task(
     route = _lane_route(conn, routing, task_id, assignee, lane)
     guard_reason = _routed_guard(conn, task_id, lane, route)
     if guard_reason is not None:
-        result.respawn_guarded.append((task_id, guard_reason))
-        if guard_reason == "quota_hold" and route is not None:
-            result.quota_held.append((task_id, route.note or "", int(route.retry_at) if route.retry_at else None))
-        # Event so ``hermes kanban tail`` shows why the task looks stuck, once per streak.
-        if not dry_run:
-            if guard_reason in _ROUTING_HOLD_REASONS.values():
-                _record_routing_hold(conn, task_id, route, guard_reason)
-            else:
-                _record_respawn_guard(conn, task_id, guard_reason)
+        _record_guard(conn, result, task_id, guard_reason, route, dry_run=dry_run)
         return False
 
     def _count_spawn(name: str) -> None:

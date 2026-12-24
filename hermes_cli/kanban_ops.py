@@ -41,6 +41,19 @@ def _poll_loop(interval: float, tick) -> int:
         return 0
 
 
+def _print_held(res) -> None:
+    """One line per card the tick held or guarded, each card once."""
+    held = {"quota_hold": res.quota_held, "upkeep_hold": res.upkeep_held}
+    for reason, rows in held.items():
+        for tid, why, retry in rows:
+            when = f", retry ~{_fmt_ts(retry)}" if retry else ""
+            print(f"Held ({reason}): {tid} — {why}{when}")
+    for tid, reason in res.respawn_guarded:
+        if any(tid == row[0] for row in held.get(reason, ())):
+            continue
+        print(f"Guarded ({reason}): {tid}")
+
+
 def _cmd_tail(args: argparse.Namespace) -> int:
     last_id = 0
     print(f"Tailing events for {args.task_id}. Ctrl-C to stop.")
@@ -116,6 +129,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "reason": why, "retry_at": retry}
                 for (tid, why, retry) in res.quota_held
             ],
+            "upkeep_held": [
+                {"task_id": tid, "reason": why, "retry_at": retry}
+                for (tid, why, retry) in res.upkeep_held
+            ],
             "routed": [{"task_id": tid, "route": label} for (tid, label) in res.routed],
             "woke_scheduled": [{"task_id": tid, "status": st} for (tid, st) in res.woke_scheduled],
             "skipped_locked": res.skipped_locked,
@@ -160,14 +177,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
-    held = {tid for tid, _why, _retry in res.quota_held}
-    for tid, why, retry in res.quota_held:
-        when = f", retry ~{_fmt_ts(retry)}" if retry else ""
-        print(f"Held (quota_hold): {tid} — {why}{when}")
-    for tid, reason in res.respawn_guarded:
-        if reason == "quota_hold" and tid in held:
-            continue
-        print(f"Guarded ({reason}): {tid}")
+    _print_held(res)
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
@@ -226,8 +236,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     def _ready_queue_nonempty(skip: frozenset[str] = frozenset()) -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
-        Control-plane lanes pulled via ``claim_task`` and cards the quota gate
-        holds with a retry ahead (``skip``) are correctly idle, not stuck."""
+        Control-plane lanes pulled via ``claim_task`` and cards held on purpose
+        with a retry ahead (``skip``) are correctly idle, not stuck."""
         try:
             with kbc.connect_closing() as conn:
                 return kbd.has_spawnable_ready(conn, skip)
