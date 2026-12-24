@@ -49,14 +49,14 @@ from . import state_lines
 from .data_class_gate import policy_egress_block
 from .envelope import agent_note_envelope, chat_envelope, first_line, lookup_session_title
 from .invalidate import INVALIDATE_SCHEMA, SUPERSEDES_PARAM, new_id_store, remember_ids, supersede, tool_invalidate
-from .project_tags import gate_retain_tags
+from .project_tags import gate_retain_tags, resolve_project_tags
 from .recall_log import log_recalled
 from .retain_result import retain_and_report, retained_facts_note
 from .settings import (
     _DEFAULT_API_URL, _DEFAULT_IDLE_TIMEOUT, _DEFAULT_LOCAL_URL, _DEFAULT_REFLECT_TIMEOUT, _DEFAULT_RETAIN_SOURCE,
     _DEFAULT_TIMEOUT, _HINDSIGHT_GLYPH, _MIN_CLIENT_VERSION, _MIN_VERSION_FOR_UPDATE_MODE_APPEND,
     _PROVIDER_DEFAULT_MODELS, _STREAM_ERROR_PREFIX, _VALID_BUDGETS, _daemon_llm_provider,
-    _KANBAN_QUERY_BODY_CHARS, _apply_project_aliases, _kanban_recall_query, _kanban_recall_tags,
+    _KANBAN_QUERY_BODY_CHARS, _kanban_recall_query, _kanban_recall_tags,
     _normalize_observation_scopes, _normalize_project_aliases, _normalize_retain_contexts,
     _normalize_retain_tags, _normalize_skip_sources, _observation_scope_tag_groups, _parse_bool_setting,
     _parse_int_setting,
@@ -722,7 +722,7 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "recall_kanban_body_chars", "description": "Card-body characters appended to the title for recall_kanban_card_query (0 = title only). Longer queries dilute the reranker score", "default": _KANBAN_QUERY_BODY_CHARS},
             {"key": "recall_kanban_tags", "description": "Auto-recall tag filter for Kanban workers, replacing recall_tags there (comma-separated or list; '{tenant}' expands to the card's tenant and the tag is dropped for untenanted cards), e.g. 'project:{tenant},scope:personal'. Blank keeps recall_tags", "default": ""},
             {"key": "recall_project_aliases", "description": "Renamed project slugs for the retain/recall/reflect tools: a JSON object old -> new (e.g. {\"aperture-robotics\": \"movis\"}); each project:<old> tag in a tool call is rewritten to project:<new>", "default": {}},
-            {"key": "project_registry", "description": "Path to a project registry JSON ({\"projects\": [{\"slug\", \"aliases\"}]}): hindsight_retain rewrites a project:<alias> tag to its slug, and stores a registry slug the bank's project labels lack with a note instead of refusing it. Blank: only recall_project_aliases apply", "default": ""},
+            {"key": "project_registry", "description": "Path to a project registry JSON ({\"projects\": [{\"slug\", \"aliases\"}]}): the retain/recall/reflect tools rewrite a project:<alias> tag to its slug (after recall_project_aliases); only hindsight_retain also stores a registry slug the bank's project labels lack with a note instead of refusing it. Blank: only recall_project_aliases apply", "default": ""},
             {"key": "recall_kanban_tags_match", "description": "Tag matching mode for recall_kanban_tags ('any' also returns untagged memories)", "default": "any", "choices": ["any", "all", "any_strict", "all_strict"]},
             {"key": "recall_prefer_observations", "description": "When recall_types mixes observation with raw world/experience facts, drop raw facts an included observation was consolidated from (applies to auto-recall and the hindsight_recall tool)", "default": False},
             {"key": "timeout", "description": "API request timeout in seconds", "default": _DEFAULT_TIMEOUT},
@@ -1813,15 +1813,15 @@ class HindsightMemoryProvider(MemoryProvider):
     def _tool_overrides(self, args: dict, *, with_types: bool) -> tuple[dict, list[str]]:
         """Client kwargs for a recall/reflect tool call plus notes for the model.
 
-        Order matters: aliases first (a renamed slug is valid after the rewrite), then the slug
-        check against the bank's project labels, which only warns: a slug missing from the
-        curated list (e.g. a fresh Kanban tenant) can still be a live tag. Then a project filter
-        in 'any'/'any_strict' mode becomes a tag group that also admits the observation scope."""
+        Order matters: aliases first (the map, then the registry, as retain does; a renamed slug is
+        valid after the rewrite), then the slug check against the bank's project labels, which only
+        warns: a slug missing there (e.g. a fresh Kanban tenant) can still be a live tag. Then an
+        'any'/'any_strict' project filter becomes a tag group that also admits the observation scope."""
         overrides = _tool_tag_filter(args, with_types=with_types)
         tags, notes = overrides.get("tags"), []
         if not tags:
             return overrides, notes
-        rewritten = _apply_project_aliases(tags, self._recall_project_aliases)
+        rewritten = resolve_project_tags(tags, self._recall_project_aliases, self._project_registry)
         projects = [t[len("project:"):] for t in rewritten if t.startswith("project:")]
         if projects and (known := self._project_slugs()):
             for slug in (p for p in projects if p not in known):

@@ -45,6 +45,11 @@ def registry_names(path: str) -> dict[str, str]:
     return names
 
 
+def resolve_project_tags(tags: list[str], aliases: dict, registry_path: str) -> list[str]:
+    """Rewrite ``project:`` tags through ``recall_project_aliases``, then the registry's aliases."""
+    return _apply_project_aliases(_apply_project_aliases(tags, aliases), registry_names(registry_path))
+
+
 def gate_retain_tags(tags: list[str], *, aliases: dict, registry_path: str,
                      labels: Callable[[bool], frozenset | None]) -> tuple[list[str], list[str], str]:
     """(tags to store, notes for the model, refusal). A non-empty refusal means store nothing.
@@ -59,7 +64,7 @@ def gate_retain_tags(tags: list[str], *, aliases: dict, registry_path: str,
     The refusal names no "closest" label: string similarity suggests unrelated projects
     (honda-wheels -> land-geres), and a retry with one would pass this gate under the wrong slug."""
     registry = registry_names(registry_path)
-    rewritten = _apply_project_aliases(_apply_project_aliases(tags, aliases), registry)
+    rewritten = resolve_project_tags(tags, aliases, registry_path)
     missing = [t[len("project:"):] for t in rewritten if t.startswith("project:")]
     for refresh in (False, True):
         if not missing:
