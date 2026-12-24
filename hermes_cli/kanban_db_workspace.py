@@ -18,12 +18,23 @@ from typing import Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import ensure_worktrees_excluded, release_lsp_clients
+from hermes_cli.worktree_ops import (
+    _cleanup_failed_worktree_add,
+    _worktreeexclude_entries,
+    ensure_worktrees_excluded,
+    release_lsp_clients,
+)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 
 _REMOVABLE_KINDS = ("scratch", "worktree")
+
+# Budget for one ``git worktree add``. A 92,000-file, 7.4 GB checkout took 54 s on a loaded box, so
+# the former 60 s killed real adds. Stays well under the 15 min claim TTL: a claim must not expire
+# while its own checkout still runs.
+_WORKTREE_ADD_TIMEOUT = 300
+_PARALLEL_CHECKOUT = ("-c", "checkout.workers=8", "-c", "checkout.thresholdForParallelism=100")
 
 
 def _path_key(path: Path | str | None) -> str:
@@ -52,25 +63,46 @@ _ACTIVE_CHILDREN_SQL = (
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
-def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
-    """``git -C repo_root args``; never raises on a non-zero exit.
+def _run_in_own_group(
+    argv: list[str], *, timeout: float, input: Optional[str] = None, **popen_kwargs,
+) -> subprocess.CompletedProcess:
+    """Captured ``subprocess.run`` that kills the child's whole process group when it does not finish.
+
+    ``worktree add`` checks files out in child processes. ``subprocess.run`` kills only the parent
+    on a timeout, so they would keep writing into the tree being cleaned up.
+    """
+    from hermes_cli._subprocess_compat import kill_and_drain
+    if input is not None:
+        popen_kwargs["stdin"] = subprocess.PIPE
+    # detached-spawn: ok — awaited with a timeout that kills its group; an orphan only finishes one checkout
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        kill_and_drain(proc, 30)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
+def _git(
+    repo_root: Path, *args: str, timeout: float, own_group: bool = False, stdin_text: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    """``git -C repo_root args``; never raises on a non-zero exit. ``own_group``: a timeout kills
+    git's children too (:func:`_run_in_own_group`).
 
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
     """
     from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
+    argv = ["git", "-C", str(repo_root), *args]
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
-        return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+        return subprocess.CompletedProcess(argv, 1, "", FILTER_DISCOVERY_FAILED)
+    spawn = {"text": True, "encoding": "utf-8", "errors": "replace", "env": env}
+    spawn |= {"stdin": subprocess.DEVNULL} if stdin_text is None else {"input": stdin_text}
+    if own_group:
+        return _run_in_own_group(argv, timeout=timeout, **spawn)
+    return subprocess.run(argv, capture_output=True, timeout=timeout, check=False, **spawn)
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -668,6 +700,19 @@ def _is_linked_worktree_checkout(path: Path) -> bool:
     )
 
 
+def _is_half_made_worktree(path: Path) -> bool:
+    """True when *path* is a linked worktree whose ``git worktree add`` never finished.
+
+    Git locks the admin entry first and writes the index last, so "locked, no index" is a killed
+    checkout: ``git status`` there shows every file as a staged deletion. The lock text is not
+    matched (git may translate it), and a tree with an index may hold work, so it never counts.
+    """
+    if not (path / ".git").is_file():
+        return False  # git would answer for the enclosing repo, not for *path*
+    admin = _git_abs_path(path, "--git-dir")
+    return admin is not None and (admin / "locked").exists() and not (admin / "index").exists()
+
+
 def _nearest_existing_path(path: Path) -> Path:
     current = path
     while not current.exists() and current != current.parent:
@@ -713,25 +758,118 @@ def main_repo_root(path: Optional[str]) -> Optional[str]:
     return str(toplevel) if toplevel is not None else None
 
 
+def _has_entries(path: Path) -> bool:
+    """False for a missing path or an empty directory."""
+    return path.exists() and not (path.is_dir() and next(path.iterdir(), None) is None)
+
+
+def _fill_sparse_worktree(
+    repo_root: Path, target: Path, branch_name: str, excluded: list[str], deadline: float,
+) -> None:
+    """Check out everything but *excluded* in the empty, locked worktree *target*, then unlock it.
+
+    ``read-tree`` writes the index last, so until then a killed build is "locked, no index" and
+    :func:`_is_half_made_worktree` sees it. A failure removes the tree and raises: falling back to
+    a full checkout would hide it.
+    """
+    patterns = "".join(["/*\n", *(f"!/{entry}/\n" for entry in excluded)])
+    try:
+        for args, stdin_text in (
+            (("sparse-checkout", "set", "--no-cone", "--stdin"), patterns),
+            ((*_PARALLEL_CHECKOUT, "read-tree", "-m", "-u", "HEAD"), None),
+            (("worktree", "unlock", str(target)), None),
+        ):
+            # The unlock only removes a file: a checkout that just made the deadline is not thrown away.
+            timeout = 30 if "unlock" in args else max(deadline - time.monotonic(), 0)
+            result = _git(target, *args, timeout=timeout, own_group=True, stdin_text=stdin_text)
+            if result.returncode != 0:
+                stderr = (result.stderr or result.stdout or "").strip()
+                raise RuntimeError(
+                    f"sparse git worktree build failed for {target} on branch {branch_name} "
+                    f"(git {' '.join(args)}): {stderr}"
+                )
+    except Exception:
+        _cleanup_failed_worktree_add(str(repo_root), target, None)
+        raise
+
+
+def sparse_excluded_dirs(tree: Path) -> list[str]:
+    """Directories the sparse worktree *tree* leaves out (``[]`` for a full or missing tree).
+
+    Read from the tree's own patterns, not ``.worktreeexclude``: that file may have changed since,
+    and ``git sparse-checkout add /<dir>/`` brings a directory back by appending ``/<dir>/``.
+    """
+    if not (tree / ".git").is_file():
+        return []  # git would answer for the enclosing repo, not for *tree*
+    if _kb._git_out(tree, "config", "--type=bool", "core.sparseCheckout") != "true":
+        return []
+    admin = _git_abs_path(tree, "--git-dir")
+    if admin is None:
+        return []
+    excluded: dict[str, None] = {}
+    for line in (admin / "info" / "sparse-checkout").read_text(encoding="utf-8-sig").splitlines():
+        directory = line.removeprefix("!").strip("/")
+        if line.startswith("!/") and line.endswith("/") and "*" not in line:
+            excluded[directory] = None
+        elif line.startswith("/"):
+            excluded.pop(directory, None)
+    return list(excluded)
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
-    """Materialize ``target`` as a linked git worktree under ``repo_root``."""
+    """Materialize ``target`` as a linked git worktree under ``repo_root``.
+
+    A finished worktree is reused as it is; a half-made one is rebuilt. A failed add is cleaned up
+    before the error is raised, so the retry starts clean. The branch always stays: it may hold an
+    earlier run's commits, and the retry checks it out again.
+
+    A new branch leaves out the directories in ``<repo_root>/.worktreeexclude``. An existing branch
+    gets the full checkout: it may hold commits in one of them.
+    """
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
-    if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
-        return
+    managed = _path_key(target.parent.resolve(strict=False)) == _path_key((repo_root / ".worktrees").resolve(strict=False))
+    # Git answers for the enclosing repo in a plain directory, so one under ``.worktrees`` (say, the
+    # rest of a cleanup that could not finish) would pass as a checkout and put the worker on main's.
+    leftover = managed and not (target / ".git").exists()
+    if (
+        not leftover and target.exists()
+        and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common)
+    ):
+        if not _is_half_made_worktree(target):
+            return
+        _kb._log.warning("Rebuilding half-made worktree %s (its checkout never finished)", target)
+        _cleanup_failed_worktree_add(str(repo_root), target, None)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if _path_key(target.parent.resolve(strict=False)) == _path_key((repo_root / ".worktrees").resolve(strict=False)):
+    if managed:
         ensure_worktrees_excluded(repo_root)
+    excluded: list[str] = []
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
-        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
-    result = _git(repo_root, *args, timeout=60)
+        excluded = _worktreeexclude_entries(repo_root)
+        args = ["worktree", "add", *(["--no-checkout", "--lock"] if excluded else []),
+                "-b", branch_name, str(target), "HEAD"]
+    # Whatever is in ``target`` before the add belongs to someone else and must survive its failure.
+    was_free = not _has_entries(target)
+    deadline = time.monotonic() + _WORKTREE_ADD_TIMEOUT
+    try:
+        result = _git(repo_root, *_PARALLEL_CHECKOUT, *args, timeout=_WORKTREE_ADD_TIMEOUT, own_group=True)
+    except subprocess.TimeoutExpired:
+        if was_free:
+            _cleanup_failed_worktree_add(str(repo_root), target, None)
+        raise
     if result.returncode != 0:
+        # Nothing in ``target``: git refused before creating anything. Cleaning up then would unlock
+        # and prune an existing entry, e.g. a worktree locked because its disk is not mounted.
+        if was_free and _has_entries(target):
+            _cleanup_failed_worktree_add(str(repo_root), target, None)
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
+    if excluded:
+        _fill_sparse_worktree(repo_root, target, branch_name, excluded, deadline)
 
 
 def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
@@ -820,7 +958,10 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         )
     requested_resolved = requested.resolve(strict=False)
 
-    if requested.exists() and _is_linked_worktree_checkout(requested):
+    # Its git toplevel is itself, so a half-made tree must skip both branches below; the
+    # ``_ensure_git_worktree`` at the end rebuilds it in place.
+    half_made = _is_half_made_worktree(requested)
+    if not half_made and requested.exists() and _is_linked_worktree_checkout(requested):
         actual_branch = _git_current_branch(requested)
         if actual_branch == branch_name:
             return requested_resolved, actual_branch
@@ -839,7 +980,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
         return requested_resolved, actual_branch or branch_name
 
-    repo_root = _git_toplevel(requested)
+    repo_root = None if half_made else _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
         return _anchored_worktree(repo_root, task.id, branch_name)
 
