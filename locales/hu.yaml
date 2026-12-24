@@ -242,7 +242,8 @@ gateway:
     origin:
       header: "[kanban] Status update on work started from this chat."
       origin_all_done: "All {total} cards from this request are done."
-      origin_progress: "Progress: {done} of {total} cards from this request are done."
+      origin_settled: "Nothing else in this request can move right now: {done} of {total} cards are done."
+      finished_header: "Finished and not reported here yet:"
       finished_item: "- done: {title}{handoff}"
       left_header: "Still open:"
       left_item: "- {status}: {title}"
@@ -257,7 +258,7 @@ gateway:
       stall_running: "running {minutes} min, no update for {quiet} min{note}"
       stall_note: "; last note: {note}"
       held_note: "These updates have waited since {time} because the model provider was unavailable. Card states may have changed since: check the board before you write."
-      guidance: "This is an automatic status notification for work the user started in this chat, not a request to decompose it again. Write the user one or two plain lines in this thread, only what changed since your last message here: what finished, what is left, anything new they must do. A question you already asked here and they have not answered is still pending: do not repeat, rephrase or mention it. Bring it up again only if something new changes your recommendation or what a yes or no would do, and then say what is new. More of the same (it happened again, it is still open) is not new. A pending question with no decision card on the board gets one, silently: the card does the reminding, not this chat. No card ids, paths or model tiers. If nothing is left to say, reply [SILENT]."
+      guidance: "This is an automatic status notification for work the user started in this chat, not a request to decompose it again. First do what you can do yourself, such as clearing a block or queueing a follow-up. Then decide whether the user needs a message. The default is no message: reply exactly [SILENT]. Write only if at least one of these is true: (1) they must decide or do something new; (2) a result they asked for is ready to open, use or read and you have not told them yet, once per request; (3) something you told them turned out wrong and it changes what they would do. These are always [SILENT]: progress counts, a passed check of something already reported, a block you cleared or can clear, paused or waiting work, a decision they just made, housekeeping, queued follow-ups. If your message would say there is nothing for them to do and it brings no new result, reply [SILENT]. When you do write: one or two plain lines with only that decision, result or correction, not what else is running or left. A question you already asked here and they have not answered is still pending: do not repeat, rephrase or mention it. Bring it up again only if something new changes your recommendation or what a yes or no would do, and then say what is new. A pending question with no decision card on the board gets one, silently: the card does the reminding, not this chat. No card ids, paths or model tiers."
     ping:
       completed: "✔ {head} kész — {title}{handoff}"
       review_requested: "👀 {head} átnézésre kész — {title}{handoff}"

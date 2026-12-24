@@ -9,6 +9,8 @@ import asyncio
 import calendar
 import time
 
+import pytest
+
 from gateway.config import Platform
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
@@ -145,27 +147,30 @@ PITCH_1128 = [  # 28 Nov batch: five ground-verify cards and their QA cards.
 ]
 
 
-def test_replay_1203_merge_batch_gives_two_progress_wakes_then_all_done(tmp_path, monkeypatch):
+def test_replay_1203_merge_batch_wakes_once_when_all_done(tmp_path, monkeypatch):
     adapter, wakes, ids = _replay(tmp_path, monkeypatch, MERGE_1203)
-    assert wakes == ["2026-12-03 11:16:00", "2026-12-03 12:07:31", "2026-12-03 12:50:48"]
+    assert wakes == ["2026-12-03 12:50:48"], "a completion in a batch that can still move starts no turn"
     assert adapter.sent == [], "origin subscriptions never send the passive per-card ping"
-    progress, _, all_done = (ev.text for ev in adapter.handled)
-    assert "1 of 6" in progress and "Project merge handoff" in progress
-    assert "second line" not in progress, "only the first line of each handoff"
-    assert "Still open" in progress and "QA: tag-cleanup pass" in progress
-    assert "All 6 cards" in all_done and "Still open" not in all_done
-    assert "[SILENT]" in all_done
-    for text in (progress, all_done):
-        assert not any(tid in text for tid in ids.values()), "no card ids in the wake"
-        assert "only what changed" in text, "a wake reports news, not the whole state"
-        assert "still pending" in text, "an asked, unanswered question is not re-asked per wake"
+    text = adapter.handled[0].text
+    assert "All 6 cards" in text and "Still open" not in text
+    assert "Project merge handoff" in text and "QA: tag-cleanup pass handoff" in text
+    assert "second line" not in text, "only the first line of each handoff"
+    assert not any(tid in text for tid in ids.values()), "no card ids in the wake"
 
 
-def test_replay_1128_batch_gives_two_wakes(tmp_path, monkeypatch):
+def test_replay_1128_batch_wakes_once_when_all_done(tmp_path, monkeypatch):
     adapter, wakes, _ = _replay(tmp_path, monkeypatch, PITCH_1128)
-    assert len(wakes) == 2
-    assert wakes[-1] == "2026-11-28 16:35:11", "the last completion is the all-done wake"
+    assert wakes == ["2026-11-28 16:35:11"]
     assert adapter.sent == []
+
+
+def test_guidance_defaults_to_silence_in_every_catalog():
+    from agent.i18n import SUPPORTED_LANGUAGES, t
+    texts = {t("gateway.kanban.origin.guidance", lang=lang) for lang in SUPPORTED_LANGUAGES}
+    assert len(texts) == 1, "every catalog carries the same rule"
+    (guidance,) = texts
+    assert "The default is no message" in guidance and "[SILENT]" in guidance
+    assert "still pending" in guidance, "an asked, unanswered question is not re-asked per wake"
 
 
 def test_blocked_wakes_now_once_per_day_and_crashed_stays_silent(tmp_path, monkeypatch):
@@ -276,10 +281,10 @@ def test_batch_wake_records_origin_woken_for_the_cards_it_reports(tmp_path, monk
         done_id = conn.execute("SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'completed'",
                                (second,)).fetchone()["id"]
         assert _woken(conn, second)[-1] == {"reason": "all_done", "event_ids": [done_id], "batch": "msg-1"}
-        assert [w["reason"] for w in _woken(conn, first)] == ["progress", "all_done"]
+        assert [w["reason"] for w in _woken(conn, first)] == ["all_done"], "its own completion woke nobody"
     finally:
         conn.close()
-    assert len(adapter.handled) == 2
+    assert len(adapter.handled) == 1
 
 
 def test_refused_wake_writes_no_origin_woken_and_retries(tmp_path, monkeypatch):
@@ -316,3 +321,158 @@ def test_refused_batch_stall_wake_redelivers_every_absorbed_stall(tmp_path, monk
         assert all([w["reason"] for w in _woken(conn, tid)] == ["origin_stalled"] for tid in ids)
     finally:
         conn.close()
+
+
+# -- finished work of a batch that cannot reach all-done --
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    """``(conn, adapter, tick)`` on a fresh board; ``tick()`` returns the wake texts it caused."""
+    _board(tmp_path, monkeypatch)
+    adapter = RecordingAdapter()
+
+    def tick(via=adapter):
+        before = len(via.handled)
+        _tick(monkeypatch, via)
+        assert via.sent == [], "origin subscriptions never send the passive per-card ping"
+        return [ev.text for ev in via.handled[before:]]
+
+    conn = kbc.connect()
+    try:
+        yield conn, adapter, tick
+    finally:
+        conn.close()
+
+
+def _completed_id(conn, tid):
+    return conn.execute("SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'completed'",
+                        (tid,)).fetchone()["id"]
+
+
+def _status(conn, tid, status):
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+
+
+def _stall(conn, tid, at):
+    """The stall event the dispatcher tick wrote for a held ``ready`` card."""
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "origin_stalled", {"stall": "ready", "minutes": 30, "hold": "quota_hold"})
+    _stamp_last_event(conn, tid, at)
+
+
+def test_replay_1223_chat_window_waits_for_its_qa(board):
+    conn, _, tick = board
+    page = _origin_card(conn, "Cosum chat window", _utc("2026-12-23 17:30:49"))
+    qa = _origin_card(conn, "QA: chat window", _utc("2026-12-23 17:31:20"), parents=[page])
+    _complete(conn, page, _utc("2026-12-23 19:35:07"), summary="The new chat window is live")
+    assert tick() == [] and _woken(conn, page) == [], "its QA still runs: progress starts no turn"
+    _complete(conn, qa, _utc("2026-12-23 21:03:07"), summary="The chat window works")
+    (text,) = tick()
+    assert "All 2 cards" in text
+    assert "The new chat window is live" in text and "The chat window works" in text
+
+
+def test_replay_1223_stalled_qa_brings_the_finished_page_once(board):
+    conn, _, tick = board
+    page = _origin_card(conn, "Live Strila page", _utc("2026-12-23 17:59:04"))
+    qa = _origin_card(conn, "QA: live page", _utc("2026-12-23 17:59:09"), parents=[page])
+    _complete(conn, page, _utc("2026-12-23 18:49:55"), summary="The Strila page is live")
+    assert kb.get_task(conn, qa).status == "ready"
+    assert tick() == []
+
+    _stall(conn, qa, _utc("2026-12-23 19:20:08"))
+    (text,) = tick()
+    assert "Stalled: QA: live page" in text
+    assert "Finished and not reported here yet:\n- done: Live Strila page — The Strila page is live" in text
+    assert _woken(conn, page) == [{"reason": "finished", "event_ids": [_completed_id(conn, page)], "batch": "msg-1"}]
+
+    assert kb.block_task(conn, qa, reason="needs a login", kind="needs_input")
+    (text,) = tick()
+    assert "needs a login" in text
+    assert "Live Strila page" not in text, "a reported result is not listed again"
+
+
+def test_stalls_sharing_a_wake_list_the_finished_card_once(board):
+    conn, _, tick = board
+    done, first, second = (_origin_card(conn, title, int(time.time())) for title in ("Built", "Held A", "Held B"))
+    _complete(conn, done, int(time.time()))
+    for tid in (first, second):
+        _stall(conn, tid, int(time.time()))
+    (text,) = tick()
+    assert "Stalled: Held A" in text and "Stalled: Held B" in text
+    assert text.count("- done: Built") == 1
+
+
+@pytest.mark.parametrize("with_child", [False, True])
+def test_last_movable_card_done_beside_a_stuck_one_wakes_settled(board, with_child):
+    conn, _, tick = board
+    stuck, other = (_origin_card(conn, title, int(time.time())) for title in ("Card A", "Card B"))
+    if with_child:
+        _origin_card(conn, "Child of A", int(time.time()), parents=[stuck])
+    assert kb.block_task(conn, stuck, reason="needs a key", kind="needs_input")
+    (text,) = tick()
+    assert "needs a key" in text and "Finished and not reported" not in text
+
+    _complete(conn, other, int(time.time()), summary="B works")
+    refusing = RefusingAdapter()
+    assert len(tick(refusing)) == 1 and _woken(conn, other) == [], "a refused wake writes nothing"
+    (text,) = tick()
+    assert f"Nothing else in this request can move right now: 1 of {3 if with_child else 2} cards are done." in text
+    assert "- done: Card B — B works" in text
+    still_open = text.split("Still open:\n")[1]
+    assert "- blocked: Card A" in still_open and ("- todo: Child of A" in still_open) == with_child
+    assert _woken(conn, other) == [{"reason": "finished", "event_ids": [_completed_id(conn, other)], "batch": "msg-1"}]
+    assert tick() == []
+
+
+def test_repeat_block_inside_a_day_still_reports_new_results(board):
+    conn, _, tick = board
+    stuck, other = (_origin_card(conn, title, int(time.time())) for title in ("Card A", "Card B"))
+    assert kb.block_task(conn, stuck, reason="needs a key", kind="needs_input")
+    assert len(tick()) == 1
+    _status(conn, stuck, "running")
+    _complete(conn, other, int(time.time()))
+    assert tick() == [], "A runs again"
+    _status(conn, stuck, "blocked")
+    with kb.write_txn(conn):
+        kb._append_event(conn, stuck, "blocked", {"reason": "still no key"})
+    (text,) = tick()
+    assert "Nothing else in this request can move" in text and "- done: Card B" in text
+    assert "still no key" not in text, "the same card/kind is announced once per 24 h"
+
+
+@pytest.mark.parametrize("status", ["ready", "running", "review", "todo"])
+def test_batch_with_a_movable_card_does_not_settle(board, status):
+    conn, _, tick = board
+    outside = kb.create_task(conn, title="Outside the batch", assignee="worker")
+    _status(conn, outside, "running")
+    stuck, other = (_origin_card(conn, title, int(time.time())) for title in ("Card A", "Card B"))
+    movable = _origin_card(conn, "Card C", int(time.time()), parents=[outside] if status == "todo" else [])
+    _status(conn, movable, status)
+    assert kb.block_task(conn, stuck, reason="needs a key", kind="needs_input")
+    assert len(tick()) == 1
+    _complete(conn, other, int(time.time()))
+    assert kb.get_task(conn, movable).status == status
+    assert tick() == [] and _woken(conn, other) == []
+
+
+def test_todo_card_whose_parents_are_done_can_move(board):
+    conn, _, tick = board
+    parent = _origin_card(conn, "Parent", int(time.time()))
+    child = _origin_card(conn, "Child", int(time.time()), parents=[parent])
+    _complete(conn, parent, int(time.time()))
+    _status(conn, child, "todo")  # the moment before the dispatcher promotes it
+    assert tick() == [] and _woken(conn, parent) == []
+
+
+def test_dependency_cycle_ends_and_counts_as_movable(board):
+    conn, _, tick = board
+    done, one, two = (_origin_card(conn, title, int(time.time())) for title in ("Built", "One", "Two"))
+    with kb.write_txn(conn):
+        conn.executemany("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", [(one, two), (two, one)])
+    _complete(conn, done, int(time.time()))
+    for tid in (one, two):
+        _status(conn, tid, "todo")
+    assert tick() == []
