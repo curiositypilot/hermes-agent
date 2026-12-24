@@ -59,7 +59,8 @@ def test_zero_facts_says_not_stored_and_reads_the_retained_document(tmp_path, mo
 
     result = _retain(p, content="Strilka 0.7.8 passed QA and its signed APK was sent to MB")
 
-    assert result.startswith("Memory NOT stored:") and "## Now" in result
+    assert result.startswith("Memory NOT stored:")
+    assert "Kanban card" in result and "## Now" not in result
     doc_id = client.aretain_batch.call_args.kwargs["document_id"]
     assert str(uuid.UUID(doc_id)) == doc_id
     assert client.memory.list_memories.call_args.kwargs["document_id"] == doc_id
