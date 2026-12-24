@@ -99,12 +99,13 @@ def release_lsp_clients(wt_path: str) -> None:
         logger.debug("LSP release for worktree %s failed: %s", wt_path, e)
 
 
-def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str) -> None:
+def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: Optional[str]) -> None:
     """Sweep the leftovers of a failed/timed-out ``git worktree add`` (fail-soft).
 
     ``worktree add`` is not transactional: killed mid-checkout it leaves the partial dir, a
     LOCKED admin entry naming the *live* pid (immune to the pruner's dead-pid unlock) and
-    sometimes the branch, so any retry of the same name fails.
+    sometimes the branch, so any retry of the same name fails. ``branch_name=None`` keeps the
+    branch, for a caller whose branch may hold commits from an earlier run.
     """
     try:
         # Unlock first: `worktree remove --force` refuses a locked tree.
@@ -115,9 +116,10 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
         # `remove` needs the dir; `prune` drops the admin entry when it is already gone.
         _git_quiet(["worktree", "prune"], repo_root, timeout=15,
                    stdin=subprocess.DEVNULL, env=noninteractive_git_env())
-        # A ref update runs the repository's reference-transaction hook (core.hooksPath).
-        _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,
-                   stdin=subprocess.DEVNULL, env=noninteractive_git_env())
+        if branch_name is not None:
+            # A ref update runs the repository's reference-transaction hook (core.hooksPath).
+            _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,
+                       stdin=subprocess.DEVNULL, env=noninteractive_git_env())
     except Exception as e:
         logger.debug("cleanup after failed worktree add: %s", e)
 
