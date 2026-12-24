@@ -948,11 +948,12 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
         })
-        probe_cmd = [*forwarder_argv(), "probe", json.dumps(spec_holder)]
-        argv = [*plan.argv[:-1], *probe_cmd]  # swap the placeholder command for the probe
+        argv = [*plan.argv[:-1], *forwarder_argv(), "probe"]  # swap the placeholder command for the probe
+        # The spec goes over stdin: it names every shared scratch entry, and Linux caps one argument
+        # at 128 KiB (MAX_ARG_STRLEN), so a large scratch folder does not fit in argv.
         proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=600, pass_fds=plan.pass_fds, env=plan.outer_env,
-                              stdin=subprocess.DEVNULL, check=False)
+                              input=json.dumps(spec_holder), check=False)
     except SandboxUnavailable as exc:
         print(f"sandbox-selftest: FAIL — {exc}", file=out)
         return 1
@@ -983,10 +984,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["exec"] and len(args) > 1:
         return exec_forwarding(args[1:])
-    if args[:1] == ["probe"] and len(args) == 2:
-        print(json.dumps(_probe(json.loads(args[1]))))
+    if args == ["probe"]:
+        print(json.dumps(_probe(json.load(sys.stdin))))
         return 0
-    print("usage: python -m hermes_cli.kanban_sandbox exec BWRAP_ARGV... | probe SPEC_JSON", file=sys.stderr)
+    print("usage: python -m hermes_cli.kanban_sandbox exec BWRAP_ARGV... | probe < SPEC_JSON", file=sys.stderr)
     return 2
 
 

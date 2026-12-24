@@ -343,6 +343,30 @@ def test_build_sandbox_fails_closed_without_bwrap(tmp_path, monkeypatch):
                           hermes_root=host.root, home=host.home)
 
 
+@needs_bwrap
+def test_selftest_probes_a_scratch_folder_too_large_for_one_argument(bwrap_host_dir, monkeypatch):
+    """Every shared scratch name reaches the probe, however many there are: Linux caps a single
+    argv string at 128 KiB, which a busy host's scratch listing exceeds."""
+    import io
+    import json
+
+    host = _bwrap_fake_host(bwrap_host_dir)
+    scratch = host.root / "cache" / "scratch"
+    for i in range(1000):
+        (scratch / f"{i:04d}-{'x' * 200}").touch()
+    names = os.listdir(scratch)
+    assert len(json.dumps(names)) > 128 * 1024
+    monkeypatch.setattr(Path, "home", lambda: host.home)
+    for key, value in host.env.items():
+        monkeypatch.setenv(key, value)
+
+    out = io.StringIO()
+    kbs.run_selftest(hermes_root=host.root, as_json=True, stream=out)
+    rows = {r["check"]: r for r in json.loads(out.getvalue())["checks"]}
+    row = rows["shared scratch hides other sessions"]
+    assert row["ok"] and row["detail"] == f"{len(names)} hidden"
+
+
 @pytest.mark.platforms("posix")
 def test_worker_terminal_uv_finds_managed_uv_off_path(tmp_path, monkeypatch):
     """The selftest's uv check asks what a worker's terminal tool resolves (PATH + local.py's
