@@ -13,6 +13,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_sandbox as ks
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 
 TASK = "t_b87258ac"
@@ -150,3 +151,25 @@ def test_default_spawn_writes_marker_before_sandbox_prefix(monkeypatch, tmp_path
     assert "\n[kanban-worker-spawn] run=7263\n" in text
     assert text.index("[kanban-worker-spawn] run=7263") < text.index("[kanban-sandbox]")
     assert current_run_section(text) == "[kanban-sandbox] bwrap tenant=x\n"
+
+
+_SESSION = "Session: local-5c37e8bb6f27f3b932c3dcdae8f62edbf3151a7671cd9cb2b500741bf1fbca71\n\n"
+_LIMIT = (
+    "Anthropic rejected this request as malformed, so the model didn't answer. Start a clean session with /new "
+    "or switch models with /model; if it keeps happening, run `hermes doctor`.\n\nProvider said: HTTP 400: You have "
+    "reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.\n"
+)
+
+
+@pytest.mark.parametrize("note", [ks._exempt_note("hindsight-ops").decode(), "[kanban sandbox] bwrap argv: bwrap x\n"])
+def test_sandbox_note_is_not_worker_output(logs, note):
+    logs(_marker(15314) + _SESSION + "[kanban-worker-exit] rc=1\n" + _LIMIT)
+    plain = kbd._worker_final_output(TASK)
+    logs(_marker(15314) + note + _SESSION + "[kanban-worker-exit] rc=1\n" + _LIMIT)
+    assert kbd._worker_final_output(TASK) == plain
+    assert plain.startswith("Session: local-") and plain.endswith("00:00 UTC.")
+
+
+def test_worker_text_about_the_sandbox_is_kept(logs):
+    logs(_marker(1) + "blocked by the [kanban sandbox] exempt: rule\nkanban sandbox: no sudo\n")
+    assert kbd._worker_final_output(TASK) == "blocked by the [kanban sandbox] exempt: rule kanban sandbox: no sudo"
