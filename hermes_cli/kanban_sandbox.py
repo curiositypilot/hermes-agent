@@ -32,6 +32,8 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   through a memfd, so no filtered secret file ever lands on disk.
 - ``--clearenv`` plus an allow-list (POSIX basics, ``HERMES_*`` / ``TERMINAL_*`` minus secrets);
   no secret value is ever placed in argv.
+- The network is the host's own (no ``--unshare-net``). With ``kanban.egress.mode: audit`` the
+  worker's proxy variables point at a logging proxy outside the sandbox (:mod:`hermes_cli.kanban_egress`).
 
 The spawned PID is a tiny signal forwarder (``python -m hermes_cli.kanban_sandbox exec``): bwrap
 does not relay SIGTERM into the sandbox, so without it a reclaim/timeout SIGTERM would either
@@ -184,6 +186,24 @@ def _tenant_sandbox_mode(kanban_cfg: Optional[Mapping[str, Any]], tenant: Option
     return SANDBOX_BWRAP
 
 
+def resolve_egress_mode(kanban_cfg: Optional[Mapping[str, Any]]) -> str:
+    """``kanban.egress.mode``: ``off`` or ``audit``. An unknown value is logged and treated as off, like
+    ``kanban.sandbox``. ``enforce`` raises: running it as less than a block would be a false promise."""
+    from hermes_cli.kanban_egress import EGRESS_AUDIT, EGRESS_ENFORCE, EGRESS_OFF
+
+    section = (kanban_cfg or {}).get("egress")
+    raw = section.get("mode") if isinstance(section, Mapping) else section
+    mode = "" if raw is None or raw is False else str(raw).strip().lower()
+    if mode in _OFF_VALUES:
+        return EGRESS_OFF
+    if mode == EGRESS_ENFORCE:
+        raise SandboxUnavailable("kanban.egress.mode=enforce is not implemented yet; use off or audit")
+    if mode != EGRESS_AUDIT or not isinstance(section, Mapping):
+        logger.warning("kanban.egress=%r is not {mode: off|audit|enforce}; no network log", section)
+        return EGRESS_OFF
+    return EGRESS_AUDIT
+
+
 def tenant_rw_paths(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str]) -> list[str]:
     """The folders ``kanban.sandbox_rw_paths`` lists for ``tenant`` (unresolved), [] when none. A
     value that is not a tenant map raises: guessing would run the card with its folders read-only."""
@@ -268,6 +288,7 @@ class SandboxPlan:
     pass_fds: tuple[int, ...]
     scratch_dir: Path
     bwrap_argv: list[str] = field(default_factory=list)
+    warning: str = ""
 
     def close(self) -> None:
         """Close the memfds in this process once the child holds them."""
@@ -279,7 +300,8 @@ class SandboxPlan:
         self.pass_fds = ()
 
     def log_line(self) -> bytes:
-        return ("[kanban sandbox] bwrap argv: " + shlex.join(self.argv) + "\n").encode("utf-8", "replace")
+        line = "[kanban sandbox] bwrap argv: " + shlex.join(self.argv) + "\n" + self.warning
+        return line.encode("utf-8", "replace")
 
 
 def _git_common_dir(workspace: Path) -> Optional[Path]:
@@ -472,6 +494,7 @@ def build_sandbox(
     allow_control_socket: Optional[Path] = None,
     rw_paths: Iterable[str] = (),
     ssh_keys: Iterable[str] = (),
+    egress: Optional[Mapping[str, Any]] = None,
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
     when bwrap is not installed, ``rw_paths`` (the tenant's :func:`tenant_rw_paths`) lists a
@@ -483,6 +506,8 @@ def build_sandbox(
     gateway restart's fresh inode with it). Anywhere else (the ``gateway.sock.path`` pointer's
     temp-dir target) its PARENT dir is bound back after the ``/tmp`` and ``$XDG_RUNTIME_DIR``
     masks, so a restarted gateway's new socket inode shows through too.
+
+    ``egress`` (the card, run and project labels) turns the network log on for this worker.
     """
     bwrap = bwrap or shutil.which("bwrap")
     if not bwrap:
@@ -556,6 +581,7 @@ def build_sandbox(
             fds.append(fd)
             a += ["--perms", "0600", "--ro-bind-data", str(fd), str(env_path)]
         a += _ssh_key_binds(granted_keys, fds)  # after every mask: a later ~/.ssh tmpfs would hide them
+        launch, proxy_env, warning = _egress_launch(egress, worker_env, hermes_root, a, fds)
     except Exception:
         for fd in fds:
             os.close(fd)
@@ -563,19 +589,36 @@ def build_sandbox(
 
     a.append("--clearenv")
     inner_env = sandbox_env(worker_env, scratch)
-    for key in sorted(inner_env):
-        a += ["--setenv", key, inner_env[key]]
+    worker_vars = {**inner_env, **proxy_env}
+    for key in sorted(worker_vars):
+        a += ["--setenv", key, worker_vars[key]]
     if ws.is_dir():
         a += ["--chdir", str(ws)]
     bwrap_argv = [*a, *command]
 
-    argv = [*forwarder_argv(python), "exec", *bwrap_argv]
+    argv = [*forwarder_argv(python), *launch, *bwrap_argv]
     outer = {k: v for k, v in inner_env.items()}
     for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
         if worker_env.get(key):
             outer[key] = worker_env[key]
     return SandboxPlan(argv=argv, outer_env=outer, pass_fds=tuple(fds), scratch_dir=scratch,
-                       bwrap_argv=bwrap_argv)
+                       bwrap_argv=bwrap_argv, warning=warning)
+
+
+def _egress_launch(egress: Optional[Mapping[str, Any]], worker_env: Mapping[str, str], hermes_root: Path,
+                   binds: list[str], fds: list[int]) -> tuple[list[str], dict[str, str], str]:
+    """``(forwarder verb, extra worker env, warning)``. With the network log on, also hides the log from
+    the worker it is about (``binds``) and hands the listener on (``fds``)."""
+    if egress is None:
+        return ["exec"], {}, ""
+    from hermes_cli.kanban_egress import open_link
+
+    link, warning = open_link(egress, worker_env, hermes_root)
+    if link is None:
+        return ["exec"], {}, warning
+    fds.append(link.fd)
+    binds += ["--tmpfs", str(link.log_dir)]
+    return ["exec-egress", str(link.fd), link.spec], link.env, ""
 
 
 # ---------------------------------------------------------------------------
@@ -623,19 +666,23 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
         raise SandboxUnavailable(f"kanban.sandbox=bwrap but the card has no absolute workspace ({workspace!r})")
     env = {k: v for k, v in worker_env.items() if not k.startswith("HERMES_KANBAN_")}
     run = policy_kanban.get("run_id")
+    egress = None
+    if resolve_egress_mode(cfg) != SANDBOX_OFF:
+        egress = {"card": policy_kanban.get("task_id"), "run": run, "project": policy_kanban.get("tenant")}
     run_key = f"{policy_kanban.get('task_id') or 'task'}-r{run if run is not None else 'x'}"
     return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key,
                          assignee_home=profile_home, allow_control_socket=allow_control_socket,
                          rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant")),
-                         ssh_keys=card_ssh_keys(cfg, policy_kanban.get("task_id"))), b""
+                         ssh_keys=card_ssh_keys(cfg, policy_kanban.get("task_id")), egress=egress), b""
 
 
 def thin_client_preflight(task: Any) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing or a listed folder or SSH key is refused,
-    raise :class:`SandboxUnavailable` here, so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
+    sandbox applies to the task and ``bwrap`` is missing, a listed folder or SSH key is refused, or
+    ``kanban.egress.mode`` is ``enforce`` (not implemented), raise :class:`SandboxUnavailable` here,
+    so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
     the dispatcher writes to the card's worker log, as before the agent moved into the gateway.
     """
@@ -649,6 +696,7 @@ def thin_client_preflight(task: Any) -> bytes:
         return _exempt_note(exempt)
     if not shutil.which("bwrap"):
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
+    resolve_egress_mode(cfg)
     listed = tenant_rw_paths(cfg, task.tenant)
     if listed:
         from hermes_constants import get_default_hermes_root
@@ -677,6 +725,28 @@ def _process_group_members(pgid: int, exclude: set[int]) -> list[int]:
         except (OSError, IndexError, ValueError):
             continue
     return members
+
+
+def _load_egress() -> Any:
+    """:mod:`hermes_cli.kanban_egress` from the file next to this one: ``-P`` keeps the package off
+    ``sys.path``, and the worker's cwd must never supply it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("kanban_egress", Path(__file__).resolve().with_name("kanban_egress.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def exec_with_egress(fd: int, spec: str, argv: Sequence[str]) -> int:
+    """:func:`exec_forwarding` with the network log proxy up for exactly as long as the worker."""
+    guard = _load_egress().ProxyGuard(fd, spec)
+    try:
+        return exec_forwarding(argv)
+    finally:
+        guard.stop()
 
 
 def exec_forwarding(argv: Sequence[str]) -> int:
@@ -984,10 +1054,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["exec"] and len(args) > 1:
         return exec_forwarding(args[1:])
+    if args[:1] == ["exec-egress"] and len(args) > 3:
+        return exec_with_egress(int(args[1]), args[2], args[3:])
     if args == ["probe"]:
         print(json.dumps(_probe(json.load(sys.stdin))))
         return 0
-    print("usage: python -m hermes_cli.kanban_sandbox exec BWRAP_ARGV... | probe < SPEC_JSON", file=sys.stderr)
+    print("usage: python -m hermes_cli.kanban_sandbox exec BWRAP_ARGV... | "
+          "exec-egress LISTENER_FD EGRESS_JSON BWRAP_ARGV... | probe < SPEC_JSON", file=sys.stderr)
     return 2
 
 

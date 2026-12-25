@@ -100,6 +100,10 @@ KANBAN_DEFAULTS = {
         "sandbox_ssh_keys": {},
         # Cards with any of these skills run unsandboxed (exact name), e.g. hindsight-ops.
         "sandbox_exempt_skills": [],
+        # Network log of sandboxed workers (hermes_cli/kanban_egress.py), read at every spawn. "audit"
+        # logs host, port, bytes, card and time per connection and blocks nothing; "enforce" (an
+        # allow-list) is not implemented and refuses the spawn. Report: `hermes kanban egress-report`.
+        "egress": {"mode": "off"},
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",

@@ -1490,6 +1490,12 @@ def _cmd_sandbox_selftest(args: argparse.Namespace) -> int:
                         card=getattr(args, "card", None))
 
 
+def _cmd_egress_report(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_egress import run_report
+
+    return run_report(project=getattr(args, "tenant", None), as_json=bool(getattr(args, "json", False)))
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -1671,7 +1677,7 @@ _HANDLERS = {
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
-    "sandbox-selftest": _cmd_sandbox_selftest,
+    "sandbox-selftest": _cmd_sandbox_selftest, "egress-report": _cmd_egress_report,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
