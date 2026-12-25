@@ -8,6 +8,7 @@ import http.server
 import itertools
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -201,6 +202,37 @@ def test_dead_proxy_does_not_break_the_worker(tmp_path, server):
     assert done.stdout.splitlines() == [f"200 {SECRET}", "killed", f"200 {SECRET}", f"200 {SECRET}"]
     assert done.stderr.count("WARNING") == 1 and "proxy died" in done.stderr
     assert len(_records(tmp_path)) == 3
+
+
+def test_proxy_ends_with_a_sigkilled_forwarder(tmp_path):
+    link, _warning = kbe.open_link(LABELS, {}, tmp_path)
+    assert link is not None
+    # The worker prints the proxy's pid and exits its wait when the test closes stdin.
+    code = textwrap.dedent("""
+        import os, sys
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                cmd = open(f"/proc/{pid}/cmdline").read().split("\\0")
+                ppid = int(open(f"/proc/{pid}/stat").read().rpartition(")")[2].split()[1])
+            except OSError:
+                continue
+            if ppid == os.getppid() and "serve" in cmd:
+                print(pid, flush=True)
+        sys.stdin.read()
+    """)
+    forwarder = subprocess.Popen(
+        [*kbs.forwarder_argv(sys.executable), "exec-egress", str(link.fd), link.spec, sys.executable, "-c", code],
+        pass_fds=(link.fd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    os.close(link.fd)
+    assert forwarder.stdin is not None and forwarder.stdout is not None
+    with forwarder.stdin, forwarder.stdout:
+        proxy = os.pidfd_open(int(forwarder.stdout.readline()))
+        try:
+            forwarder.kill()
+            forwarder.wait(timeout=10)
+            assert select.select([proxy], [], [], 10)[0], "the proxy outlived its forwarder"
+        finally:
+            os.close(proxy)
 
 
 def test_unwritable_log_warns_once_and_traffic_flows(tmp_path, server):
