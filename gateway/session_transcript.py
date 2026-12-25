@@ -537,6 +537,12 @@ class SessionTranscriptMixin:
             logger.debug("transcript tail lookup failed for %s", session_id, exc_info=True)
             return None
 
+    def retire_wake_turn(self, session_id: str, **wake: Any) -> int:
+        """``SessionDB.retire_wake_turn`` on the route ``load_transcript`` reads (0 without a DB)."""
+        session_id = self._compression_tip_for_session_id(self._follow_reroutes(session_id))
+        db = self._db_for_session_id(session_id)
+        return db.retire_wake_turn(session_id, **wake) if db else 0
+
     def rewrite_transcript(
         self, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
         reject_active_turn_lease: bool = False) -> bool:

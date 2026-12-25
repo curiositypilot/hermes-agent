@@ -8,11 +8,20 @@ the failure, then every 30 min, at once after any successful turn on the route).
 after 24 h goes once to ``cron.failure_route``, so a failure that is no outage still becomes a card.
 That needs neither the entry's chat nor its profile: either may be gone, which is why it is stuck.
 
+A refusal by the model's safety filter is not an outage: the same text may be refused again. The next
+tick retries it once, reduced to card titles and states. A second refusal hands the cards back to the
+brief (their ``origin_woken`` rows become ``origin_unheard``) and tells ``cron.failure_route``; the chat
+sees neither. A held or handed-back wake also leaves the live history: held text is sent again later,
+and refused text could get later turns refused.
+
 State is one JSON value in the ``state_meta`` table of the gateway process's own home (a turn may run
 in another profile's scope). A wake counts as held only once that write landed: if it fails, the turn
 answers as it did before and the notifier rewinds, so nothing is lost silently.
 
-Entry: ``{source, parts, since, attempts, next_try, inflight, routed, last_error, dropped, diagnostic}``.
+Entry: ``{source, parts, since, attempts, next_try, inflight, routed, last_error, dropped, diagnostic}``,
+plus, only when they apply (older entries have none of them): ``refused`` (send the reduced text),
+``bare`` (digests of the parts that came without the origin header), ``dropped_wakes`` (digests of the
+parts counted in ``dropped``).
 """
 
 from __future__ import annotations
@@ -45,6 +54,9 @@ PROVIDER_FAILURE_REASONS = frozenset({
     "server_error", "timeout", "ssl_cert_verification", "model_not_found", "model_entitlement",
     "provider_policy_blocked", "format_error", "unknown",
 })
+REFUSAL_REASON = "content_policy_blocked"
+_REFUSED_ONCE = "The model's safety filter refused a chat update."
+_REFUSED_TWICE = "The model's safety filter refused a chat update twice; its cards went back to the brief."
 _FIFO_IDENTITY_PREFIX = '["kanban-wake",'
 # On a turn's result: this turn's wake bookkeeping is done ("held" = its reply must not be sent).
 _SETTLED = "_board_wake_settled"
@@ -77,11 +89,15 @@ def wake_turn_kwargs(event: Any) -> dict:
     return {"board_wake": event} if is_board_wake(event) else {}
 
 
-def provider_failure(result: Any) -> bool:
+def _failure_reason(result: Any) -> str:
     if not isinstance(result, dict) or not result.get("failed") or result.get("compression_exhausted"):
-        return False
+        return ""
     reason = result.get("failure_reason")
-    return str(getattr(reason, "value", reason) or "") in PROVIDER_FAILURE_REASONS
+    return str(getattr(reason, "value", reason) or "")
+
+
+def provider_failure(result: Any) -> bool:
+    return _failure_reason(result) in PROVIDER_FAILURE_REASONS
 
 
 def _digest(text: str) -> str:
@@ -97,15 +113,28 @@ def wake_part(text: str) -> str:
     return body[len(header):].strip().removesuffix(guidance.strip()).strip()
 
 
+def wake_digest(text: str) -> str:
+    """Identity of a wake in its ``origin_woken`` rows; the same for its text and its held part."""
+    return _digest(wake_part(text))
+
+
+def _reduced(part: str, bare: bool) -> str:
+    """*part* without handoffs and reasons (all after a line's first " — "): titles and states only."""
+    lines = part.splitlines()[:2] if bare else part.splitlines()
+    return "\n".join(line.split(" — ", 1)[0] for line in lines)
+
+
 def merged_text(entry: dict) -> str:
     from hermes_time import now
     current = now()
     since = datetime.fromtimestamp(entry["since"], tz=current.tzinfo)
     clock = since.strftime("%H:%M" if since.date() == current.date() else "%Y-%m-%d %H:%M")
     more = [t("gateway.kanban.origin.more", count=entry["dropped"])] if entry.get("dropped") else []
+    parts, note = entry["parts"], [t("gateway.kanban.origin.held_note", time=clock)]
+    if entry.get("refused"):  # the note blames an outage
+        parts, note = [_reduced(part, _digest(part) in entry.get("bare", ())) for part in parts], []
     return "\n\n".join([
-        t("gateway.kanban.origin.header"), *entry["parts"], *more,
-        t("gateway.kanban.origin.held_note", time=clock), t("gateway.kanban.origin.guidance")])
+        t("gateway.kanban.origin.header"), *parts, *more, *note, t("gateway.kanban.origin.guidance")])
 
 
 def _add_part(entry: dict, text: str, diagnostic: bool) -> None:
@@ -114,8 +143,10 @@ def _add_part(entry: dict, text: str, diagnostic: bool) -> None:
     if part in entry["parts"]:
         return
     entry["parts"].append(part)
+    if part == text.strip():
+        entry.setdefault("bare", []).append(_digest(part))
     while len(entry["parts"]) > MAX_PARTS:
-        entry["parts"].pop(0)
+        entry.setdefault("dropped_wakes", []).append(_digest(entry["parts"].pop(0)))
         entry["dropped"] = entry.get("dropped", 0) + 1
         if entry["inflight"] and entry["inflight"]["parts"]:
             entry["inflight"]["parts"] -= 1
@@ -172,8 +203,9 @@ class WakeHold:
             return True
         return await self._update(change)
 
-    async def hold(self, key: str, source: Any, text: str, error: str, *, diagnostic: bool = False) -> None:
-        """Keep a wake whose turn failed on the provider."""
+    async def hold(self, key: str, source: Any, text: str, error: str, *, diagnostic: bool = False,
+                   refused: bool = False) -> None:
+        """Keep a wake whose turn failed on the provider. *refused*: the next tick sends it reduced."""
         now = self.clock()
 
         def change(state: dict) -> bool:
@@ -186,9 +218,21 @@ class WakeHold:
                 entry["inflight"] = None  # our own retry: its parts are still in the entry
             else:
                 _add_part(entry, text, diagnostic)
+            if refused:
+                entry["refused"] = True
+                if not entry["inflight"]:  # else another wake's retry is still out: it books first
+                    entry["next_try"] = now
             return True
         await self._update(change)
         logger.warning("kanban wake held for %s after a provider failure: %s", key, error[:200])
+
+    async def refused_again(self, key: str, text: str) -> list[str]:
+        """Digests of the wakes in *text* when it is the reduced retry in flight, else none."""
+        entry = (await self.entries()).get(key) or {}
+        inflight = entry.get("inflight") or {}
+        if not inflight.get("reduced") or inflight["digest"] != _digest(text):
+            return []
+        return [_digest(part) for part in entry["parts"][:inflight["parts"]]] + entry.get("dropped_wakes", [])
 
     async def answered(self, key: str, text: Optional[str], *, ok: bool) -> None:
         """A turn on *key* got its reply out. *text*: the wake's text, None for any other turn."""
@@ -207,6 +251,8 @@ class WakeHold:
                     del state[key]
                     return True
                 entry.update(inflight=None, dropped=0, since=now, attempts=0, routed=False, next_try=now)
+                entry.pop("refused", None)
+                entry.pop("dropped_wakes", None)
                 return True
             if not ok or inflight:
                 return False
@@ -225,6 +271,8 @@ class WakeHold:
                 return None
             text = merged_text(entry)
             entry["inflight"] = {"digest": _digest(text), "parts": len(entry["parts"])}
+            if entry.get("refused"):
+                entry["inflight"]["reduced"] = True
             entry["next_try"] = now + RETRY_SECONDS
             return text, bool(entry.get("diagnostic"))
         return await self._update(change)
@@ -270,35 +318,47 @@ def wake_hold(runner: Any) -> WakeHold:
 
 # -- turn side --
 
-async def settle_turn(runner: Any, event: Any, source: Any, result: Any) -> bool:
-    """Book one finished turn; True when it was a board wake that is now held, so nothing is sent.
+async def settle_turn(runner: Any, event: Any, source: Any, result: Any, session_id: str = "") -> bool:
+    """Book one finished turn; True when it was a board wake that is now held or handed back, so
+    nothing is sent. *session_id*: the turn's rows are written, take them out of the live history.
 
     Called for the turn that opened a chain and for every queued follow-up. A result carrying
     ``queued_terminal_inbound_id`` belongs to a later queued message, whose own call booked it."""
     if not isinstance(result, dict) or "queued_terminal_inbound_id" in result:
         return False
-    if _SETTLED in result:
-        return result[_SETTLED] == "held"
-    held = False
+    if _SETTLED not in result:
+        result[_SETTLED] = "held" if await _book_turn(runner, event, source, result) else "done"
+    held = result[_SETTLED] == "held"
+    if held and session_id and await _retire_turn(runner, event, source, session_id, result):
+        # A message queued behind the wake runs on these messages.
+        result["messages"] = _before_wake(result.get("messages") or [], event.text)
+    return held
+
+
+async def _book_turn(runner: Any, event: Any, source: Any, result: dict) -> bool:
     wake = is_board_wake(event)
-    if wake and provider_failure(result):
-        held = await _hold_event(runner, event, source, result.get("error") or result.get("final_response"))
-    elif not result.get("interrupted"):
+    refused = _failure_reason(result) == REFUSAL_REASON
+    if wake and (refused or provider_failure(result)):
+        return await _hold_event(
+            runner, event, source, result.get("error") or result.get("final_response"), refused=refused)
+    if not result.get("interrupted"):
         try:
             await wake_hold(runner).answered(
                 runner._session_key_for_source(source), event.text if wake else None, ok=not result.get("failed"))
         except Exception:
             logger.warning("kanban wake hold: could not book a finished turn", exc_info=True)
-    result[_SETTLED] = "held" if held else "done"
-    return held
+    return False
 
 
-async def hold_exception(runner: Any, event: Any, source: Any, exc: BaseException) -> bool:
+async def hold_exception(runner: Any, event: Any, source: Any, exc: BaseException, session_id: str = "") -> bool:
     """``settle_turn`` for a turn that raised. Only errors carrying an HTTP status are the provider's."""
     if (getattr(exc, "status_code", None) is None or getattr(exc, "_from_queued_turn", False)
             or not is_board_wake(event)):
         return False
-    return await _hold_event(runner, event, source, exc)
+    held = await _hold_event(runner, event, source, exc)
+    if held and session_id:
+        await _retire_turn(runner, event, source, session_id)
+    return held
 
 
 async def hold_queued_exception(runner: Any, event: Any, source: Any, exc: BaseException) -> bool:
@@ -310,29 +370,104 @@ async def hold_queued_exception(runner: Any, event: Any, source: Any, exc: BaseE
     return False
 
 
-async def end_chain(runner: Any, session_id: str, result: Any, notice: str) -> Any:
-    """A queued wake was held: close its transcript row, so no later turn answers it, and hand back the
-    turn before it. That turn's reply went out before the wake ran; a failed one is otherwise re-sent."""
+async def end_chain(runner: Any, session_id: str, result: Any, notice: str, event: Any, source: Any,
+                    wake_result: Any = None) -> Any:
+    """A queued wake (*event*, *wake_result*) was held: close its transcript row, so no later turn
+    answers it, take it out of the live history, and hand back the turn before it. That turn's reply
+    went out before the wake ran; a failed one is otherwise re-sent."""
     try:
         await runner._hmwa_close_failed_turn(session_id, notice)
     except Exception:
         logger.warning("kanban wake hold: could not close the held wake's transcript", exc_info=True)
+    await _retire_turn(runner, event, source, session_id, wake_result)
     if isinstance(result, dict) and result.get("already_sent"):
         result["queued_reply_delivered"] = True
     return result
 
 
-async def _hold_event(runner: Any, event: Any, source: Any, error: Any) -> bool:
+def _before_wake(messages: list, text: str) -> list:
+    """*messages* up to the last user message that carries the wake *text*."""
+    for i in range(len(messages) - 1, -1, -1):
+        content = messages[i].get("content")
+        if messages[i].get("role") == "user" and isinstance(content, str) and text.strip() in content:
+            return messages[:i]
+    return messages
+
+
+async def _retire_turn(runner: Any, event: Any, source: Any, session_id: str, result: Any = None) -> bool:
+    """Take a held or refused wake's rows out of the live history (kept, inactive). True: some went."""
+    try:
+        retired = await runner.async_session_store.retire_wake_turn(
+            session_id, platform_message_id=str(event.message_id or ""), text=event.text,
+            refused=_failure_reason(result) == REFUSAL_REASON)
+        if retired:
+            # The cached agent still has them in memory; a queued message may still hold its turn slot.
+            runner._evict_cached_agent(runner._session_key_for_source(source), release_after_turn=True)
+        return bool(retired)
+    except Exception:
+        logger.warning("kanban wake hold: could not take a failed wake out of the history", exc_info=True)
+        return False
+
+
+async def _hold_event(runner: Any, event: Any, source: Any, error: Any, *, refused: bool = False) -> bool:
     from gateway.run import _redact_gateway_user_facing_secrets
     try:
-        await wake_hold(runner).hold(
-            runner._session_key_for_source(source), source, event.text,
+        hold, key = wake_hold(runner), runner._session_key_for_source(source)
+        if refused:
+            error = _REFUSED_ONCE  # stored and maybe routed after 24 h: never the provider's text
+            if wakes := await hold.refused_again(key, event.text):
+                await _hand_back(hold, key, event.text, wakes)
+                return True
+        await hold.hold(
+            key, source, event.text,
             _redact_gateway_user_facing_secrets(str(error or "unknown provider error"))[:500],
-            diagnostic=(event.metadata or {}).get("notification_category") == "diagnostic")
+            diagnostic=(event.metadata or {}).get("notification_category") == "diagnostic", refused=refused)
         return True
     except Exception:
         logger.warning("kanban wake hold: could not store a failed wake; its error is sent", exc_info=True)
         return False
+
+
+def _retract_wakes(digests: list[str]) -> None:
+    """Sync (runs in to_thread): ``retract_origin_woken`` on every board, as an entry does not record
+    which board its wakes came from."""
+    from gateway.kanban_watchers_common import _board_slugs
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_connect as _kbc
+    from hermes_cli import kanban_db_notify as _kbn
+    with _kb.pin_first_board_resolution():
+        for slug in _board_slugs(_kb):
+            try:
+                conn = _kbc.connect(board=slug)
+                try:
+                    _kbn.retract_origin_woken(conn, digests)
+                finally:
+                    conn.close()
+            except Exception:
+                logger.warning("kanban wake hold: could not hand cards of board %s back", slug, exc_info=True)
+
+
+async def _hand_back(hold: WakeHold, key: str, text: str, wakes: list[str]) -> None:
+    """The reduced retry was refused too: its cards count as untold again and the entry lets them go.
+    The rows change first: a crash in between repeats the retry instead of losing the cards."""
+    from gateway.kanban_watchers_common import _to_thread_process_service
+    logger.warning("kanban wake for %s refused twice; its cards go back to the brief", key)
+    try:
+        await _to_thread_process_service(_retract_wakes, wakes)
+    except Exception:
+        logger.warning("kanban wake hold: could not hand the cards of %s back", key, exc_info=True)
+    try:
+        await hold.answered(key, text, ok=False)
+    except Exception:
+        logger.warning("kanban wake hold: could not drop the refused wake of %s; it is retried", key, exc_info=True)
+        return
+    try:
+        routed = await _route_failure(_REFUSED_TWICE)
+    except Exception:
+        logger.warning("kanban wake hold: the failure route broke on the refused wake of %s", key, exc_info=True)
+        return
+    if routed is None:
+        logger.warning("kanban wake hold: no failure route took the refused wake of %s", key)
 
 
 # -- notifier side --
@@ -391,17 +526,22 @@ async def _retry_entry(runner: Any, hold: WakeHold, key: str, entry: dict) -> No
 
 
 async def _escalate(hold: WakeHold, key: str, entry: dict) -> None:
-    """Hand a stuck entry to the failure router of the gateway's own home, where the entry is stored."""
+    """Report an entry that has been stuck for 24 h, once."""
+    if not await hold.claim_escalation(key):
+        return
+    text = entry.get("last_error") or "unknown provider error"
+    if await _route_failure(text) is None:
+        logger.warning("kanban wake hold: updates for %s held for 24 h and no failure route took them: %s",
+                       key, text)
+
+
+async def _route_failure(text: str) -> Any:
+    """Hand *text* to the failure router of the gateway's own home, where the entries are stored."""
     from cron import failure_route
     from gateway.run import _async_profile_runtime_scope
     from gateway.warning_notifications import effective_user_config
     from hermes_constants import get_process_hermes_home
     payload = {"source": "gateway", "job_id": "kanban-wake", "job_name": "Kanban chat updates",
-               "text": entry.get("last_error") or "unknown provider error"}
+               "text": text}
     async with _async_profile_runtime_scope(get_process_hermes_home()):
-        if not await hold.claim_escalation(key):
-            return
-        routed = await asyncio.to_thread(failure_route.route_event, payload, effective_user_config())
-    if routed is None:
-        logger.warning("kanban wake hold: updates for %s held for 24 h and no failure route took them: %s",
-                       key, payload["text"])
+        return await asyncio.to_thread(failure_route.route_event, payload, effective_user_config())

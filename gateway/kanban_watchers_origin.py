@@ -19,9 +19,11 @@ batch of events earns a wake of the origin session:
     of the same pause (same cause and lift time) adds no line; a moved lift time is a new pause.
 
 After every accepted wake each card it covered gets an ``origin_woken`` event
-``{"reason": <fail kind>|"all_done"|"finished", "event_ids": [...], "batch": <origin_batch>}``,
-so other readers (the orchestrator brief) can skip what the chat already heard. A finished card is
-unreported while no such row holds the id of its latest ``completed`` event.
+``{"reason": <fail kind>|"all_done"|"finished", "event_ids": [...], "batch": <origin_batch>,
+"wake": <digest of the wake text>}``, so other readers (the orchestrator brief) can skip what the chat
+already heard. A finished card is unreported while no such row holds the id of its latest ``completed``
+event. A wake the model refused twice was never heard: ``gateway/kanban_wake_hold.py`` turns its rows
+into ``origin_unheard``.
 
 Decisions use the triggering event's timestamp, so a gateway catching up after downtime decides
 exactly as it would have live. Wake times are written to the subscriptions' delivery metadata
@@ -132,6 +134,13 @@ def _stall_reason(payload: dict) -> str:
                 hold=t("gateway.kanban.origin.stall_hold", hold=hold) if hold else "")
     retry_at = payload.get("retry_at")
     return waiting + t("gateway.kanban.origin.stall_lifts", time=_clock(retry_at)) if retry_at else waiting
+
+
+def _gave_up_reason(payload: dict) -> str:
+    """How often the card failed. Never ``payload["error"]``: that is the worker's last output, and a
+    quoted provider refusal can get the wake itself refused."""
+    failures = _int(payload.get("failures"))
+    return t("gateway.kanban.ping.failed_n_times", count=failures) if failures else ""
 
 
 def _clock(at: int) -> str:
@@ -315,7 +324,8 @@ class OriginPlanner:
             if episode and episode in _announced_episodes(meta):
                 continue  # the batch heard about this pause on an earlier tick
             reason = (_stall_reason(payload) if ev.kind == "origin_stalled"
-                      else _first_line(payload.get("reason") or payload.get("error") or "", 300))
+                      else _gave_up_reason(payload) if ev.kind == "gave_up"
+                      else _first_line(payload.get("reason") or "", 300))
             lines.append(t(f"gateway.kanban.origin.fail_{ev.kind}", title=title,
                            reason=reason or t("gateway.kanban.origin.no_reason")))
             kinds.add(ev.kind)

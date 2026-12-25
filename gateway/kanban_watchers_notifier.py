@@ -913,6 +913,9 @@ class _KanbanNotification:
         for ref, patch in plan.records:
             await _to_thread_process_service(partial(
                 self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))
+        from gateway.kanban_wake_hold import wake_digest
+        wake = wake_digest(plan.text)
         for ref, payload in plan.covered.values():
             await _to_thread_process_service(partial(
-                self.runner._kanban_sub_op, self.board_slug, "record_origin_woken", ref, payload=payload))
+                self.runner._kanban_sub_op, self.board_slug, "record_origin_woken", ref,
+                payload={**payload, "wake": wake}))

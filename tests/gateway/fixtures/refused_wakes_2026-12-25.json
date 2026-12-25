@@ -1,0 +1,61 @@
+{
+ "note": "Structure, times and results from state.db rows 1122494, 1123037, 1123274; titles and summaries are neutral stand-ins.",
+ "turns": [
+  {
+   "at": "2026-12-25T21:09:35Z",
+   "failure_reason": "billing",
+   "gave_up": {
+    "title": "Card C",
+    "error": "pid 1 exited with code 1 [owner admission settled failed] Worker's last output: \"⚠️ Anthropic's safety filter refused this request, so the model didn't answer. Provider said: Cyber safeguards flagged this message.",
+    "failures": 2
+   },
+   "done": [
+    [
+     "Card A",
+     "Did: summary A"
+    ],
+    [
+     "Card B",
+     "Did: summary B"
+    ]
+   ]
+  },
+  {
+   "at": "2026-12-25T21:24:49Z",
+   "failure_reason": "content_policy_blocked",
+   "retry_of": 0
+  },
+  {
+   "at": "2026-12-25T21:29:51Z",
+   "failure_reason": "content_policy_blocked",
+   "done": [
+    [
+     "Card D",
+     "Did: summary D"
+    ],
+    [
+     "Card E",
+     "Did: summary E"
+    ],
+    [
+     "Card F",
+     "Did: summary F"
+    ],
+    [
+     "Card G",
+     "Did: summary G"
+    ]
+   ],
+   "left": [
+    [
+     "blocked",
+     "Card C"
+    ],
+    [
+     "todo",
+     "Card H"
+    ]
+   ]
+  }
+ ]
+}

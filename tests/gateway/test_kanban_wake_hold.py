@@ -467,3 +467,264 @@ async def test_turn_is_told_it_is_a_board_wake_and_shows_no_status(rig, monkeypa
         monkeypatch.setattr(run_turn_progress, "local_viewer_turn", lambda _: False)
         owner._status_callback_sync(me, "lifecycle", "Switching to the fallback model")
         assert me._schedule.call_count == shown
+
+
+# -- refusals by the model's safety filter --
+
+REFUSALS = json.loads((Path(__file__).parent / "fixtures" / "refused_wakes_2026-12-25.json").read_text())["turns"]
+REFUSAL = "Provider said: Cyber safeguards flagged this message."
+CLOSED = {"display_kind": "failed_turn"}
+
+
+def refusal(**extra):
+    return failure("content_policy_blocked", error=REFUSAL, final_response=REFUSAL, **extra)
+
+
+def recorded_wake(turn):
+    """The wake text of one recorded turn, still quoting the worker's error as the old planner did."""
+    o = "gateway.kanban.origin."
+    lines = [t(o + "fail_gave_up", title=turn["gave_up"]["title"], reason=turn["gave_up"]["error"])] \
+        if "gave_up" in turn else []
+    lines += [t(o + "finished_item", title=title, handoff=f" — {summary}") for title, summary in turn["done"]]
+    lines += [t(o + "left_item", status=status, title=title) for status, title in turn.get("left", ())]
+    return origin_text("\n".join(lines))
+
+
+@pytest.fixture
+def routed(monkeypatch):
+    from cron import failure_route
+    route = MagicMock(return_value={"card": "t_1"})
+    monkeypatch.setattr(failure_route, "route_event", route)
+    return route
+
+
+@pytest.fixture
+def woken(tmp_path, monkeypatch):
+    """``woken(text)``: a card the wake *text* covered; returns a reader of its event kinds."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
+    kb.init_db()
+    conn = kbc.connect()
+
+    def cover(text):
+        tid = kb.create_task(conn, title="Card", assignee="worker")
+        kbn.record_origin_woken(conn, task_id=tid, platform="telegram", chat_id="-100",
+                                payload={"reason": "finished", "event_ids": [1], "wake": kwh.wake_digest(text)})
+        return lambda: [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? AND kind LIKE 'origin_%'", (tid,))]
+    yield cover
+    conn.close()
+
+
+@pytest.fixture
+def history(rig, tmp_path):
+    """A real transcript behind the rig; ``history()`` lists ``(role, active, text)`` of thread 671."""
+    from gateway.session import SessionStore
+    from hermes_state import SessionDB
+    db = SessionDB(db_path=tmp_path / "history.db")
+    db.create_session("s671", source="telegram")
+    real = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
+    if real._db is not None:
+        real._db.close()
+    real._db = db
+    for name in ("append_to_transcript", "has_platform_message_id", "transcript_tail_role", "retire_wake_turn"):
+        setattr(rig.runner.session_store, name, getattr(real, name))
+
+    def rows():
+        return [(r["role"], r["active"], r["content"]) for r in db._read_all(
+            "SELECT role, active, content FROM messages WHERE role != 'session_meta' ORDER BY id", ())]
+    rows.db = db
+    yield rows
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_refused_wakes_replay_sends_nothing_and_hands_the_cards_back(rig, routed, woken):
+    first, _, third = REFUSALS
+    texts = [recorded_wake(first), recorded_wake(third)]
+    kinds = [woken(text) for text in texts]
+    at = [datetime.fromisoformat(turn["at"]).timestamp() for turn in REFUSALS]
+
+    rig.clock.now, rig.result = at[0], failure(first["failure_reason"])
+    await rig.wake(texts[0])
+    rig.clock.now, rig.result = max(at[1], at[0] + 15 * 60), refusal()
+    await rig.tick()
+    assert len(rig.turns) == 2 and rig.sent == []
+    await rig.tick()
+    rig.clock.now = at[2]
+    await rig.wake(texts[1])
+    await rig.tick()
+    for _ in range(40):
+        rig.clock.now += 60
+        await rig.tick()
+
+    assert rig.sent == []
+    assert len(rig.turns) == 5, "one held turn, then a full and a reduced try for each refused wake"
+    for reduced, title in ((rig.turns[2]["message"], "Card C"), (rig.turns[4]["message"], "Card G")):
+        assert title in reduced
+        assert "Provider said" not in reduced and "summary" not in reduced
+        assert t("gateway.kanban.origin.held_note", time="@").split("@")[0] not in reduced
+    assert [kind() for kind in kinds] == [["origin_unheard"], ["origin_unheard"]]
+    assert await rig.hold.entries() == {}
+    assert routed.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["wake", "fifo_wake"])
+async def test_answered_reduced_retry_reaches_the_chat(rig, routed, woken, path):
+    text = origin_text("- done: Card A — private words")
+    kinds = woken(text)
+    rig.result = refusal()
+    await getattr(rig, path)(text)
+    rig.result = success()
+    await rig.tick()
+    assert "- done: Card A" in rig.turns[-1]["message"] and "private words" not in rig.turns[-1]["message"]
+    assert [reply for _, reply in rig.sent] == ["answer"]
+    assert await rig.entry() is None and kinds() == ["origin_woken"]
+    routed.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [None, "retract", "route"])
+async def test_second_refusal_routes_once_and_keeps_later_parts(rig, routed, woken, monkeypatch, broken):
+    from hermes_cli import kanban_db_notify as kbn
+    if broken == "retract":
+        monkeypatch.setattr(kbn, "retract_origin_woken", MagicMock(side_effect=OSError("disk full")))
+    if broken == "route":
+        routed.side_effect = OSError("no router")
+    refused, late = origin_text("- done: Card A — a"), origin_text("- done: Card B — b")
+    kinds, late_kinds = woken(refused), woken(late)
+    rig.result = refusal()
+    await rig.wake(refused)
+
+    async def late_wake_arrives():
+        await rig.hold.absorb(build_session_key(source_for()), late)
+    run = rig.runner._run_agent
+
+    async def run_agent(**kw):
+        await late_wake_arrives()
+        return await run(**kw)
+    rig.runner._run_agent = run_agent
+    await rig.tick()
+    rig.runner._run_agent = run
+
+    assert rig.sent == []
+    assert kinds() == (["origin_woken"] if broken == "retract" else ["origin_unheard"])
+    assert late_kinds() == ["origin_woken"]
+    routed.assert_called_once()
+    assert routed.call_args.args[0]["text"] == kwh._REFUSED_TWICE
+    entry = await rig.entry()
+    assert entry["parts"] == ["- done: Card B — b"] and "refused" not in entry
+    rig.result = success()
+    await rig.tick()
+    assert "- done: Card B — b" in rig.turns[-1]["message"], "the later part is sent in full"
+
+
+@pytest.mark.asyncio
+async def test_outage_during_the_reduced_retry_stays_reduced(rig, routed):
+    rig.result = refusal()
+    await rig.wake("Task t_x done.\nTitle: Card A — words\nResult: private words")
+    rig.result = failure()
+    await rig.tick()
+    await rig.tick()
+    assert len(rig.turns) == 2 and rig.sent == []
+    rig.clock.now += 30 * 60
+    rig.result = success()
+    await rig.tick()
+    for kw in rig.turns[1:]:
+        assert "Title: Card A" in kw["message"] and "words" not in kw["message"]
+    assert [reply for _, reply in rig.sent] == ["answer"]
+
+
+@pytest.mark.asyncio
+async def test_entry_stored_before_refusals_were_handled_still_works(rig, routed):
+    kwh._write_state({build_session_key(source_for()): {
+        "source": source_for().to_dict(), "parts": ["- done: Card A — a"], "since": rig.clock.now, "attempts": 1,
+        "next_try": rig.clock.now, "inflight": None, "routed": False, "last_error": "x", "dropped": 1,
+        "diagnostic": False}})
+    rig.result = refusal()
+    await rig.tick()
+    await rig.tick()
+    assert "Card A — a" in rig.turns[0]["message"] and "Card A — a" not in rig.turns[1]["message"]
+    assert rig.sent == [] and await rig.hold.entries() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_user_message_still_gets_its_reply(rig, history):
+    rig.result = refusal(agent_persisted=False)
+    await rig.user()
+    assert len(rig.sent) == 1 and await rig.entry() is None
+    assert [active for _, active, _ in history()] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_user_message_queued_behind_a_refused_wake_runs_without_its_text(rig, history):
+    wake, user = wake_event(origin_text("one")), MessageEvent(text="hi", source=source_for(), message_id="9")
+    history.db.append_message("s671", "user", wake.text, display_kind="internal_notification")
+    rig.result = success("for the user")
+    before = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "reply"}]
+    result = await queued(rig, wake, user)(refusal(messages=[*before, {"role": "user", "content": wake.text}]))
+    rig.runner._run_agent_deliver_first_response.assert_not_awaited()
+    assert result["final_response"] == "for the user"
+    assert rig.turns[-1]["history"] == before
+    assert history() == [("user", 0, wake.text)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["wake", "fifo_wake"])
+@pytest.mark.parametrize("outcome", [failure, refusal])
+async def test_a_held_wake_leaves_the_live_history(rig, history, path, outcome):
+    rig.result = failure(agent_persisted=False)
+    await rig.user("question")
+    evict = rig.runner._evict_cached_agent = MagicMock()
+    rig.result = outcome(agent_persisted=False)
+    await getattr(rig, path)(origin_text("card gave up"))
+    rows = history()
+    assert [(role, active) for role, active, _ in rows] == [
+        ("user", 1), ("assistant", 1), ("user", 0), ("assistant", 0)]
+    assert "question" in rows[0][2] and "card gave up" in rows[2][2]
+    live = history.db._read_all("SELECT id FROM messages WHERE active = 1", ())  # session_meta rows count too
+    assert history.db.get_session("s671")["message_count"] == len(live)
+    evict.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised", [False, True])
+async def test_a_wake_held_behind_a_user_turn_leaves_the_live_history(rig, history, raised):
+    pending = wake_event(origin_text("one"))
+    history.db.append_message("s671", "user", "question")
+    history.db.append_message("s671", "assistant", "for the user")
+    history.db.append_message("s671", "user", pending.text, display_kind="internal_notification")
+    rig.result = type("E", (Exception,), {"status_code": 402})("402") if raised else refusal()
+    run = queued(rig, None, pending)
+    rig.runner._hmwa_close_failed_turn = AsyncMock(
+        side_effect=lambda sid, notice: history.db.append_message(sid, "assistant", notice, **CLOSED))
+    await run({**success("for the user"), "already_sent": True})
+    assert [active for _, active, _ in history()] == [1, 1, 0, 0]
+
+
+def test_what_a_failed_wake_takes_out_of_the_history(history):
+    """An outage keeps a turn that did something; a refusal takes the whole turn and older failed wakes."""
+    db, old, new = history.db, '["kanban-wake","k","1"]', '["kanban-wake","k","2"]'
+
+    def add(role, text, **extra):
+        db.append_message("s671", role, text, **extra)
+    add("user", "old wake", platform_message_id=old)
+    add("assistant", "failed", **CLOSED)
+    add("user", "answered wake", platform_message_id='["kanban-wake","k","0"]')
+    add("assistant", "answer")
+    add("user", "failed question", platform_message_id="9")
+    add("assistant", "failed", **CLOSED)
+    add("user", "new wake", platform_message_id=new)
+    add("assistant", "looking")
+    add("tool", "refused card text", tool_name="terminal", tool_call_id="c1")
+    add("assistant", "failed", **CLOSED)
+    add("user", "next question")
+    wake = {"platform_message_id": new, "text": "new wake"}
+    assert db.retire_wake_turn("s671", **wake, refused=False) == 0
+    assert db.retire_wake_turn("s671", **wake, refused=True) == 6
+    assert [text for _, active, text in history() if active] == [
+        "answered wake", "answer", "failed question", "failed", "next question"]
+    assert db.retire_wake_turn("s671", **wake, refused=True) == 0

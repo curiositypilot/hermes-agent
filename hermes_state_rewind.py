@@ -6,6 +6,7 @@ summary + live human ask in one row) keeps its hidden handoff scaffold as the ne
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Dict, List, Optional
 
 _HISTORY_CHANGED = "session history changed before the rewind could be persisted"
@@ -167,3 +168,44 @@ class SessionRewindMixin:
             expected_target_content=stored_view.get("content"), scaffold=scaffold, prefix=prefix,
             durable_prefix=durable_prefix, live_view=live_view, live_text=live_text, durable_user=durable_user,
             user_ordinal=user_ordinal)
+
+    def retire_wake_turn(self, session_id: str, *, platform_message_id: str, text: str, refused: bool) -> int:
+        """Take a failed Kanban wake turn out of the live history; returns the row count. Rows are kept
+        (inactive), never deleted. The turn starts at the newest user row with *platform_message_id*, else
+        at the newest internal notification containing *text*, and ends at its ``failed_turn`` row or before
+        the next user row. *refused*: the whole turn goes, and so do older session-FIFO wakes directly
+        closed by a ``failed_turn`` row. Otherwise a turn that did anything keeps its record."""
+        from hermes_state_messages import _SET_COUNTERS_SQL, _placeholders
+
+        def _do(conn) -> int:
+            rows = conn.execute(
+                "SELECT id, role, display_kind, platform_message_id, "
+                "CASE WHEN display_kind = 'internal_notification' THEN content END AS content FROM messages "
+                "WHERE session_id = ? AND active = 1 AND role != 'session_meta' ORDER BY id", (session_id,)).fetchall()
+            users = [i for i, row in enumerate(rows) if row["role"] == "user"]
+            start = next((i for i in reversed(users)
+                          if platform_message_id and rows[i]["platform_message_id"] == platform_message_id), None)
+            if start is None:
+                start = next((i for i in reversed(users) if text.strip() in str(rows[i]["content"] or "")), None)
+            ids: set[int] = set()
+            if start is not None:
+                turn = [rows[start]]
+                for row in rows[start + 1:]:
+                    if row["role"] == "user":
+                        break
+                    turn.append(row)
+                    if row["display_kind"] == "failed_turn":
+                        break
+                if refused or all(row["display_kind"] == "failed_turn" for row in turn[1:]):
+                    ids.update(row["id"] for row in turn)
+            if refused:
+                for wake, close in pairwise(rows):
+                    if (wake["role"] == "user" and close["display_kind"] == "failed_turn"
+                            and str(wake["platform_message_id"] or "").startswith('["kanban-wake",')):
+                        ids.update((wake["id"], close["id"]))
+            if ids:
+                conn.execute(f"UPDATE messages SET active = 0 WHERE id IN ({_placeholders(ids)})", tuple(ids))
+                counts = self._active_transcript_counts(conn, session_id)
+                conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (*counts, session_id))
+            return len(ids)
+        return self._execute_write(_do)
