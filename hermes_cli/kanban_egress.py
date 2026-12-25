@@ -268,6 +268,7 @@ class ProxyGuard:
         try:
             self._child: Optional[subprocess.Popen] = subprocess.Popen(
                 [sys.executable, "-P", str(Path(__file__).resolve()), "serve", "--fd", str(fd), "--spec", spec],
+                # detached-spawn: ok — EOF on its stdin ends it when this forwarder dies, SIGKILL included
                 pass_fds=(fd,), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, process_group=0)
         except OSError:
             self._child = None
