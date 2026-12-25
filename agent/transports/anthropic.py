@@ -1,5 +1,6 @@
 """Anthropic Messages API transport: conversion via agent/anthropic_adapter.py, normalization here."""
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from agent.transports.base import ProviderTransport
@@ -35,6 +36,7 @@ class AnthropicTransport(ProviderTransport):
 
     _STOP_REASON_MAP = {
         "end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length", "stop_sequence": "stop",
+        "schema_enforcement_failed": "schema_enforcement_failed",
         "refusal": "content_filter", "model_context_window_exceeded": "length",
     }
 
@@ -66,6 +68,11 @@ class AnthropicTransport(ProviderTransport):
         """Parse content blocks (text/thinking/tool_use), map stop_reason, collect reasoning_details."""
         import json
         from agent.anthropic_message_convert import _sanitize_replay_block, _to_plain_data
+        finish_reason = self.response_finish_reason(response)
+        if finish_reason == "schema_enforcement_failed":
+            # Even parseable JSON and tool inputs in these blocks failed the requested schema.
+            logging.getLogger(__name__).warning("Anthropic schema enforcement failed, discarding output")
+            return NormalizedResponse(content=None, tool_calls=None, finish_reason=finish_reason)
         strip_tool_prefix = kwargs.get("strip_tool_prefix", False)
         text_parts, reasoning_parts, reasoning_details, tool_calls = [], [], [], []
         # Anthropic signs each thinking block against the blocks PRECEDING it; when thinking
@@ -100,7 +107,7 @@ class AnthropicTransport(ProviderTransport):
             provider_data["anthropic_content_blocks"] = ordered_blocks
         return NormalizedResponse(
             content="\n".join(text_parts) if text_parts else None, tool_calls=tool_calls or None,
-            finish_reason=self.response_finish_reason(response),
+            finish_reason=finish_reason,
             reasoning="\n\n".join(reasoning_parts) if reasoning_parts else None, usage=None,
             provider_data=provider_data or None,
         )
@@ -115,11 +122,10 @@ class AnthropicTransport(ProviderTransport):
         return self.map_finish_reason(response.stop_reason)
 
     def validate_response(self, response: Any) -> bool:
-        """Structural check; empty content is legitimate for ``end_turn``/``refusal`` (retrying
-        either would loop forever)."""
+        """Structural check; a terminal response can have no blocks, including a failed schema check."""
         content_blocks = getattr(response, "content", None)
         return isinstance(content_blocks, list) and (
-            bool(content_blocks) or getattr(response, "stop_reason", None) in {"end_turn", "refusal"}
+            bool(content_blocks) or getattr(response, "stop_reason", None) in {"end_turn", "refusal", "schema_enforcement_failed"}
         )
 
     def extract_cache_stats(self, response: Any) -> Optional[dict[str, int]]:
