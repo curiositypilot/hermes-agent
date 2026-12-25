@@ -451,6 +451,19 @@ def record_origin_woken(
         _kb._append_event(conn, task_id, "origin_woken", dict(payload))
 
 
+def retract_origin_woken(conn: sqlite3.Connection, digests: Iterable[str]) -> int:
+    """Turn the ``origin_woken`` rows of the wakes in *digests* (payload key ``wake``) into
+    ``origin_unheard``: the model never answered them, so readers list those cards again."""
+    wanted = list(digests)
+    if not wanted:
+        return 0
+    with _kb.write_txn(conn):
+        return conn.execute(
+            "UPDATE task_events SET kind = 'origin_unheard' WHERE kind = 'origin_woken' "
+            "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.wake') END "
+            f"IN ({','.join('?' * len(wanted))})", wanted).rowcount
+
+
 def rewind_notify_cursor(
     conn: sqlite3.Connection,
     *,

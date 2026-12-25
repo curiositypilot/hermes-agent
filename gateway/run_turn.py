@@ -306,7 +306,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
                 hidden_reasoning_incomplete=hidden_reasoning_incomplete,
                 is_context_overflow_failure=is_context_overflow_failure,
             )
-            if await kanban_wake_hold.settle_turn(self, event, source, agent_result):
+            if await kanban_wake_hold.settle_turn(self, event, source, agent_result, session_entry.session_id):
                 return None  # a board wake that failed on the provider: held and retried, never shown
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
@@ -315,7 +315,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
 
         except Exception as e:
             reply = await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
-            return None if await kanban_wake_hold.hold_exception(self, event, source, e) else reply
+            return None if await kanban_wake_hold.hold_exception(self, event, source, e, session_entry.session_id) else reply
         finally:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
@@ -1847,7 +1847,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
 
         # Interrupted: discard the response ("Operation interrupted." is noise).
-        held = await kanban_wake_hold.settle_turn(self, turn_ctx.board_wake, source, result)
+        held = await kanban_wake_hold.settle_turn(self, turn_ctx.board_wake, source, result, session_id)
         if not (held or result.get("interrupted")):
             await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
 
@@ -1966,13 +1966,13 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.FAILURE)
             if await kanban_wake_hold.hold_queued_exception(self, pending_event, next_source, exc):
-                return await kanban_wake_hold.end_chain(self, session_id, result, PARTIAL_FAILED_TURN_NOTICE)
+                return await kanban_wake_hold.end_chain(self, session_id, result, PARTIAL_FAILED_TURN_NOTICE, pending_event, next_source)
             raise
         await _run_followup_processing_hook(
             _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
         if await kanban_wake_hold.settle_turn(self, pending_event, next_source, followup_result):
             return await kanban_wake_hold.end_chain(
-                self, session_id, result, self._hmwa_failed_turn_notice(followup_result))
+                self, session_id, result, self._hmwa_failed_turn_notice(followup_result), pending_event, next_source, followup_result)
         merged = _preserve_queued_followup_history_offset(result, followup_result)
         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
         # the adapter brackets against the event that OPENED the chain. Without this the terminal

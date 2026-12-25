@@ -242,6 +242,11 @@ def _woken(conn, tid):
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'origin_woken' ORDER BY id", (tid,))]
 
 
+def _digest_of(text):
+    from gateway.kanban_wake_hold import wake_digest
+    return wake_digest(text)
+
+
 def _stalled_batch(conn, titles):
     """Cards of one batch held in ready; the real detector writes their stall events."""
     ids = [_origin_card(conn, title, int(time.time())) for title in titles]
@@ -265,7 +270,8 @@ def test_stalls_of_one_batch_share_one_wake_and_record_origin_woken(tmp_path, mo
         for tid in ids:
             stall_id = conn.execute("SELECT id FROM task_events WHERE task_id = ? AND kind = 'origin_stalled'",
                                     (tid,)).fetchone()["id"]
-            assert _woken(conn, tid) == [{"reason": "origin_stalled", "event_ids": [stall_id], "batch": "msg-1"}]
+            assert _woken(conn, tid) == [
+                {"reason": "origin_stalled", "event_ids": [stall_id], "batch": "msg-1", "wake": _digest_of(text)}]
         _tick(monkeypatch, adapter)
         assert len(adapter.handled) == 1, "a delivered stall never repeats"
     finally:
@@ -280,7 +286,9 @@ def test_batch_wake_records_origin_woken_for_the_cards_it_reports(tmp_path, monk
         first, second = ids["Project merge"], ids["QA: project merge"]
         done_id = conn.execute("SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind = 'completed'",
                                (second,)).fetchone()["id"]
-        assert _woken(conn, second)[-1] == {"reason": "all_done", "event_ids": [done_id], "batch": "msg-1"}
+        assert _woken(conn, second)[-1] == {
+            "reason": "all_done", "event_ids": [done_id], "batch": "msg-1",
+            "wake": _digest_of(adapter.handled[-1].text)}
         assert [w["reason"] for w in _woken(conn, first)] == ["all_done"], "its own completion woke nobody"
     finally:
         conn.close()
@@ -386,7 +394,8 @@ def test_replay_1223_stalled_qa_brings_the_finished_page_once(board):
     (text,) = tick()
     assert "Stalled: QA: live page" in text
     assert "Finished and not reported here yet:\n- done: Live Strila page — The Strila page is live" in text
-    assert _woken(conn, page) == [{"reason": "finished", "event_ids": [_completed_id(conn, page)], "batch": "msg-1"}]
+    assert _woken(conn, page) == [{
+        "reason": "finished", "event_ids": [_completed_id(conn, page)], "batch": "msg-1", "wake": _digest_of(text)}]
 
     assert kb.block_task(conn, qa, reason="needs a login", kind="needs_input")
     (text,) = tick()
@@ -423,7 +432,8 @@ def test_last_movable_card_done_beside_a_stuck_one_wakes_settled(board, with_chi
     assert "- done: Card B — B works" in text
     still_open = text.split("Still open:\n")[1]
     assert "- blocked: Card A" in still_open and ("- todo: Child of A" in still_open) == with_child
-    assert _woken(conn, other) == [{"reason": "finished", "event_ids": [_completed_id(conn, other)], "batch": "msg-1"}]
+    assert _woken(conn, other) == [{
+        "reason": "finished", "event_ids": [_completed_id(conn, other)], "batch": "msg-1", "wake": _digest_of(text)}]
     assert tick() == []
 
 
@@ -584,3 +594,16 @@ def test_a_stall_that_is_no_budget_pause_wakes_for_every_card(board, at, hold):
     for i, tid in enumerate(_cards(conn, "One", "Two")):
         _budget_stall(conn, tid, now + i * 600, None, hold=hold)
         assert len(tick()) == 1
+
+
+def test_gave_up_gives_the_failure_count_and_never_the_workers_last_output(board):
+    conn, _, tick = board
+    quoted = "Worker's last output: Provider said: Cyber safeguards flagged this message."
+    gave_up, unknown = (_origin_card(conn, title, int(time.time())) for title in ("Card A", "Card B"))
+    with kb.write_txn(conn):
+        kb._append_event(conn, gave_up, "gave_up", {"error": quoted, "failures": 2})
+        kb._append_event(conn, unknown, "gave_up", {"error": quoted})
+    text = "\n".join(tick())
+    assert "Gave up: Card A — it failed 2 times in a row\n" in text
+    assert "Gave up: Card B — no reason recorded\n" in text
+    assert "Provider said" not in text
