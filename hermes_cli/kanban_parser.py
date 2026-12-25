@@ -448,6 +448,12 @@ _SPECS = [
     ],
          help="Build the kanban.sandbox=bwrap worker sandbox and check secrets are hidden and "
               "git/uv/the Kanban CLI still work (exit 0 = safe to enable)"),
+    _cmd("egress-report", [
+        _arg("--tenant", help="Only this project"),
+        _json_flag(),
+    ],
+         help="Hosts sandboxed workers connected to, per project: first seen and connection count "
+              "(needs kanban.egress.mode: audit)"),
     _cmd("notify-subscribe", [
         _TASK_ID,
         *_NOTIFY_TARGET,
