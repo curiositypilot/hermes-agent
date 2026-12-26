@@ -425,3 +425,199 @@ def test_unheld_wait_restarts_when_live_count_drops_to_zero(env, board):
     assert board.running("t_crashed") == 1, "the row was never ended"
     assert min(t for t, held in _held_after_start(env) if held and t > 600) == 700
     assert not hold.hold_path().exists()
+
+
+# --- No hold above the run limit (t_cc5a2cf4) -----------------------------------------------------
+# The incident: 25 of a week's 48 holds began with more than 4 live runs; each froze every start for
+# its whole window and none led to a restart. The holds that did all began with 4 or fewer.
+
+
+def _first_hold(env) -> float | None:
+    return min((t for t, held in _held_after_start(env) if held), default=None)
+
+
+def test_no_hold_while_more_than_max_runs_live(env, board, capsys):
+    runs = [board.run(f"t_{i}", -60) for i in range(5)]
+    env.events += [(300, lambda: board.end(runs[0], 300)),
+                   (500, lambda: [board.end(r, 500) for r in runs[1:]])]
+
+    gw._cmd_restart(_args())
+
+    timeline = _held_after_start(env)
+    assert [t for t, held in timeline if held and t < 300] == [], "5 live runs: nothing held"
+    assert all(held for t, held in timeline if t > 300), "held from the poll that saw 4 runs"
+    assert len(env.service) == 1 and env.service[0]["held"] is True and env.service[0]["clock"] == 500
+    assert not hold.hold_path().exists()
+    out = capsys.readouterr().out
+    gated = out.index("5 Kanban runs live (more than 4); waiting unheld until 4 or fewer are left.")
+    assert gated < out.index("new Kanban work held in gateway pid"), "'held' is printed only once it is true"
+
+
+def test_holds_at_once_at_the_limit(env, board):
+    for i in range(4):
+        board.run(f"t_{i}", -60)
+    env.events.append((100, lambda: [board.end_task(f"t_{i}", 100) for i in range(4)]))
+
+    gw._cmd_restart(_args())
+
+    assert all(held for _, held in _held_after_start(env)), "at the limit the first poll is already held"
+    assert len(env.service) == 1 and env.service[0]["held"] is True
+
+
+def test_gate_applies_to_reengagement(env, board, capsys):
+    old = board.run("t_long", -3600)
+    env.events += [(700, lambda: [board.claim_if_dispatch_allowed(f"t_new{i}", 700) for i in range(5)]),
+                   (900, lambda: board.end(old, 900)),
+                   (1000, lambda: board.end_task("t_new0", 1000)),
+                   (1100, lambda: [board.end_task(f"t_new{i}", 1100) for i in range(1, 5)])]
+
+    gw._cmd_restart(_args())
+
+    timeline = _held_after_start(env)
+    assert min(t for t, held in timeline if held and t > 600) == 1000, \
+        "the pre-hold run ended at 900 with 5 runs live: re-held only once 4 were left"
+    assert len(env.service) == 1 and env.service[0]["held"] is True and env.service[0]["clock"] == 1100
+    assert "new Kanban work held again" in capsys.readouterr().out
+
+
+def test_idle_during_gate_restarts_held(env, board):
+    """Crashed workers: the rows stay 'running' until the dispatcher reclaims them, the gateway is idle."""
+    for i in range(5):
+        board.run(f"t_crashed{i}", -60)
+    env.live = lambda: _work(5 if env.clock[0] < 200 else 0)
+
+    gw._cmd_restart(_args())
+
+    assert _first_hold(env) == 200
+    assert len(env.service) == 1 and env.service[0]["held"] is True and env.service[0]["clock"] == 200
+    assert board.running() == 5, "the rows were never ended"
+    assert not hold.hold_path().exists()
+
+
+def test_idle_timeout_caps_the_gate(env, board, capsys):
+    for i in range(5):
+        board.run(f"t_{i}", -60)
+
+    with pytest.raises(SystemExit) as exc:
+        gw._cmd_restart(_args(idle_timeout=1200))
+
+    assert exc.value.code == 1 and env.service == []
+    assert _first_hold(env) is None and env.timeline[-1][0] == 1200
+    assert not hold.hold_path().exists()
+    assert "new Kanban work held" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("row", [dict(pid=GATEWAY_PID + 1), dict(status="done", ended=-10)],
+                         ids=["other-gateway-lock", "ended-run"])
+def test_other_gateway_runs_do_not_count(env, board, row):
+    for i in range(5):
+        board.run(f"t_other{i}", -60, **row)
+    env.live = lambda: _work(1 if env.clock[0] < 50 else 0)
+
+    gw._cmd_restart(_args())
+
+    assert all(held for _, held in _held_after_start(env))
+    assert len(env.service) == 1
+
+
+def test_hold_window_zero_skips_the_gate(env, board):
+    for i in range(5):
+        board.run(f"t_{i}", -60)
+
+    with pytest.raises(SystemExit) as exc:
+        gw._cmd_restart(_args(idle_timeout=1200, hold_window=0))
+
+    assert exc.value.code == 1
+    assert all(held for _, held in _held_after_start(env))
+
+
+def test_hold_max_runs_zero_holds_only_without_kanban_runs(env, board):
+    run = board.run("t_only", -60)
+    env.events.append((100, lambda: board.end(run, 100)))
+
+    gw._cmd_restart(_args(hold_max_runs=0))
+
+    assert _first_hold(env) == 100
+    assert len(env.service) == 1 and env.service[0]["held"] is True
+
+
+def test_negative_hold_max_runs_exits_2(env, board):
+    with pytest.raises(SystemExit) as exc:
+        gw._cmd_restart(_args(hold_max_runs=-1))
+
+    assert exc.value.code == 2
+    assert env.queries == [] and env.service == []
+    assert not hold.hold_path().exists()
+
+
+# Every hold of the 7 days to 2026-12-25: (start UTC, live Kanban runs, how the hold ended).
+RECORDED_HOLDS = [
+    ("2026-12-20T06:02:55Z", 3, "restart"),
+    ("2026-12-22T08:45:40Z", 7, "expired"),
+    ("2026-12-22T09:46:15Z", 1, "expired"),
+    ("2026-12-22T10:21:50Z", 0, "restart"),
+    ("2026-12-22T16:30:47Z", 7, "expired"),
+    ("2026-12-22T17:30:43Z", 7, "expired"),
+    ("2026-12-22T18:12:23Z", 0, "expired"),
+    ("2026-12-22T18:30:38Z", 0, "restart"),
+    ("2026-12-22T21:11:59Z", 6, "expired"),
+    ("2026-12-22T21:30:15Z", 1, "expired"),
+    ("2026-12-22T21:42:25Z", 0, "restart"),
+    ("2026-12-22T22:24:35Z", 0, "restart"),
+    ("2026-12-23T04:00:29Z", 0, "restart"),
+    ("2026-12-23T07:15:55Z", 2, "restart"),
+    ("2026-12-23T07:32:55Z", 1, "restart"),
+    ("2026-12-23T17:06:12Z", 2, "expired"),
+    ("2026-12-23T17:30:34Z", 1, "restart"),
+    ("2026-12-24T00:49:00Z", 8, "expired"),
+    ("2026-12-24T01:18:31Z", 7, "expired"),
+    ("2026-12-24T01:48:52Z", 9, "expired"),
+    ("2026-12-24T02:23:32Z", 7, "expired"),
+    ("2026-12-24T02:40:50Z", 8, "expired"),
+    ("2026-12-24T02:48:59Z", 8, "expired"),
+    ("2026-12-24T03:49:35Z", 5, "expired"),
+    ("2026-12-24T05:14:32Z", 16, "expired"),
+    ("2026-12-24T06:14:39Z", 16, "expired"),
+    ("2026-12-24T07:14:43Z", 15, "expired"),
+    ("2026-12-24T07:50:16Z", 9, "expired"),
+    ("2026-12-24T08:14:45Z", 10, "expired"),
+    ("2026-12-24T09:14:45Z", 9, "expired"),
+    ("2026-12-24T10:14:54Z", 8, "expired"),
+    ("2026-12-24T10:27:07Z", 8, "expired"),
+    ("2026-12-24T10:45:32Z", 8, "expired"),
+    ("2026-12-24T11:23:57Z", 5, "expired"),
+    ("2026-12-24T12:23:56Z", 3, "expired"),
+    ("2026-12-24T12:47:18Z", 2, "restart"),
+    ("2026-12-24T15:11:46Z", 7, "expired"),
+    ("2026-12-24T15:47:15Z", 1, "restart"),
+    ("2026-12-24T16:12:33Z", 4, "restart"),
+    ("2026-12-24T16:59:52Z", 2, "expired"),
+    ("2026-12-24T17:20:14Z", 8, "expired"),
+    ("2026-12-24T17:41:34Z", 6, "expired"),
+    ("2026-12-24T17:59:49Z", 5, "expired"),
+    ("2026-12-24T18:18:09Z", 4, "restart"),
+    ("2026-12-24T19:27:48Z", 3, "restart"),
+    ("2026-12-25T06:13:36Z", 1, "expired"),
+    ("2026-12-25T06:24:42Z", 1, "restart"),
+    ("2026-12-25T09:09:01Z", 0, "restart"),
+]
+
+
+def test_recorded_week_replay(env, board):
+    """Holding only at 4 or fewer live runs keeps every hold that led to a restart and drops 25 that did not."""
+    decisions = []
+    for started, live, outcome in RECORDED_HOLDS:
+        for i in range(live):
+            board.run(f"t_{i}", -60)
+        env.live = lambda n=max(live, 1): _work(n)
+        env.clock[0], env.timeline[:] = 0.0, []
+        with pytest.raises(SystemExit):
+            gw._cmd_restart(_args(idle_timeout=0))
+        decisions.append((started, outcome, _held_after_start(env)[0][1]))
+        for i in range(live):
+            board.end_task(f"t_{i}", 0)
+
+    held = [d for d in decisions if d[2]]
+    assert len(held) == 23 and len(decisions) - len(held) == 25
+    assert [d for d in decisions if d[1] == "restart" and not d[2]] == [], "no recorded restart is lost"
+    assert sum(d[1] == "restart" for d in held) == 16
