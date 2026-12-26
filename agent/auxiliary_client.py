@@ -34,10 +34,12 @@ from agent.error_classifier import (
     is_reasoning_required_rejection,
 )
 from agent.auxiliary_error_shapes import (
-    _botocore_error, _exc_http_status, _is_invalid_aux_response_error, _is_statusless_structured_provider_error,
+    AuxSchemaEnforcementError, _botocore_error, _exc_http_status, _is_invalid_aux_response_error,
+    _is_statusless_structured_provider_error,
 )
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
+from agent.auxiliary_schema_enforcement import SCHEMA_ENFORCEMENT_FAILED, send_with_schema_resend
 from agent.auxiliary_structured_output import _route_key, _without_structured_output_format, remember_structured_output_rejection
 from agent.codex_headers import (
     CODEX_AUX_BASE_URL as _CODEX_AUX_BASE_URL,
@@ -1784,23 +1786,15 @@ class _AnthropicCompletionsAdapter:
                 if not isinstance(existing, dict):
                     existing = {}
                 anthropic_kwargs["extra_body"] = {**existing, **passthrough}
-        response = create_anthropic_message(
-            self._client,
-            anthropic_kwargs,
+        response, usage = send_with_schema_resend(
             # Record provider-response timing every event, but tick forward progress only for
             # substantive payloads so keepalives can't hold a stalled summary open. None keeps
             # the fast get_final_message path.
-            on_stream_event=(_anthropic_aux_stream_event_hook() if _aux_progress_active() else None),
-        )
+            lambda request: create_anthropic_message(
+                self._client, request,
+                on_stream_event=(_anthropic_aux_stream_event_hook() if _aux_progress_active() else None)),
+            anthropic_kwargs, model)
         _nr = get_transport("anthropic_messages").normalize_response(response, strip_tool_prefix=self._is_oauth)
-        usage = None
-        if hasattr(response, "usage") and response.usage:
-            prompt_tokens = getattr(response.usage, "input_tokens", 0) or 0
-            completion_tokens = getattr(response.usage, "output_tokens", 0) or 0
-            usage = SimpleNamespace(
-                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-                total_tokens=getattr(response.usage, "total_tokens", 0) or (prompt_tokens + completion_tokens),
-            )
         # ToolCall already duck-types as OpenAI shape via properties.
         choice = SimpleNamespace(
             index=0,
@@ -6948,6 +6942,12 @@ def _validate_llm_response(
         shim = RuntimeError(f"Auxiliary {task or 'call'}: provider returned a timeout shim instead of a completion")
         _note_relay_auxiliary_error(shim)
         raise shim
+    if getattr(response.choices[0], "finish_reason", None) == SCHEMA_ENFORCEMENT_FAILED:
+        unmet = AuxSchemaEnforcementError(
+            f"Auxiliary {task or 'call'}: {_field(response, 'model') or 'the model'} could not produce output "
+            f"matching the requested schema ({SCHEMA_ENFORCEMENT_FAILED})")
+        _note_relay_auxiliary_error(unmet)
+        raise unmet
     # Retain the provider-reported model for terminal relay route attribution.
     context = _RELAY_AUX_CALL_CONTEXT.get()
     if context is not None:

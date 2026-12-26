@@ -6,6 +6,11 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from agent import auxiliary_client as ac
+from agent.auxiliary_error_shapes import AuxSchemaEnforcementError
+
 
 def _capture_anthropic_kwargs(
     extra_body: dict | None, *, model: str = "claude-sonnet-4-6",
@@ -212,3 +217,124 @@ def test_extra_body_response_format_wins_over_top_level_kwarg():
         "schema": eb_schema,
     }
     _assert_no_raw_response_format(api_kwargs)
+
+
+_MODEL = "claude-sonnet-5-6"
+_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {"name": "session_title", "schema": {"type": "object"}},
+}
+
+
+def _message(stop_reason: str, text: str, *, tokens: tuple[int, int] = (10, 5)) -> SimpleNamespace:
+    return SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=text)], stop_reason=stop_reason,
+        usage=SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1]))
+
+
+def _failed(tokens: tuple[int, int] = (10, 5)) -> SimpleNamespace:
+    return _message("schema_enforcement_failed", '{"title":"partial"}', tokens=tokens)
+
+
+class _Wire:
+    """Stands in for ``create_anthropic_message``: replays ``responses``, records each request, and
+    drops a key in place the way the real boundary sanitizer does."""
+
+    def __init__(self, *responses):
+        self._responses = list(responses)
+        self.requests: list[dict] = []
+
+    def __call__(self, _client, api_kwargs, **_kwargs):
+        self.requests.append(dict(api_kwargs))
+        api_kwargs.pop("output_config", None)
+        return self._responses.pop(0)
+
+
+def _create(wire: _Wire, *, async_call: bool):
+    adapter = ac._AnthropicCompletionsAdapter(MagicMock(name="anthropic_client"), _MODEL)
+    kwargs = dict(model=_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=64,
+                  extra_body={"response_format": _RESPONSE_FORMAT})
+    with patch("agent.anthropic_adapter.create_anthropic_message", side_effect=wire):
+        if async_call:
+            return asyncio.run(ac._AsyncAnthropicCompletionsAdapter(adapter).create(**kwargs))
+        return adapter.create(**kwargs)
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_schema_failure_is_resent_once_and_the_second_answer_returned(async_call):
+    wire = _Wire(_failed((10, 5)), _message("end_turn", '{"title":"Good"}', tokens=(11, 7)))
+
+    response = _create(wire, async_call=async_call)
+
+    assert len(wire.requests) == 2
+    assert wire.requests[0] == wire.requests[1]
+    assert "format" in wire.requests[1]["output_config"]
+    assert response.choices[0].message.content == '{"title":"Good"}'
+    assert response.choices[0].finish_reason == "stop"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (21, 12, 33)
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_schema_failure_twice_stops_after_two_sends_without_content(async_call):
+    wire = _Wire(_failed(), _failed())
+
+    response = _create(wire, async_call=async_call)
+
+    assert len(wire.requests) == 2
+    assert response.choices[0].finish_reason == "schema_enforcement_failed"
+    assert response.choices[0].message.content is None
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+@pytest.mark.parametrize("stop_reason", ["end_turn", "max_tokens", "refusal"])
+def test_other_stop_reasons_are_not_resent(stop_reason, async_call):
+    wire = _Wire(_message(stop_reason, "{}"))
+
+    _create(wire, async_call=async_call)
+
+    assert len(wire.requests) == 1
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_response_without_stop_reason_is_not_resent(async_call):
+    wire = _Wire(SimpleNamespace())
+    normalized = SimpleNamespace(content="ok", tool_calls=None, reasoning=None, finish_reason="stop")
+
+    with patch("agent.transports.get_transport") as get_transport:
+        get_transport.return_value.normalize_response.return_value = normalized
+        response = _create(wire, async_call=async_call)
+
+    assert len(wire.requests) == 1
+    assert response.usage is None
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_unmet_schema_reaches_the_caller_without_fallback_or_quarantine(async_call):
+    """One bad schema must not cost another provider's call or hide the anthropic provider."""
+    wire = _Wire(_failed((10, 5)), _failed((11, 7)))
+    sync_client = ac.AnthropicAuxiliaryClient(MagicMock(), _MODEL, "key", "https://api.anthropic.com")
+    client = ac.AsyncAnthropicAuxiliaryClient(sync_client) if async_call else sync_client
+    fallback = MagicMock(name="fallback_client")
+    call_kwargs = dict(task="title_generation", messages=[{"role": "user", "content": "hi"}], max_tokens=64,
+                       extra_body={"response_format": _RESPONSE_FORMAT})
+    ac._reset_aux_unhealthy_cache()
+    with patch("agent.anthropic_adapter.create_anthropic_message", side_effect=wire), \
+            patch("agent.auxiliary_client._resolve_task_provider_model",
+                  return_value=("auto", None, None, None, None)), \
+            patch("agent.auxiliary_client._get_cached_client", return_value=(client, _MODEL)), \
+            patch("agent.auxiliary_client._try_configured_fallback_chain",
+                  return_value=(fallback, "modelB", "custom")) as chain, \
+            patch("agent.aux_accounting.record_aux_usage") as record:
+        with pytest.raises(AuxSchemaEnforcementError, match=f"title_generation.*{_MODEL}"):
+            if async_call:
+                asyncio.run(ac.async_call_llm(**call_kwargs))
+            else:
+                ac.call_llm(**call_kwargs)
+
+    assert len(wire.requests) == 2
+    record.assert_called_once()
+    usage = record.call_args.args[0].usage
+    assert (usage.prompt_tokens, usage.completion_tokens) == (21, 12)
+    chain.assert_not_called()
+    fallback.chat.completions.create.assert_not_called()
+    assert not ac._aux_unhealthy_until

@@ -4,6 +4,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 
+from agent.auxiliary_error_shapes import AuxSchemaEnforcementError
 from agent.title_generator import (
     MAX_TITLE_INPUT_CHARS,
     _EXAMPLE_ECHO_REJECT,
@@ -314,6 +315,14 @@ class TestGenerateTitle:
         assert len(captured) == 1
         assert captured[0][0] == "title generation"
         assert captured[0][1] is exc
+
+    def test_schema_enforcement_failure_gives_no_title_and_one_warning(self, caplog):
+        exc = AuxSchemaEnforcementError("Auxiliary title_generation: schema_enforcement_failed")
+        with caplog.at_level("WARNING"), patch("agent.title_generator.call_llm", side_effect=exc):
+            assert generate_title("question", "answer") is None
+
+        assert len(caplog.records) == 1
+        assert "schema_enforcement_failed" in caplog.records[0].getMessage()
 
 
 

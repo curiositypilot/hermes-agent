@@ -11,6 +11,11 @@ from __future__ import annotations
 from typing import Any
 
 
+class AuxSchemaEnforcementError(RuntimeError):
+    """The model could not satisfy the requested output schema, even after the one resend. One bad
+    schema says nothing about the route, so no retry or fallback rule may match this error."""
+
+
 def _botocore_error(exc: Exception) -> tuple[Any, Any]:
     """``(HTTP status, error code)`` of a botocore ``ClientError``, whose ``response`` is the parsed
     dict; ``(None, None)`` for any other exception. The Bedrock client makes one attempt per call,
