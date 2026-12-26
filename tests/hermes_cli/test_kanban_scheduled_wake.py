@@ -22,6 +22,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_schedule as ks
+from hermes_cli import kanban_host_seal as khs
 
 
 @pytest.fixture
@@ -105,7 +106,8 @@ def test_legacy_reason_date_is_honoured(conn):
     task = kb.get_task(conn, t)
     # The reason date is lifted into the column at schedule time.
     assert task.scheduled_until == ks.parse_until(PAST) and task.scheduled_then == "ask"
-    # A card parked by an older build has no column value: still read from the event.
+    # A card parked by an older build has no column value and no host record: still read from the event.
+    khs.clear_hold(conn, t)
     conn.execute("UPDATE tasks SET scheduled_until = NULL, scheduled_then = NULL WHERE id = ?", (t,))
     s = ks.schedule_for(conn, t)
     assert (s.source, s.then, s.wake_at) == ("reason", "ask", ks.parse_until(PAST))
@@ -115,6 +117,7 @@ def test_legacy_reason_date_is_honoured(conn):
 def test_legacy_future_reason_waits(conn):
     t = kb.create_task(conn, title="legacy future", assignee="nobody")
     kb.schedule_task(conn, t, reason=f"until {FUTURE}: later")
+    khs.clear_hold(conn, t)
     conn.execute("UPDATE tasks SET scheduled_until = NULL, scheduled_then = NULL WHERE id = ?", (t,))
     assert ks.wake_due_scheduled(conn) == []
 

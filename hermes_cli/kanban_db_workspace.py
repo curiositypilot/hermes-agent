@@ -1035,17 +1035,16 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     return p
 
 
-def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:
-    with _kb.write_txn(conn):
-        conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
-
-
 def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str) -> None:
-    _set_task_column(conn, task_id, "workspace_path", str(path))
+    from hermes_cli.kanban_host_seal import resealing
+
+    with _kb.write_txn(conn), resealing(conn, task_id):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(path), task_id))
 
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
-    _set_task_column(conn, task_id, "branch_name", str(branch_name))
+    with _kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET branch_name = ? WHERE id = ?", (str(branch_name), task_id))
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

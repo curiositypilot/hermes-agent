@@ -44,7 +44,7 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise RuntimeStoreError('stale_kanban_claim')
             # Fork: a sandboxed worker can change the row with SQL after the dispatcher's own check.
-            unsealed = kanban_host_seal.check_mode() == kanban_host_seal.CHECK_ENFORCE and kanban_host_seal.refusal(conn, task)
+            unsealed = kanban_host_seal.check_mode() == kanban_host_seal.CHECK_ENFORCE and kanban_host_seal.start_refusal(conn, task)
             context = kb.build_worker_context(conn, task.id)
             # Fork: the dispatcher's tier/review route lives on the run's `routed` event only.
             from hermes_cli.kanban_routing import replay_recorded_route

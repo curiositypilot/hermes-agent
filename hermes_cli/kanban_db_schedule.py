@@ -27,6 +27,10 @@ session or for another provider's quota wait for their date.
 Unit waits: a card can also name the systemd user unit it waits for (``wait``
 key of its latest ``scheduled`` event). :func:`wake_ended_units` starts it on the
 first tick after that unit ends; the date stays as the fallback.
+
+A sandboxed worker can rewrite the columns and the events with SQL. For a card that
+runs on the host, every wake pass therefore takes the plan from the host's own
+record (``kanban_host_seal``) when there is one: :func:`wake_plan`.
 """
 from __future__ import annotations
 
@@ -214,16 +218,48 @@ def _event_payload(ev: Optional[sqlite3.Row]) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _event_reason(ev: Optional[sqlite3.Row]) -> str:
-    return str(_event_payload(ev).get("reason") or "")
-
-
-def _event_unit(ev: Optional[sqlite3.Row]) -> Optional[str]:
-    """Unit named by a ``scheduled`` event's ``wait`` key, else None."""
-    wait = _event_payload(ev).get("wait")
+def _payload_unit(payload: dict[str, Any]) -> Optional[str]:
+    """Unit named by the ``wait`` key of a park payload, else None."""
+    wait = payload.get("wait")
     if not isinstance(wait, dict) or wait.get("kind") != "unit":
         return None
     return str(wait.get("unit") or "") or None
+
+
+@dataclass(frozen=True)
+class WakePlan:
+    """What the parker of a ``scheduled`` card asked for."""
+
+    reason: str
+    until: Optional[int]
+    then: Optional[str]
+    unit: Optional[str]
+    since: float  # when it was parked
+    event_id: Optional[int] = None
+
+
+def row_plan(
+    conn: sqlite3.Connection, task_id: str, scheduled_until: Optional[int], scheduled_then: Optional[str],
+) -> WakePlan:
+    """Plan from the card's columns and its latest ``scheduled`` event."""
+    ev = _latest_scheduled_event(conn, task_id)
+    payload = _event_payload(ev)
+    return WakePlan(
+        str(payload.get("reason") or ""), scheduled_until, scheduled_then, _payload_unit(payload),
+        ev["created_at"] if ev is not None else 0, ev["id"] if ev is not None else None)
+
+
+def wake_plan(
+    conn: sqlite3.Connection, task_id: str, scheduled_until: Optional[int], scheduled_then: Optional[str],
+) -> WakePlan:
+    """The host's record of the park when it has one, else :func:`row_plan`."""
+    from hermes_cli.kanban_host_seal import read_hold
+
+    hold = read_hold(conn, task_id)
+    if hold is None or hold.get("kind") != "scheduled":
+        return row_plan(conn, task_id, scheduled_until, scheduled_then)
+    return WakePlan(str(hold.get("reason") or ""), hold.get("until"), hold.get("then"), _payload_unit(hold),
+                    hold.get("at") or 0)
 
 
 def schedule_for(
@@ -231,20 +267,19 @@ def schedule_for(
     scheduled_until: Optional[int] = None, scheduled_then: Optional[str] = None,
     recheck_days: Optional[int] = None,
 ) -> Schedule:
-    """Wake plan for a scheduled card: column first, then the legacy reason date,
-    then ``recheck_days`` after the latest ``scheduled`` event (ask)."""
-    ev = _latest_scheduled_event(conn, task_id)
-    reason = _event_reason(ev)
-    if scheduled_until:
-        return Schedule(task_id, int(scheduled_until), scheduled_then or DEFAULT_SCHEDULE_THEN, "column", reason)
+    """Effective schedule of a :func:`wake_plan`: its date first, then the legacy reason
+    date, then ``recheck_days`` after it was parked (ask)."""
+    plan = wake_plan(conn, task_id, scheduled_until, scheduled_then)
+    reason = plan.reason
+    if plan.until:
+        return Schedule(task_id, int(plan.until), plan.then or DEFAULT_SCHEDULE_THEN, "column", reason)
     legacy = until_from_reason(reason)
     if legacy is not None:
         return Schedule(task_id, legacy, DEFAULT_SCHEDULE_THEN, "reason", reason)
     days = recheck_days if recheck_days is not None else configured_recheck_days()
     if days <= 0:
         return Schedule(task_id, None, DEFAULT_SCHEDULE_THEN, "undated", reason)
-    since = int(ev["created_at"]) if ev is not None else 0
-    return Schedule(task_id, since + days * 86400, DEFAULT_SCHEDULE_THEN, "undated", reason)
+    return Schedule(task_id, int(plan.since) + days * 86400, DEFAULT_SCHEDULE_THEN, "undated", reason)
 
 
 def schedule_label(conn: sqlite3.Connection, task) -> str:
@@ -257,7 +292,7 @@ def schedule_label(conn: sqlite3.Connection, task) -> str:
         return "⏱ undated (no recheck)"
     if s.source == "undated":
         return f"⏱ → {format_until(s.wake_at)} {s.then} (undated recheck)"
-    unit = _event_unit(_latest_scheduled_event(conn, task.id))
+    unit = wake_plan(conn, task.id, None, None).unit
     return f"⏱ → {unit_prefix(unit)}{format_until(s.wake_at)} {s.then}"
 
 
@@ -288,6 +323,7 @@ def _wake_one(conn: sqlite3.Connection, s: Schedule, *, woke_by: Optional[str] =
     """Apply one wake inside the caller's write txn; returns the new status or
     None when the card moved on (no longer scheduled) or must keep waiting."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_host_seal import clear_hold, record_hold
 
     parents_done = kb._parents_satisfied(conn, s.task_id)
     clear = "scheduled_until = NULL, scheduled_then = NULL"
@@ -303,6 +339,7 @@ def _wake_one(conn: sqlite3.Connection, s: Schedule, *, woke_by: Optional[str] =
         kb._append_event(conn, s.task_id, "blocked", {
             "reason": reason[:_REASON_CAP], "woke_from": "scheduled",
         })
+        record_hold(conn, s.task_id, "blocked", {"reason": reason[:_REASON_CAP]})
         return "blocked"
     landing = "ready" if parents_done else "todo"
     kb._reclaim_dangling_run(
@@ -321,6 +358,8 @@ def _wake_one(conn: sqlite3.Connection, s: Schedule, *, woke_by: Optional[str] =
     if woke_by:
         payload["woke_by"] = woke_by
     kb._append_event(conn, s.task_id, "unblocked", payload)
+    # Only a park ends here. A ``blocked`` hold means SQL turned a blocked card into a due one.
+    clear_hold(conn, s.task_id, kind="scheduled")
     return landing
 
 
@@ -424,33 +463,28 @@ def wake_ended_units(conn: sqlite3.Connection, *, dry_run: bool = False) -> list
     Opens its own IMMEDIATE txn — call OUTSIDE any write txn."""
     from hermes_cli import kanban_db as kb
 
-    waits = []
-    for row in conn.execute(
-        "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' ORDER BY created_at"
-    ).fetchall():
-        ev = _latest_scheduled_event(conn, row["id"])
-        unit = _event_unit(ev)
-        if ev is not None and unit:
-            waits.append((ev["id"], unit, Schedule(
-                row["id"], row["scheduled_until"], "start", "column", _event_reason(ev))))
+    query = "SELECT id, scheduled_until, scheduled_then FROM tasks WHERE status = 'scheduled'"
+    plans = [(row["id"], wake_plan(conn, *row)) for row in conn.execute(f"{query} ORDER BY created_at").fetchall()]
+    waits = [(task_id, plan) for task_id, plan in plans if plan.unit]
     if not waits:
         return []
-    states = unit_states(sorted({unit for _, unit, _ in waits}))
-    ended = [(event_id, unit, s) for event_id, unit, s in waits
-             if states.get(unit) in _UNIT_ENDED_STATES and not _parking_worker_alive(conn, s.task_id)]
+    states = unit_states(sorted({str(plan.unit) for _, plan in waits}))
+    ended = [(task_id, plan) for task_id, plan in waits
+             if states.get(str(plan.unit)) in _UNIT_ENDED_STATES and not _parking_worker_alive(conn, task_id)]
     if dry_run:
-        return [(s.task_id, "ready" if kb._parents_satisfied(conn, s.task_id) else "todo") for _, _, s in ended]
+        return [(task_id, "ready" if kb._parents_satisfied(conn, task_id) else "todo") for task_id, _ in ended]
     woke: list[tuple[str, str]] = []
     if not ended:
         return woke
     with kb.write_txn(conn):
-        for event_id, unit, s in ended:
-            latest = _latest_scheduled_event(conn, s.task_id)
-            if latest is None or latest["id"] != event_id:  # re-parked since the probe
+        for task_id, plan in ended:
+            row = conn.execute(f"{query} AND id = ?", (task_id,)).fetchone()
+            if row is None or wake_plan(conn, *row) != plan:  # released or re-parked since the probe
                 continue
-            status = _wake_one(conn, s, woke_by=f"unit {unit} ended")
+            status = _wake_one(conn, Schedule(task_id, plan.until, "start", "column", plan.reason),
+                               woke_by=f"unit {plan.unit} ended")
             if status:
-                woke.append((s.task_id, status))
+                woke.append((task_id, status))
     return woke
 
 
