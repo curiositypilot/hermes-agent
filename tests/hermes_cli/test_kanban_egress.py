@@ -187,6 +187,11 @@ def test_dead_proxy_does_not_break_the_worker(tmp_path, server):
     code = CLIENT + textwrap.dedent("""
         import signal
         ask(True)
+        # The proxy logs a connection after its client has the answer: kill it only once that line is there.
+        deadline = time.monotonic() + 20
+        while not any(entry.stat().st_size for entry in os.scandir(sys.argv[2])):
+            assert time.monotonic() < deadline, "the first connection was never logged"
+            time.sleep(0.01)
         for pid in filter(str.isdigit, os.listdir("/proc")):
             try:
                 cmd = open(f"/proc/{pid}/cmdline").read().split("\\0")
@@ -199,7 +204,7 @@ def test_dead_proxy_does_not_break_the_worker(tmp_path, server):
         ask(True)
         ask(False)
     """)
-    done = _run(tmp_path, code, f"127.0.0.1:{server}")
+    done = _run(tmp_path, code, f"127.0.0.1:{server}", str(kbe.egress_log_dir(tmp_path)))
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == [f"200 {SECRET}", "killed", f"200 {SECRET}", f"200 {SECRET}"]
     assert done.stderr.count("WARNING") == 1 and "proxy died" in done.stderr
