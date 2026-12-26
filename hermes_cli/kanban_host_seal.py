@@ -10,10 +10,19 @@ The host's own writers seal inside their write transaction. A writer that change
 goes through :func:`resealing`: it renews only an approval the card already had, so the host's triage
 step cannot approve a forged card.
 
-The status is not part of the seal. Instead the host writes a *hold* for each host-side card it parks
-(``holds/<task id>.json`` next to the seals): what the card waits for, and for a ``scheduled`` card its
-wake plan. Only a release by host code removes it, so a card that SQL made ``ready`` still has its hold
-and does not start (:func:`start_refusal`).
+The seal covers neither the status nor the links, so :func:`start_refusal` reads three more records
+next to it. Only host code writes or removes them. Together the four prove:
+
+- seal, ``<task id>.json``: the host approved this text, project and skills.
+- hold, ``holds/<task id>.json``: the host parked the card; what it waits for, and for a ``scheduled``
+  card its wake plan. A card that SQL made ``ready`` still has it and does not start.
+- finished, a hold of kind ``finished``: the host completed or archived the card. It does not run again
+  until the host reopens it, and it releases the cards that wait for it.
+- waits, ``waits/<task id>.json``: the parents the host must finish first, whatever the board says about
+  their status or the link.
+
+Not covered: a sandboxed parent with an assignee. It finishes itself in the sandbox, so its ``done``
+looks like one another sandboxed worker wrote.
 """
 
 from __future__ import annotations
@@ -42,6 +51,9 @@ logger = logging.getLogger(__name__)
 HOLD_PREFIX = "Sandbox hold:"
 STATUS_REFUSAL = "its status changed without a release by the host"
 _STATUS_HOLD = f"Status hold: {STATUS_REFUSAL}. It was waiting for:"
+_PARENT_REFUSAL = "the host did not finish its parent"
+_PARENT_HOLD = f"Status hold: {_PARENT_REFUSAL}:"
+FINISHED = "finished"
 _ALSO_WAITING = "\nIt was also waiting for:"
 _CARD_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
 CHECK_OFF, CHECK_WARN, CHECK_ENFORCE = "off", "warn", "enforce"
@@ -162,6 +174,7 @@ def seal(conn: sqlite3.Connection, task_id: str) -> bool:
         "sha256": _digest(board, task), "sealed_at": int(time.time()),
         "writer": os.environ.get("HERMES_PROFILE") or "host"})
     _record_parked(conn, task)
+    record_waits(conn, task_id)
     return True
 
 
@@ -192,9 +205,10 @@ def read_hold(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
 def record_hold(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: dict, *, at: Optional[float] = None,
 ) -> None:
-    """Record that the host parked a host-side card (``kind``: ``blocked`` | ``scheduled``); replaces an
-    older hold. ``payload`` is that of the park's event (``reason``, ``until``, ``then``, ``wait``).
-    Call inside the write transaction, after its UPDATE matched."""
+    """Record that the host parked a host-side card (``kind``: ``blocked`` | ``scheduled``), or finished a
+    card (:func:`record_finished`); replaces an older hold. ``payload`` is that of the park's event
+    (``reason``, ``until``, ``then``, ``wait``). Call inside the write transaction, after its UPDATE
+    matched."""
     from hermes_cli import kanban_db as kb
 
     if _is_sandboxed():
@@ -203,23 +217,103 @@ def record_hold(
     task, path = kb.get_task(conn, task_id), _hold_path(conn, task_id)
     if task is None or path is None:
         return
-    # A card that stays in the sandbox needs no hold. One it already has is replaced, never dropped:
-    # SQL may have changed the tenant only for this moment.
-    if host_run_reason(task.tenant, task.skills) is None and not path.exists():
+    # A card that stays in the sandbox needs no hold, but a host-side child may need the proof that it
+    # finished. A hold it already has is replaced, never dropped: SQL may have changed the tenant only
+    # for this moment.
+    if host_run_reason(task.tenant, task.skills) is None and kind != FINISHED and not path.exists():
         return
     record = {key: payload.get(key) for key in ("reason", "until", "then", "wait")}
     _write_record(path, {"kind": kind, **record, "at": time.time() if at is None else at})
 
 
+def record_finished(conn: sqlite3.Connection, task_id: str, *, archived: bool = False) -> None:
+    """The host finished the card. An archived card keeps the question it was parked for, so an
+    archived "no" stays a no."""
+    waiting = _waiting_for(read_hold(conn, task_id)) if archived else ""
+    record_hold(conn, task_id, FINISHED, {"reason": waiting or None})
+
+
 def clear_hold(conn: sqlite3.Connection, task_id: str, *, kind: Optional[str] = None) -> None:
-    """The host released the card: drop its hold (only one of ``kind``, when given)."""
+    """The host released the card: drop its hold (only one of ``kind``, when given). When the hold
+    asked about a forged parent, the release accepts the board: only the parents still open count."""
     if _is_sandboxed():
         logger.debug("%s: hold not cleared, this process is sandboxed", task_id)
         return
-    path = _hold_path(conn, task_id)
-    if path is None or (kind is not None and (read_hold(conn, task_id) or {}).get("kind") != kind):
+    path, hold = _hold_path(conn, task_id), read_hold(conn, task_id)
+    if path is None or hold is None or (kind is not None and hold.get("kind") != kind):
         return
     path.unlink(missing_ok=True)
+    if _waiting_for(hold).startswith(_PARENT_HOLD):
+        record_waits(conn, task_id, replace=True)
+
+
+def forget(conn: sqlite3.Connection, task_id: str) -> None:
+    """The host deleted the card. The seal goes first: without its hold, a row that SQL inserts again
+    with the same text would start."""
+    path = _hold_path(conn, task_id)
+    if _is_sandboxed() or path is None:
+        return
+    board = path.parent.parent
+    for record in (board / path.name, path, board / "waits" / path.name):
+        record.unlink(missing_ok=True)
+
+
+def _waits_path(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
+    """None as for :func:`_hold_path`."""
+    path = _hold_path(conn, task_id)
+    return None if path is None else path.parent.parent / "waits" / path.name
+
+
+def read_waits(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """Parents the host must finish before this card starts. Unreadable: a parent nobody can finish."""
+    path = _waits_path(conn, task_id)
+    if path is None:
+        return []
+    try:
+        return [str(p) for p in json.loads(path.read_text(encoding="utf-8-sig"))["parents"]]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("wait record of %s unreadable; holding the card", task_id, exc_info=True)
+        return ["(its wait record is unreadable)"]
+
+
+def record_waits(conn: sqlite3.Connection, task_id: str, *, replace: bool = False) -> None:
+    """Add the open parents of a host-side card that only the host can finish (``replace``: drop the
+    recorded ones the board no longer shows as open)."""
+    from hermes_cli import kanban_db as kb
+
+    task, path = kb.get_task(conn, task_id), _waits_path(conn, task_id)
+    if _is_sandboxed() or task is None or path is None or host_run_reason(task.tenant, task.skills) is None:
+        return
+    old = read_waits(conn, task_id)
+    new = [] if replace else list(old)
+    for pid, _status in kb.unsatisfied_parents(conn, task_id):
+        parent = kb.get_task(conn, pid)
+        # A sandboxed parent finishes itself in the sandbox, where it can write no record. One that is
+        # blocked with no assignee (a decision card) runs nowhere: only the host can finish it.
+        if pid not in new and parent is not None and (
+                host_run_reason(parent.tenant, parent.skills) is not None
+                or (parent.status == "blocked" and not parent.assignee)):
+            new.append(pid)
+    _write_waits(path, old, new)
+
+
+def drop_wait(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+    """The host removed the link, or deleted the parent."""
+    path = _waits_path(conn, child_id)
+    if _is_sandboxed() or path is None:
+        return
+    old = read_waits(conn, child_id)
+    _write_waits(path, old, [p for p in old if p != parent_id])
+
+
+def _write_waits(path: Path, old: list[str], new: list[str]) -> None:
+    """Skips an unchanged list, so :func:`drop_wait` leaves an unreadable record as it is."""
+    if not new:
+        path.unlink(missing_ok=True)
+    elif new != old:
+        _write_record(path, {"parents": new})
 
 
 def _record_parked(conn: sqlite3.Connection, task: Task) -> None:
@@ -254,6 +348,8 @@ def _waiting_for(hold: Optional[dict]) -> str:
     if hold is None:
         return ""
     reason = str(hold.get("reason") or "").removeprefix(_STATUS_HOLD).strip()
+    if hold.get("kind") == FINISHED:
+        return str(hold.get("reason") or "") or "a reopen by the host (it was finished)"
     if hold.get("kind") == "scheduled":
         until = format_until(hold.get("until"))
         return f"its wake date{' ' + until if until else ''}{': ' + reason if reason else ''}"
@@ -266,11 +362,15 @@ def _labelled(label: str, text: str) -> str:
 
 
 def start_refusal(conn: sqlite3.Connection, task: Task) -> Optional[str]:
-    """Why the host must not start this card, on one line: :func:`refusal`, or its hold is still there."""
+    """Why the host must not start this card, on one line: :func:`refusal`, its hold is still there, or
+    the host did not finish a parent it waits for."""
     reason = refusal(conn, task)
     if reason is not None or _sandbox_is_off() or host_run_reason(task.tenant, task.skills) is None:
         return reason
-    return STATUS_REFUSAL if read_hold(conn, task.id) is not None else None
+    if read_hold(conn, task.id) is not None:
+        return STATUS_REFUSAL
+    unfinished = [p for p in read_waits(conn, task.id) if (read_hold(conn, p) or {}).get("kind") != FINISHED]
+    return f"{_PARENT_REFUSAL}: {', '.join(unfinished)}" if unfinished else None
 
 
 def gate_refusal(conn: sqlite3.Connection, task: Task) -> Optional[str]:
@@ -319,6 +419,8 @@ def _block_reason(conn: sqlite3.Connection, task_id: str, refused: str) -> str:
     waiting = _waiting_for(read_hold(conn, task_id))
     if refused == STATUS_REFUSAL:
         return _labelled(_STATUS_HOLD, waiting)
+    if refused.startswith(_PARENT_REFUSAL):  # start_refusal looks at the parents only when there is no hold
+        return f"Status hold: {refused}"
     if waiting.startswith(HOLD_PREFIX):
         waiting = waiting.partition(_ALSO_WAITING)[2].strip()
     return hold_reason(refused) + (_labelled(_ALSO_WAITING, waiting) if waiting else "")
@@ -382,7 +484,8 @@ def _record_missing(conn: sqlite3.Connection, task_id: str, reason: str) -> None
 def seal_existing(conn: sqlite3.Connection, *, dry_run: bool) -> tuple[list[str], list[str]]:
     """``(sealed, held)`` ids: seal every open host-side card without a matching seal. A card that is,
     or was, held for MB (a ``Sandbox hold:`` line in its body or newest block reason) is skipped.
-    A parked card also gets its hold when it has none."""
+    A card without them also gets its hold, its wait record and, when a finished card has a seal, its
+    ``finished`` record. The board is taken as it is: a parent that is ``done`` now counts as finished."""
     from hermes_cli import kanban_db as kb
 
     sealed: list[str] = []
@@ -397,6 +500,7 @@ def seal_existing(conn: sqlite3.Connection, *, dry_run: bool) -> tuple[list[str]
             if refusal(conn, task) is None:
                 if not dry_run:
                     _record_parked(conn, task)
+                    record_waits(conn, task_id)
                 continue
             row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind IN "
                                "('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
@@ -406,4 +510,14 @@ def seal_existing(conn: sqlite3.Connection, *, dry_run: bool) -> tuple[list[str]
             if not dry_run:
                 seal(conn, task_id)
             sealed.append(task_id)
+        if not dry_run:
+            _record_finished_existing(conn)
     return sealed, held
+
+
+def _record_finished_existing(conn: sqlite3.Connection) -> None:
+    """Finished cards from before the ``finished`` record. One without a seal cannot start anyway."""
+    for row in conn.execute("SELECT id FROM tasks WHERE status IN ('done', 'archived')").fetchall():
+        path = _hold_path(conn, row["id"])
+        if path is not None and (path.parent.parent / path.name).exists() and read_hold(conn, row["id"]) is None:
+            record_finished(conn, row["id"])
