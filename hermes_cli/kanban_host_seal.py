@@ -224,8 +224,9 @@ def clear_hold(conn: sqlite3.Connection, task_id: str, *, kind: Optional[str] = 
 
 def _record_parked(conn: sqlite3.Connection, task: Task) -> None:
     """Hold of a card that is parked and has none, from its row and events: a card created parked, one
-    moved out of the sandbox, one parked before holds existed. A card the failure breaker blocked is
-    left out: the host retries it without a release."""
+    moved out of the sandbox, one parked before holds existed. A card the failure breaker blocked
+    last is left out, sticky trips too: a trip records no hold, and the host may undo it by itself
+    (``recompute_ready``, ``release_outage_blocks``)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_schedule import park_payload, row_plan
 
@@ -235,8 +236,12 @@ def _record_parked(conn: sqlite3.Connection, task: Task) -> None:
         plan = row_plan(conn, task.id, task.scheduled_until, task.scheduled_then)
         record_hold(conn, task.id, "scheduled", park_payload(plan.reason, plan.until, plan.then, plan.unit),
                     at=plan.since)
-    elif task.status == "blocked" and kb._has_sticky_block(conn, task.id):
-        reason = kb._json_dict(kb._row_get(kb._latest_event(conn, task.id, "blocked"), "payload")).get("reason")
+    elif task.status == "blocked":
+        row = conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN "
+                           "('blocked', 'unblocked', 'gave_up') ORDER BY id DESC LIMIT 1", (task.id,)).fetchone()
+        if row is None or row["kind"] != "blocked":
+            return
+        reason = kb._json_dict(row["payload"]).get("reason")
         if reason == "initial_status":
             reason = "a release by hand (it was created blocked; its body says why)"
         record_hold(conn, task.id, "blocked", {"reason": reason})

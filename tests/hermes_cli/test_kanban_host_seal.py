@@ -11,6 +11,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_schedule as ks
 from hermes_cli import kanban_host_seal as khs
+from hermes_cli import kanban_routing as kr
 from hermes_cli.kanban_db_dispatch import dispatch_once
 from hermes_cli.kanban_db_graph import decompose_triage_task
 from tests.hermes_cli import test_kanban_sandbox as base
@@ -400,6 +401,39 @@ def test_a_rewritten_park_event_wakes_nothing(conn, monkeypatch):
     assert _tick(conn) == []
 
 
+def _refused_run(conn, tid):
+    """The rows of one run its provider refused; three such cards in a row are an outage."""
+    now = int(time.time())
+    with kb.write_txn(conn):
+        run = conn.execute(
+            "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at, metadata) "
+            "VALUES (?, 'crashed', 'crashed', ?, ?, ?)",
+            (tid, now - 120, now - 60, json.dumps({"terminal_provider": True}))).lastrowid
+        conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'routed', ?, ?)",
+                     (tid, run, json.dumps({"provider": "prov-a", "model": "m"}), now - 120))
+
+
+@pytest.fixture
+def routed(monkeypatch, all_assignees_spawnable):
+    """Routing on, every card on ``prov-b``: an outage of ``prov-a`` stops no start."""
+    lane = [{"model": "m", "provider": "prov-b"}]
+    cfg = kr.load_routing_config({"routing": {
+        "enabled": True, "escalate": False, "tiers": {"S": lane, "M": lane}, "review": lane}})
+    monkeypatch.setattr(kr, "load_routing_config", lambda kanban_cfg=None: cfg)
+    monkeypatch.setattr(kr, "pool_availability", lambda *a, **k: kr.Availability(True, "ok"))
+
+
+@pytest.mark.parametrize("park", [_blocked, _scheduled])
+def test_a_forged_provider_outage_releases_no_parked_card(conn, routed, park):
+    tid = park(conn)
+    status, hold = kb.get_task(conn, tid).status, khs.read_hold(conn, tid)
+    for card in ("t_x1", "t_x2", tid):
+        _refused_run(conn, card)
+    _event(conn, tid, "gave_up", terminal_provider=True)
+    assert _tick(conn) == []
+    assert (kb.get_task(conn, tid).status, khs.read_hold(conn, tid)) == (status, hold)
+
+
 def test_an_unblock_in_a_sandboxed_process_does_not_release(conn, monkeypatch):
     tid = _blocked(conn)
     with monkeypatch.context() as sandboxed:
@@ -513,6 +547,34 @@ def test_a_card_the_breaker_blocked_recovers(conn):
     with kb.write_txn(conn):
         khs.seal(conn, tid)
     assert _tick(conn, failure_limit=5) == [tid]
+
+
+def _answered(conn):
+    tid = _blocked(conn)
+    assert _RELEASES["promote"](conn, tid)  # leaves no ``unblocked`` event
+    return tid
+
+
+@pytest.mark.parametrize("card", [_create, _answered])
+def test_a_card_a_real_outage_blocked_is_released_also_after_seal_existing(conn, monkeypatch, routed, card):
+    tid = card(conn)
+    task = kb.claim_task(conn, tid, claimer=f"{kb._claimer_id().split(':', 1)[0]}:w")
+    pid = 71000 + task.current_run_id
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "routed", {"provider": "prov-a", "model": "m"}, run_id=task.current_run_id)
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, tid))
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    kbd._record_worker_exit(pid, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE << 8)
+    kbd.detect_crashed_workers(conn)
+    assert kb.get_task(conn, tid).status == "blocked" and _events(conn, tid, "gave_up")[-1]["sticky"]
+
+    khs.seal_existing(conn, dry_run=False)
+    assert khs.read_hold(conn, tid) is None
+    assert _tick(conn) == []  # one refused card is no outage
+    for other in ("t_x1", "t_x2"):
+        _refused_run(conn, other)
+    assert _tick(conn) == [tid]
 
 
 @pytest.mark.parametrize("kind", ["scratch", "dir", "worktree"])
