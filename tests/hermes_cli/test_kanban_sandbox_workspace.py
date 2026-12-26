@@ -221,8 +221,6 @@ def test_a_planted_git_file_does_not_open_another_git_dir(host, target):
     (app / ".git").write_text(f"gitdir: {git}\n")
     (got, own), warning = _work(host, app, [["write", str(git / "commondir")], ["write", str(app / "f")]], [app])
     assert own == "ok" and "git dir" in warning and str(git) in warning
-    if target == "root" and not host.moved:
-        return  # the whole root, .git included, stays writable until the board has moved
     assert "Read-only" in got and not (git / "commondir").exists()
 
 

@@ -89,15 +89,15 @@ def _in_sandbox(host, *batches, workspace=None, between=None):
 @needs_bwrap
 def test_control_paths_refuse_a_write_and_the_rest_stays_writable(host):
     root, mine = host.root, host.root / "profiles" / "mine"
+    # .git/commondir would let the worker choose the hooks the next host commit runs.
     # scripts/, hooks/, plugins/ and bin/ do not exist on this host: the worker must not create them.
     closed = [str(home / name) for home in (root, mine, root / "profiles" / "other") for name in kbs.CONTROL_DIRS]
     closed = [f"{d}/new/f" for d in closed] + [f"{d}/f" for d in closed]
     closed += [str(home / name) for home in (root, mine) for name in kbs.CONTROL_FILES]
     closed += [str(root / p) for p in ("hermes-agent/run_agent.py", ".git/hooks/post-commit", ".git/config",
-                                       "cron/jobs.json", "profiles/new/cron/jobs.json")]
+                                       ".git/index", ".git/commondir", "cron/jobs.json", "profiles/new/cron/jobs.json")]
     opened = [str(root / p) for p in ("kanban.db", "data/f", "profiles/mine/logs/f")]
-    # .git/commondir would let the worker choose the hooks the next host commit runs.
-    rest = [str(root / p) for p in ("skills/f", "profiles/mine/state.db", ".git/index", ".git/commondir")]
+    rest = [str(root / p) for p in ("skills/f", "profiles/mine/state.db")]
     closed, opened = (closed + rest, opened) if host.moved else (closed, opened + rest)
     got_closed, got_open = _in_sandbox(host, [["write", p] for p in closed], [["write", p] for p in opened])
     assert {p: r for p, r in zip(closed, got_closed) if "Read-only file system" not in r} == {}
