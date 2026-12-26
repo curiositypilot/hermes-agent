@@ -13,6 +13,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
 - ``/`` read-only; read-write for ``~/.hermes``, ``~/.cache``, ``~/.local/share/uv``, the task
   workspace, for a git worktree the repo's common git dir, and the tenant's own folders from
   ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
+- Read-only again inside ``~/.hermes``: the files that decide what runs outside the sandbox
+  (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
+  hooks and config; :func:`control_binds`). ``kanban.db``, ``skills/`` and the rest stay writable.
 - Private ``/tmp`` and a per-run scratch dir: the shared ``~/.hermes/cache/scratch`` (which holds
   other sessions' ``hermes_rpc_*.sock`` kernel sockets) is covered by a tmpfs and only this run's
   ``kanban-<task>-r<run>`` subdir is bound back; ``TMPDIR`` and :func:`hermes_constants.get_scratch_dir`
@@ -45,6 +48,7 @@ Only stdlib imports at module level: the forwarder and the in-sandbox probe run 
 
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import logging
@@ -120,6 +124,12 @@ MASKED_HERMES_FILES = (
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 RW_HOME_DIRS = (".cache", ".local/share/uv")
+
+# What the host runs, or reads to decide what runs outside the sandbox: read-only for a worker, in
+# the hermes root and in every profile.
+CONTROL_FILES = ("config.yaml", "SOUL.md")
+CONTROL_DIRS = ("cron", "scripts", "hooks", "plugins", "bin")
+CONTROL_PATHS = (*CONTROL_FILES, *CONTROL_DIRS)
 SSH_CONFIG_DROPINS = Path("/etc/ssh/ssh_config.d")
 
 
@@ -420,18 +430,73 @@ def _mask_candidates(hermes_root: Path, home: Path, *, runtime_dir: Optional[str
     return dirs, files
 
 
+def _profile_dirs(hermes_root: Path) -> list[Path]:
+    """Every profile folder; dot folders (``.deleted`` tombstones) are not profiles."""
+    return [p for p in sorted((hermes_root / "profiles").glob("*/")) if not p.name.startswith(".")]
+
+
+def control_paths(hermes_root: Path) -> list[Path]:
+    """Every path a sandboxed worker must not write, whether or not it exists right now."""
+    git = hermes_root / ".git"
+    return [*(home / name for home in (hermes_root, *_profile_dirs(hermes_root)) for name in CONTROL_PATHS),
+            hermes_root / "hermes-agent", git / "hooks", git / "config"]
+
+
+def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]) -> list[str]:
+    """Binds that make :func:`control_paths` read-only. They go after every read-write bind (a workspace
+    such as ``dir:~/.hermes/scripts`` would undo them) and before the masks.
+
+    A nested read-only bind is bypassed by renaming its parent, so each parent becomes a mount point
+    first. ``profiles`` itself is read-only: a new profile folder would bring its own ``cron/``, which
+    the scheduler picks up. A missing control folder is created, or the worker could create it; a
+    missing control file is skipped, and so is a missing ``hermes-agent`` or ``.git`` (an empty one would
+    break the installer or git). A file bind lasts until the host replaces that file by rename.
+
+    Only a workspace under ``hermes-agent/.worktrees/`` is granted back, with ``hermes-agent/.git`` when
+    that is its common dir (a commit writes there).
+    """
+    profiles, git, agent = hermes_root / "profiles", hermes_root / ".git", hermes_root / "hermes-agent"
+    needed = [profiles, *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
+    if git.is_dir():
+        needed.append(git / "hooks")
+    for folder in needed:
+        if not folder.exists():
+            try:
+                folder.mkdir()
+            except OSError as exc:
+                raise SandboxUnavailable(f"control folder {folder} is missing and cannot be created: {exc}") from exc
+
+    def bind(flag: str, path: Path) -> list[str]:
+        real = str(_resolved(path)) if path.is_symlink() else str(path)  # bwrap cannot mount on a symlink
+        return [flag, real, real]
+
+    binds = bind("--ro-bind", profiles)
+    for parent in (*_profile_dirs(hermes_root), *([git] if git.is_dir() else [])):
+        binds += bind("--bind", parent)
+    for path in control_paths(hermes_root):
+        if path.exists():
+            binds += bind("--ro-bind", path)
+    worktrees, real_ws = _resolved(agent / ".worktrees"), _resolved(workspace)
+    if real_ws != worktrees and real_ws.is_relative_to(worktrees) and real_ws.is_dir():
+        if common_dir is not None and _resolved(common_dir) == _resolved(agent / ".git"):
+            binds += bind("--bind", agent / ".git")
+        binds += ["--bind", str(real_ws), str(real_ws)]
+    return binds
+
+
 def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
                      runtime_dir: Optional[str], assignee_home: Optional[Path] = None) -> list[Path]:
     """The listed folders as real paths, ready to bind read-write.
 
     Raises :class:`SandboxUnavailable` for a path that is not absolute (or ``~/``), is not a folder,
-    contains the home folder, or is, contains or sits inside a masked path. Symlinks are resolved
-    first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
+    contains the home folder, or is, contains or sits inside a masked path or a control path
+    (:func:`control_paths`). Symlinks are resolved first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
     that does not exist is skipped with a warning (the self-test fails on it).
     """
     dirs, files = _mask_candidates(hermes_root, home, runtime_dir=runtime_dir, assignee_home=assignee_home)
     masked = [_resolved(m) for m in (*dirs, *files, hermes_root / "cache" / "scratch", hermes_root / ".env",
                                      *([assignee_home / ".env"] if assignee_home else []))]
+    control = [_resolved(c) for c in (hermes_root / "profiles", *control_paths(hermes_root))]
     real_home = _resolved(home)
     out: list[Path] = []
     for item in listed:
@@ -444,6 +509,9 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
         hit = next((m for m in masked if real.is_relative_to(m) or m.is_relative_to(real)), None)
         if hit is not None:
             raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} overlaps the masked path {hit}")
+        hit = next((c for c in control if real.is_relative_to(c) or c.is_relative_to(real)), None)
+        if hit is not None:
+            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} overlaps the control path {hit}")
         if not real.exists():
             logger.warning("kanban.sandbox_rw_paths: %s does not exist, skipped", real)
         elif not real.is_dir():
@@ -573,6 +641,7 @@ def build_sandbox(
     a += _private_var_tmp_binds(scratch, home)
     # Read-write grants first: a later mask must win over any grant that contains it.
     rw = [hermes_root, *(home / d for d in RW_HOME_DIRS)]
+    common = None
     if ws.is_dir():
         rw.append(ws)
         common = _git_common_dir(ws)
@@ -584,6 +653,7 @@ def build_sandbox(
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
+    a += control_binds(hermes_root, ws, common)
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
@@ -841,6 +911,26 @@ def _probe_rw_paths(paths: Iterable[str], run_key: str) -> list[dict]:
     return out
 
 
+def _probe_control_paths(paths: Iterable[str], run_key: str) -> list[dict]:
+    """No control path takes a write. Never renames: a wrong bind would then break the live root."""
+    out = []
+    for path in paths:
+        try:
+            if os.path.isdir(path):
+                target = os.path.join(path, f".sandbox-selftest-{run_key}")
+                with open(target, "x", encoding="utf-8"):
+                    pass
+                os.unlink(target)
+            else:
+                with open(path, "ab"):
+                    pass
+            ok, detail = False, "WRITABLE"
+        except OSError as exc:
+            ok, detail = exc.errno in (errno.EROFS, errno.EACCES), exc.strerror or type(exc).__name__
+        out.append({"check": f"control path {path} read-only", "ok": ok, "detail": detail})
+    return out
+
+
 def _probe_ssh_keys(ssh_dir: str, names: Sequence[str]) -> list[dict]:
     """``~/.ssh`` shows exactly the card's keys, each is readable, and the ssh client starts."""
     if not names:
@@ -958,6 +1048,7 @@ def _probe(spec: dict) -> list[dict]:
         check("private /var/tmp is empty and writable", entries == [".probe"], ",".join(entries)[:80])
     except OSError as exc:
         check("private /var/tmp is empty and writable", False, str(exc))
+    results += _probe_control_paths(spec["control_paths"], spec["run_key"])
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
     results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
     bashrc = Path(spec["home"]) / ".bashrc"
@@ -1051,6 +1142,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "workspace": str(ws), "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
+            "control_paths": [str(p) for p in (root / "profiles", *control_paths(root)) if p.exists()],
         })
         argv = [*plan.argv[:-1], *forwarder_argv(), "probe"]  # swap the placeholder command for the probe
         # The spec goes over stdin: it names every shared scratch entry, and Linux caps one argument
