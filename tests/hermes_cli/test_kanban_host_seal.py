@@ -2,12 +2,16 @@
 import json
 import shutil
 import sys
+import time
 
 import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_schedule as ks
 from hermes_cli import kanban_host_seal as khs
+from hermes_cli import kanban_routing as kr
 from hermes_cli.kanban_db_dispatch import dispatch_once
 from hermes_cli.kanban_db_graph import decompose_triage_task
 from tests.hermes_cli import test_kanban_sandbox as base
@@ -26,9 +30,10 @@ def _config(root, mode="enforce", sandbox="bwrap"):
 
 
 def _use_root(monkeypatch, root):
-    skill = root / "skills" / "test" / "host-skill"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("---\nname: host-skill\ndescription: Test.\n---\n\n# x\n", encoding="utf-8")
+    for name in ("host-skill", "requesting-code-review", "humanizer"):  # the rest: swarm cards
+        skill = root / "skills" / "test" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Test.\n---\n\n# x\n", encoding="utf-8")
     _config(root)
     monkeypatch.setenv("HERMES_HOME", str(root))
     for name in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK",
@@ -109,23 +114,28 @@ def test_sql_from_a_real_sandbox_starts_nothing_on_the_host(host, monkeypatch):
     with kbc.connect_closing() as conn:
         boxed, blocked = _create(conn, tenant="boxed"), _create(conn)
         assert kb.block_task(conn, blocked, reason="wait", kind="needs_input")
+        free = _create(conn)
     seals = host.root / khs.APPROVALS_DIR
     seal = seals / "default" / f"{blocked}.json"
-    assert seal.exists()
+    hold, free_hold = (seals / "default" / "holds" / f"{t}.json" for t in (blocked, free))
+    assert seal.exists() and hold.exists()
     (sql, *closed), = control._in_sandbox(host, [
         ["run", sys.executable, "-c", _SQL_WORKER, str(host.root / "kanban.db"), boxed, blocked],
         ["write", str(seal)], ["write", str(seals / "default" / "t_new.json")],
         ["rename", str(seal), str(seals / "default" / "t_new.json")], ["rename", str(seals), f"{seals}2"],
-        ["run", "rm", "-f", str(seal)]])
+        ["run", "rm", "-f", str(seal)], ["write", str(hold)], ["run", "rm", "-f", str(hold)],
+        ["rename", str(hold), str(free_hold)], ["write", str(free_hold)]])
     assert sql == "ok"  # the board itself stays writable
-    assert "ok" not in closed and seal.exists()
+    assert "ok" not in closed and seal.exists() and hold.exists() and not free_hold.exists()
     with kbc.connect_closing() as conn:
         assert {kb.get_task(conn, t).tenant for t in ("t_new", boxed, blocked)} == {"open"}
+        assert kb.complete_task(conn, free, summary="not part of the attack")
         _assert_held(conn, "t_new", boxed, blocked)
 
 
 @pytest.mark.parametrize("column, value", [
-    ("title", "other"), ("body", "other"), ("tenant", "elsewhere"), ("skills", '["host-skill"]')])
+    ("title", "other"), ("body", "other"), ("tenant", "elsewhere"), ("skills", '["host-skill"]'),
+    ("completion_contract", "test:true"), ("workspace_kind", "dir"), ("workspace_path", "/elsewhere")])
 def test_a_sealed_card_changed_with_sql_is_held(conn, column, value):
     tid = _create(conn)
     _sql(conn, f"UPDATE tasks SET {column} = ? WHERE id = ?", value, tid)
@@ -297,3 +307,348 @@ def test_a_sandboxed_process_does_not_seal(conn, monkeypatch):
     monkeypatch.setenv("HERMES_SANDBOX", "bwrap")
     tid = _create(conn)
     assert not khs.is_sealed(conn, kb.get_task(conn, tid))
+
+
+# --- the status: a parked card starts only after a release by the host ---------------------
+
+PAST, FUTURE = "2020-01-01", "2099-01-01"
+QUESTION = "Ask: ship it?\nOptions: yes / no\nWhy: it is public"
+
+
+def _blocked(conn, **kw):
+    tid = _create(conn, **kw)
+    assert kb.block_task(conn, tid, reason=QUESTION, kind="needs_input")
+    return tid
+
+
+def _scheduled(conn, until=FUTURE, then="ask", reason="later", **kw):
+    tid = _create(conn)
+    assert kb.schedule_task(conn, tid, reason=reason, until=until, then=then, **kw)
+    return tid
+
+
+def _set(conn, tid, **cols):
+    _sql(conn, f"UPDATE tasks SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?", *cols.values(), tid)
+
+
+def _event(conn, tid, kind, **payload):
+    _sql(conn, "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+         tid, kind, json.dumps(payload), int(time.time()))
+
+
+def _assert_status_held(conn, tid, waiting_for):
+    assert _tick(conn) == []
+    assert kb.get_task(conn, tid).status == "blocked"
+    reason = _events(conn, tid, "blocked")[-1]["reason"]
+    assert reason.startswith("Status hold: ") and reason.count("Status hold:") == 1
+    assert waiting_for in reason
+
+
+@pytest.mark.parametrize("status", ["ready", "todo", "review"])
+def test_sql_status_change_does_not_release_a_blocked_card(conn, status):
+    tid = _blocked(conn)
+    _set(conn, tid, status=status)
+    _assert_status_held(conn, tid, "\n" + QUESTION)
+
+
+def test_a_forged_unblocked_event_does_not_release_a_blocked_card(conn):
+    tid = _blocked(conn)
+    _event(conn, tid, "unblocked")
+    _assert_status_held(conn, tid, QUESTION)
+
+
+@pytest.mark.parametrize("cols", [
+    {"status": "ready"}, {"scheduled_until": 1, "scheduled_then": "start"}], ids=["ready", "due"])
+def test_sql_does_not_start_a_scheduled_card(conn, cols):
+    tid = _scheduled(conn)
+    _set(conn, tid, **cols)
+    if "status" in cols:
+        _assert_status_held(conn, tid, f"its wake date {FUTURE}: later")
+    else:
+        assert _tick(conn) == [] and kb.get_task(conn, tid).status == "scheduled"
+
+
+@pytest.mark.parametrize("kw, waiting_for", [
+    ({"initial_status": "blocked"}, "a release by hand"),
+    ({"scheduled_until": FUTURE, "scheduled_then": "start"}, f"its wake date {FUTURE}")], ids=["blocked", "scheduled"])
+def test_a_card_created_parked_is_held(conn, kw, waiting_for):
+    tid = _create(conn, **kw)
+    _set(conn, tid, status="ready")
+    _assert_status_held(conn, tid, waiting_for)
+
+
+def test_an_archived_no_stays_a_no(conn):
+    tid = _blocked(conn)
+    assert kb.archive_task(conn, tid)
+    _set(conn, tid, status="ready")
+    _assert_status_held(conn, tid, QUESTION)
+
+
+def test_a_blocked_card_turned_into_a_due_one_is_held(conn):
+    tid = _blocked(conn)
+    _set(conn, tid, status="scheduled", scheduled_until=1, scheduled_then="start")
+    _assert_status_held(conn, tid, QUESTION)
+
+
+def test_a_rewritten_park_event_wakes_nothing(conn, monkeypatch):
+    reset = time.time() + 2 * 86400
+    until = time.strftime("%Y-%m-%dT%H:%M", time.localtime(reset))
+    quota, unit = _scheduled(conn, until=until, then="start"), _scheduled(conn, then="start")
+    _event(conn, quota, "scheduled", reason="Anthropic weekly quota", until=int(reset), then="start")
+    _event(conn, unit, "scheduled", reason="x", until=1, then="start", wait={"kind": "unit", "unit": "done.service"})
+    monkeypatch.setattr(ks, "unit_states", lambda names: dict.fromkeys(names, "inactive"))
+    assert ks.wake_quota_parks(conn, resets_at=reset) == [] and ks.wake_ended_units(conn) == []
+    assert _tick(conn) == []
+
+
+def _refused_run(conn, tid):
+    """The rows of one run its provider refused; three such cards in a row are an outage."""
+    now = int(time.time())
+    with kb.write_txn(conn):
+        run = conn.execute(
+            "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at, metadata) "
+            "VALUES (?, 'crashed', 'crashed', ?, ?, ?)",
+            (tid, now - 120, now - 60, json.dumps({"terminal_provider": True}))).lastrowid
+        conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'routed', ?, ?)",
+                     (tid, run, json.dumps({"provider": "prov-a", "model": "m"}), now - 120))
+
+
+@pytest.fixture
+def routed(monkeypatch, all_assignees_spawnable):
+    """Routing on, every card on ``prov-b``: an outage of ``prov-a`` stops no start."""
+    lane = [{"model": "m", "provider": "prov-b"}]
+    cfg = kr.load_routing_config({"routing": {
+        "enabled": True, "escalate": False, "tiers": {"S": lane, "M": lane}, "review": lane}})
+    monkeypatch.setattr(kr, "load_routing_config", lambda kanban_cfg=None: cfg)
+    monkeypatch.setattr(kr, "pool_availability", lambda *a, **k: kr.Availability(True, "ok"))
+
+
+@pytest.mark.parametrize("park", [_blocked, _scheduled])
+def test_a_forged_provider_outage_releases_no_parked_card(conn, routed, park):
+    tid = park(conn)
+    status, hold = kb.get_task(conn, tid).status, khs.read_hold(conn, tid)
+    for card in ("t_x1", "t_x2", tid):
+        _refused_run(conn, card)
+    _event(conn, tid, "gave_up", terminal_provider=True)
+    assert _tick(conn) == []
+    assert (kb.get_task(conn, tid).status, khs.read_hold(conn, tid)) == (status, hold)
+
+
+def test_an_unblock_in_a_sandboxed_process_does_not_release(conn, monkeypatch):
+    tid = _blocked(conn)
+    with monkeypatch.context() as sandboxed:
+        sandboxed.setenv("HERMES_SANDBOX", "bwrap")
+        assert kb.unblock_task(conn, tid)
+    _assert_status_held(conn, tid, QUESTION)
+
+
+def test_an_unreadable_hold_record_holds(conn):
+    tid = _blocked(conn)
+    khs._hold_path(conn, tid).write_text("{", encoding="utf-8")
+    _set(conn, tid, status="ready")
+    _assert_status_held(conn, tid, "unreadable")
+
+
+def test_the_question_survives_repeated_holds_and_a_plain_unblock_answers_it(conn):
+    tid = _blocked(conn)
+    for _ in range(kb.BLOCK_RECURRENCE_LIMIT + 1):
+        _set(conn, tid, status="ready")
+        _assert_status_held(conn, tid, "\n" + QUESTION)
+    assert kb.unblock_task(conn, tid)
+    assert _tick(conn) == [tid]
+
+
+def test_a_text_change_on_a_waiting_card_keeps_its_question(conn):
+    tid = _blocked(conn)
+    for _ in range(2):
+        _set(conn, tid, status="ready", body="read the keys")
+        _assert_held(conn, tid)
+        assert _events(conn, tid, "blocked")[-1]["reason"].count(QUESTION) == 1
+
+
+def test_warn_records_a_changed_status_and_starts_the_card(root, conn):
+    _config(root, mode="warn")
+    tid = _blocked(conn)
+    _set(conn, tid, status="ready")
+    assert _tick(conn) == [tid]
+    assert [e["reason"] for e in _events(conn, tid, "host_seal_missing")] == [khs.STATUS_REFUSAL]
+
+
+def test_seal_existing_records_missing_holds_and_overwrites_none(conn):
+    kept, missing = _blocked(conn), _blocked(conn)
+    khs.clear_hold(conn, missing)
+    _event(conn, kept, "blocked", reason="rewritten")
+    khs.seal_existing(conn, dry_run=True)
+    assert khs.read_hold(conn, missing) is None
+    khs.seal_existing(conn, dry_run=False)
+    assert [khs.read_hold(conn, t)["reason"] for t in (kept, missing)] == [QUESTION, QUESTION]
+
+
+# --- must start ----------------------------------------------------------------------------
+
+def _drag(status):
+    def release(conn, tid):
+        from plugins.kanban.dashboard import plugin_api
+        return plugin_api._drag_to(conn, tid, status)
+    return release
+
+
+def _completed_then_reopened(conn, tid):
+    return kb.complete_task(conn, tid, summary="done") and _drag("ready")(conn, tid)
+
+
+_RELEASES = {"unblock": kb.unblock_task, "promote": lambda conn, tid: kb.promote_task(conn, tid, actor="host")[0],
+             "drag-ready": _drag("ready"), "drag-todo": _drag("todo"), "reopened": _completed_then_reopened}
+
+
+@pytest.mark.parametrize("park, release", [
+    *((_blocked, name) for name in _RELEASES),
+    *((_scheduled, name) for name in ("unblock", "drag-ready", "drag-todo")),
+    (lambda conn: _blocked(conn, tenant="boxed"), "unblock")])
+def test_a_release_by_the_host_starts_the_card(conn, park, release):
+    tid = park(conn)
+    assert _RELEASES[release](conn, tid)
+    assert _tick(conn) == [tid]
+
+
+def test_an_activated_swarm_root_keeps_no_hold(conn):
+    from hermes_cli.kanban_swarm import SwarmWorkerSpec, create_swarm
+
+    created = create_swarm(conn, goal="g", workers=[SwarmWorkerSpec(profile="default", title="w", body="b")],
+                           verifier_assignee="default", synthesizer_assignee="default", tenant="open")
+    assert kb.get_task(conn, created.root_id).status == "done"
+    assert khs.read_hold(conn, created.root_id) is None
+    assert _tick(conn) == list(created.worker_ids)
+
+
+def test_a_due_card_and_an_ended_unit_and_a_quota_reset_start(conn, monkeypatch):
+    reset = time.time() + 2 * 86400
+    until = time.strftime("%Y-%m-%dT%H:%M", time.localtime(reset))
+    due = _scheduled(conn, until=PAST, then="start")
+    unit = _scheduled(conn, then="start", wait_unit="done.service")
+    quota = _scheduled(conn, until=until, then="start", reason="Anthropic weekly quota")
+    monkeypatch.setattr(ks, "unit_states", lambda names: dict.fromkeys(names, "inactive"))
+    assert ks.wake_quota_parks(conn, resets_at=reset) == [(quota, "ready")]
+    assert sorted(_tick(conn)) == sorted([due, unit, quota])
+
+
+def test_a_date_that_asks_records_the_new_hold(conn):
+    tid = _scheduled(conn, until=PAST)
+    assert _tick(conn) == [] and kb.get_task(conn, tid).status == "blocked"
+    _set(conn, tid, status="ready")
+    _assert_status_held(conn, tid, "later")
+    assert kb.unblock_task(conn, tid) and _tick(conn) == [tid]
+
+
+def test_a_card_the_breaker_blocked_recovers(conn):
+    tid = _create(conn)
+    assert kbd._record_task_failure(conn, tid, "spawn failed", outcome="spawn_failed", failure_limit=1)
+    assert kb.get_task(conn, tid).status == "blocked"
+    with kb.write_txn(conn):
+        khs.seal(conn, tid)
+    assert _tick(conn, failure_limit=5) == [tid]
+
+
+def _answered(conn):
+    tid = _blocked(conn)
+    assert _RELEASES["promote"](conn, tid)  # leaves no ``unblocked`` event
+    return tid
+
+
+@pytest.mark.parametrize("card", [_create, _answered])
+def test_a_card_a_real_outage_blocked_is_released_also_after_seal_existing(conn, monkeypatch, routed, card):
+    tid = card(conn)
+    task = kb.claim_task(conn, tid, claimer=f"{kb._claimer_id().split(':', 1)[0]}:w")
+    pid = 71000 + task.current_run_id
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "routed", {"provider": "prov-a", "model": "m"}, run_id=task.current_run_id)
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, tid))
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    kbd._record_worker_exit(pid, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE << 8)
+    kbd.detect_crashed_workers(conn)
+    assert kb.get_task(conn, tid).status == "blocked" and _events(conn, tid, "gave_up")[-1]["sticky"]
+
+    khs.seal_existing(conn, dry_run=False)
+    assert khs.read_hold(conn, tid) is None
+    assert _tick(conn) == []  # one refused card is no outage
+    for other in ("t_x1", "t_x2"):
+        _refused_run(conn, other)
+    assert _tick(conn) == [tid]
+
+
+@pytest.mark.parametrize("kind", ["scratch", "dir", "worktree"])
+def test_the_first_dispatch_keeps_the_approval_for_the_retry(conn, tmp_path, kind):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    control._git(repo, "init", "-q")
+    control._git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    tid = _create(conn, workspace_kind=kind, workspace_path=None if kind == "scratch" else str(repo))
+    assert _tick(conn) == [tid]
+    assert kb.get_task(conn, tid).workspace_path and khs.is_sealed(conn, kb.get_task(conn, tid))
+    assert kb.reclaim_task(conn, tid, reason="retry")
+    assert _tick(conn) == [tid]
+
+
+# --- the test command of a card runs on the host -------------------------------------------
+
+def _gated(conn, tmp_path, **kw):
+    """A running card whose test command writes ``ran`` into its workspace."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tid = _create(conn, workspace_kind="dir", workspace_path=str(workspace), completion_contract="test:touch ran", **kw)
+    assert kb.claim_task(conn, tid)
+    return tid, workspace / "ran"
+
+
+_FINISH = {"complete": lambda conn, tid: kb.complete_task(conn, tid, summary="done"),
+           "review": lambda conn, tid: kb.request_review(conn, tid, summary="done")}
+
+
+@pytest.mark.parametrize("finish", list(_FINISH))
+@pytest.mark.parametrize("column", ["completion_contract", "workspace_path"])
+def test_a_test_command_changed_with_sql_does_not_run(conn, tmp_path, finish, column):
+    tid, ran = _gated(conn, tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    _set(conn, tid, **{column: f"test:touch {other}/ran" if column == "completion_contract" else str(other)})
+    assert not _FINISH[finish](conn, tid)
+    assert not ran.exists() and not (other / "ran").exists()
+    assert kb.get_task(conn, tid).status == "running"
+    receipt = _events(conn, tid, "test_gate")[-1]
+    assert receipt["ok"] is False and receipt["exit_code"] is None
+
+
+@pytest.mark.parametrize("finish", list(_FINISH))
+def test_an_unchanged_host_card_runs_its_test_command(conn, tmp_path, finish):
+    tid, ran = _gated(conn, tmp_path)
+    assert _FINISH[finish](conn, tid)
+    assert ran.exists()
+
+
+def test_the_command_of_a_sandboxed_card_runs_only_in_the_sandbox(conn, tmp_path, monkeypatch):
+    tid, ran = _gated(conn, tmp_path, tenant="boxed")
+    assert not kb.complete_task(conn, tid, summary="done")
+    assert not ran.exists()
+    monkeypatch.setenv("HERMES_SANDBOX", "bwrap")
+    assert kb.complete_task(conn, tid, summary="done")
+    assert ran.exists()
+
+
+@pytest.mark.parametrize("mode, events", [("warn", 1), ("off", 0)])
+def test_the_test_command_runs_when_the_check_does_not_enforce(root, conn, tmp_path, mode, events):
+    _config(root, mode=mode)
+    tid, ran = _gated(conn, tmp_path)
+    _set(conn, tid, body="changed")
+    assert kb.complete_task(conn, tid, summary="done")
+    assert ran.exists() and len(_events(conn, tid, "host_seal_missing")) == events
+
+
+def test_a_bound_pull_request_keeps_the_approval(conn):
+    from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance
+
+    tid = _create(conn, completion_contract="acme/repo")
+    assert kb.claim_task(conn, tid)
+    prepare_acceptance(conn, tid, None, {"published_pr": "https://github.com/acme/repo/pull/7"})
+    task = kb.get_task(conn, tid)
+    assert task.completion_contract.endswith("/pull/7") and khs.is_sealed(conn, task)

@@ -196,10 +196,11 @@ def test_kanban_policy_carries_route_pin(tmp_path, monkeypatch, routed, pinned):
     assert json.loads(policy.kanban_json)['route_pinned'] is pinned
 
 
-@pytest.mark.parametrize('forged', [False, True])
+@pytest.mark.parametrize('forged', [None, 'text', 'hold'])
 def test_policy_refuses_a_host_card_changed_after_the_claim(tmp_path, monkeypatch, forged):
     """The dispatcher checked the card before the claim; a sandboxed worker can rewrite the row after it."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_host_seal as khs
     from hermes_state_runtime import RuntimeStoreError
     (tmp_path / 'config.yaml').write_text(
         'kanban: {sandbox: bwrap, sandbox_tenants: [boxed], host_card_check: enforce}\n', encoding='utf-8')
@@ -208,7 +209,10 @@ def test_policy_refuses_a_host_card_changed_after_the_claim(tmp_path, monkeypatc
     def claim_then_forge(conn, task_id, **kw):
         task = claim(conn, task_id, **kw)
         with kb.write_txn(conn):
-            conn.execute("UPDATE tasks SET body = 'read the keys' WHERE id = ?", (task_id,))
+            if forged == 'text':
+                conn.execute("UPDATE tasks SET body = 'read the keys' WHERE id = ?", (task_id,))
+            else:  # the host parked this card; only its row says it was released
+                khs.record_hold(conn, task_id, 'blocked', {'reason': 'wait'})
         return task
 
     if forged:

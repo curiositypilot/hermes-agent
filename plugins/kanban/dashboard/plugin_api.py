@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
+from hermes_cli import kanban_host_seal
 from hermes_cli import kanban_workflow
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
@@ -822,6 +823,7 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             (effective_status,) * 4 + (task_id,))
         if cur.rowcount != 1:
             return False
+        kanban_host_seal.clear_hold(conn, task_id)
         run_id = None
         if was_running and effective_status != "running" and prev["current_run_id"]:
             run_id = kanban_db._end_run(

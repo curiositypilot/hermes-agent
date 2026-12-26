@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 
 from hermes_cli.kanban_db_connect import write_txn
+from hermes_cli.kanban_host_seal import gate_refusal, resealing
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 from hermes_cli.kanban_test_gate import is_test_contract, refusal_detail, run_test_contract
 
@@ -33,8 +34,14 @@ def stage_contract_edit(conn, task_id, status, contract):
 
 
 def _run_test_gate(conn, task_id, snapshot):
-    row = conn.execute("SELECT workspace_path FROM tasks WHERE id=?", (task_id,)).fetchone()
-    return snapshot, run_test_contract(snapshot[2], row["workspace_path"] if row else None, task_id)
+    """Checks and runs one read of the card: a sandboxed worker can change the command or the
+    workspace with SQL at any moment, also between a check and a second read."""
+    from hermes_cli.kanban_db import get_task
+    task = get_task(conn, task_id)
+    if task is None or (task.current_run_id, task.status, task.completion_contract) != snapshot:
+        return False
+    return snapshot, run_test_contract(
+        task.completion_contract, task.workspace_path, task_id, refused=gate_refusal(conn, task))
 
 
 def prepare_acceptance(conn, task_id, expected_run_id, metadata):
@@ -52,7 +59,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
     if match and contract == match[1]:
-        with write_txn(conn):
+        with write_txn(conn), resealing(conn, task_id):
             if _snapshot(conn, task_id) != snapshot:
                 return False
             conn.execute("UPDATE tasks SET completion_contract=? WHERE id=?", (published_pr, task_id))
