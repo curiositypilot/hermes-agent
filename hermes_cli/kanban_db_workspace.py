@@ -289,8 +289,8 @@ def _lexical_path(path: Path | str) -> Path:
     return Path(_path_key(os.path.abspath(path)))
 
 
-def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
-    """Return whether *p* is managed scratch storage and the matching board.
+def _managed_scratch_match(p: Path) -> Optional[tuple[Path, Optional[str]]]:
+    """The resolved managed root that holds *p* and its board, or None when *p* is not managed scratch storage.
 
     *p* must be strictly below a managed root both after resolving symlinks
     AND lexically (as spelled, without resolving). Resolved containment alone
@@ -307,7 +307,7 @@ def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
     try:
         p_abs = p.resolve(strict=False)
     except OSError:
-        return False, None
+        return None
     p_lex = _lexical_path(p)
     # (resolved root, lexical spellings of the root, board)
     roots: list[tuple[Path, tuple[Path, ...], Optional[str]]] = []
@@ -358,10 +358,16 @@ def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
             if p_abs.is_relative_to(root) and any(
                 p_lex != lex and p_lex.is_relative_to(lex) for lex in lexical_roots
             ):
-                return True, board
+                return root, board
         except ValueError:
             continue
-    return False, None
+    return None
+
+
+def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
+    """Return whether *p* is managed scratch storage and the matching board."""
+    match = _managed_scratch_match(p)
+    return (True, match[1]) if match else (False, None)
 
 
 def _scratch_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
@@ -389,6 +395,59 @@ def _is_managed_scratch_path(p: Path) -> bool:
     See #28818.
     """
     return _managed_scratch_path_info(p)[0]
+
+
+def _rmtree_below(root: Path, target: Path) -> None:
+    """Delete *target*, strictly below *root*, without following a link in any folder between them.
+
+    A worker can swap a folder in its workspace for a link at any moment, so a path that was checked and is
+    then deleted by name may lead elsewhere. Each folder is opened from the one above it instead. Raises
+    OSError when one of them is a link or gone; errors inside *target* are ignored.
+    """
+    *middle, name = target.relative_to(root).parts
+    if not shutil.rmtree.avoids_symlink_attacks:  # Windows: no dir_fd, so only a last look before the delete
+        if target.parent.resolve() != target.parent:
+            raise OSError(f"{target.parent} leads through a link")
+        shutil.rmtree(target, ignore_errors=True)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for part in middle:
+            below = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = below
+        shutil.rmtree(name, ignore_errors=True, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def remove_managed_scratch(conn: sqlite3.Connection, task_id: str, path: Path | str) -> bool:
+    """Delete the scratch folder *path* of a finished card; True when it is gone.
+
+    Kept: a path outside the managed roots, a link, and a folder another live card uses. The path is
+    resolved once; the shared-use check and the delete both take that value.
+    """
+    spelled = Path(path)
+    if spelled.is_symlink() or not spelled.is_dir():
+        return False
+    match = _managed_scratch_match(spelled)
+    if match is None:
+        return False
+    root = match[0]
+    # The last part stays as spelled: rmtree refuses it when it is a link.
+    target = spelled.parent.resolve() / spelled.name
+    if spelled.name == ".." or target == root or not target.is_relative_to(root):
+        return False
+    if _defer_shared_workspace_cleanup(conn, task_id, target):
+        return False
+    release_lsp_clients(str(target))
+    try:
+        _rmtree_below(root, target)
+    except OSError as exc:
+        _kb._log.warning("Keeping scratch workspace %s of task %s: %s", target, task_id, exc)
+        return False
+    return not os.path.lexists(target)
 
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
@@ -434,9 +493,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # See #28818. Containment runs first so an unmanaged dir that is
             # never removed does not pay for (or log) the shared-use scan.
             if _is_managed_scratch_path(wp):
-                if not _defer_shared_workspace_cleanup(conn, task_id, path):
-                    release_lsp_clients(str(wp))
-                    shutil.rmtree(wp, ignore_errors=True)
+                if remove_managed_scratch(conn, task_id, wp):
                     _kb._log.debug("Removed scratch workspace: %s", wp)
             else:
                 _kb._log.warning(
@@ -556,15 +613,8 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
                     continue
                 _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"])
                 continue
-            wp = Path(ws_path)
-            if not wp.is_dir():
-                continue
-            if _is_managed_scratch_path(wp):
-                if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
-                    continue
-                release_lsp_clients(str(wp))
-                shutil.rmtree(wp, ignore_errors=True)
-                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
+            if remove_managed_scratch(conn, parent_id, ws_path):
+                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, ws_path)
     except Exception:
         pass  # best-effort
 
@@ -601,7 +651,7 @@ def _remove_finished_scratch(conn: sqlite3.Connection, task_id: str) -> None:
     if not wp.is_dir() or not _is_managed_scratch_path(wp) or _workspace_in_use_by_other(conn, task_id, wp):
         return
     release_lsp_clients(str(wp))
-    shutil.rmtree(wp, ignore_errors=True)
+    _rmtree_below(wp.parent, wp)
     _kb._log.debug("Removed scratch workspace of %s after its run: %s", task_id, wp)
 
 
