@@ -95,6 +95,11 @@ KANBAN_DEFAULTS = {
         # Folders a sandboxed tenant may write besides its workspace: {tenant: ["~/src/app", ...]}.
         # Masks still win; a folder that overlaps a mask or contains the home folder is refused.
         "sandbox_rw_paths": {},
+        # Tool folders that also hold code the host runs: {tenant: ["~/.gradle", ...]}. At that path the
+        # worker sees its tenant's own copy, kept in ~/.local/share/hermes-sandbox/<tenant>/; the host's
+        # folder is neither shown nor written. A copy starts empty: seed it by hand if needed. A folder
+        # that overlaps one in sandbox_rw_paths or sandbox_workspaces is refused.
+        "sandbox_private_paths": {},
         # Folders a sandboxed card's `dir:` or `worktree:` workspace may be in, besides those in
         # sandbox_rw_paths and Hermes' own workspace folders: {tenant: ["~/src/app", ...]}. Grants nothing
         # by itself: only the card that works there may write it. Any other folder blocks the card for you.
