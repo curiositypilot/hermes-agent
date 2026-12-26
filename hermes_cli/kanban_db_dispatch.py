@@ -504,11 +504,10 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
     fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
     cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
     fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
-    that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
-    alone so a worker still finalising after its own transition is not killed.
-    One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
+    signalled; a pid that is simply gone just has its evidence cleared. A run that ended less than
+    ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left alone so a worker still finalising is not killed.
+    Once the worker is gone, finished scratch folders go too. One row's failure (signal, /proc probe)
+    is logged and skips only that row. Returns the task ids whose worker was terminated."""
     rows = conn.execute(
         "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
         "WHERE ended_at IS NOT NULL AND ended_at <= ? "
@@ -554,6 +553,7 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             )
     if alive:
         reaped.append(row["task_id"])
+    _kbw.cleanup_scratch_after_run(conn, row["task_id"])
 
 
 def _worker_survived_termination(termination: dict) -> bool:

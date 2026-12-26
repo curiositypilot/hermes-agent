@@ -17,6 +17,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
 - The workspace comes from the card, which workers can write, so it must sit in Hermes' own workspace
   folders or one the host lists for the tenant (:func:`allowed_workspace_root`). It is opened, checked
   and bound by fd (:func:`_workspace_binds`), so a link swapped in before the start is not followed.
+- Other cards' scratch folders, on every board, are read-only (:func:`scratch_workspace_binds`): a child
+  card reads its parent's files there, and the host removes them (``cleanup_scratch_after_run``).
+  ``kanban/attachments``, ``kanban/logs`` and ``data`` stay writable across cards.
 - Read-only whatever the workspace is: the files that decide what runs outside the sandbox
   (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
   hooks and config; :func:`control_binds`).
@@ -539,7 +542,8 @@ def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path]
     under ``hermes-agent/.worktrees``, where the checkout around it stays read-only.
 
     A worker can write ``.git`` in its workspace, so the common dir counts only where the workspace itself is
-    allowed, or as ``hermes-agent/.git`` for a worktree of the live checkout. Anywhere else it stays read-only.
+    allowed (in a ``workspaces`` folder: below the same card's folder), or as ``hermes-agent/.git`` for a
+    worktree of the live checkout. Anywhere else it stays read-only.
 
     Never bind ``/proc/self/fd/N`` as a path: that fd stays open in the sandbox and leads outside through
     ``..``. ``--bind-fd`` closes it, so each fd serves one bind.
@@ -555,6 +559,8 @@ def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path]
             same = allowed_workspace_root(real_common, hermes_root=hermes_root, listed=listed) == ws_root
         except WorkspaceRefused:
             same = False
+        if same and ws_root.name == "workspaces" and ws_root.is_relative_to(agent.parent / "kanban"):
+            same = real_ws.relative_to(ws_root).parts[0] == real_common.relative_to(ws_root).parts[0]
         if not same:
             return binds, (f"[kanban sandbox] warning: git dir {str(real_common)!r} of workspace {str(real_ws)!r} is "
                            "outside its allowed folder and stays read-only; commits there fail\n")
@@ -598,6 +604,38 @@ def hermes_root_binds(hermes_root: Path, assignee_home: Optional[Path]) -> list[
             if not path.is_symlink() and _resolved(path).is_relative_to(installs):
                 binds += ["--bind", str(path), str(path)]
     return binds
+
+
+def _plain_folder(folder: Path) -> None:
+    """Create ``folder`` if it is missing; raise :class:`SandboxUnavailable` when it is a link or cannot be made."""
+    if folder.is_symlink():
+        raise SandboxUnavailable(f"kanban folder {folder} is a symlink")
+    try:
+        folder.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise SandboxUnavailable(f"kanban folder {folder} cannot be created: {exc}") from exc
+
+
+def scratch_workspace_binds(hermes_root: Path) -> list[str]:
+    """Every card's scratch folder read-only, on every board. They go after the bind of the hermes root and
+    before :func:`_workspace_binds`, which makes the card's own folder writable again.
+
+    ``kanban`` and each board folder stay writable (databases, logs, attachments). Each is a mount point of
+    its own, or a worker could rename it and get round the read-only bind inside. ``boards`` itself is
+    read-only, so a worker cannot add a board; ``boards/_archived`` holds no live board and stays read-only.
+    """
+    kanban = hermes_root / "kanban"
+    boards, workspaces = kanban / "boards", kanban / "workspaces"
+    for folder in (kanban, boards, workspaces):
+        _plain_folder(folder)
+    binds = ["--bind", str(kanban), str(kanban), "--ro-bind", str(boards), str(boards)]
+    for board in sorted(boards.iterdir()):
+        if board.is_symlink() or not board.is_dir() or board.name == "_archived":
+            continue
+        named = board / "workspaces"
+        _plain_folder(named)
+        binds += ["--bind", str(board), str(board), "--ro-bind", str(named), str(named)]
+    return [*binds, "--ro-bind", str(workspaces), str(workspaces)]
 
 
 def control_binds(hermes_root: Path, *, root_readonly: bool = False) -> list[str]:
@@ -810,7 +848,8 @@ def build_sandbox(
     if root_readonly:
         a += hermes_root_binds(hermes_root, own_home)
     else:
-        rw.insert(0, hermes_root)
+        a += ["--bind", str(hermes_root), str(hermes_root)]
+    a += scratch_workspace_binds(hermes_root)
     rw += tenant_rw
     seen: set[str] = set()
     for p in rw:
@@ -1133,6 +1172,20 @@ def _probe_control_paths(paths: Iterable[str], run_key: str) -> list[dict]:
     return out
 
 
+def _probe_scratch_folders(own: str, other: str) -> list[dict]:
+    """The card's own scratch folder takes a file, another card's does not."""
+    out = []
+    for check, folder, writable in (("own scratch folder writable", own, True),
+                                    ("another card's scratch folder read-only", other, False)):
+        try:
+            os.close(os.open(os.path.join(folder, ".probe"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            ok, detail = writable, "written"
+        except OSError as exc:
+            ok, detail = not writable and exc.errno == errno.EROFS, exc.strerror or type(exc).__name__
+        out.append({"check": check, "ok": ok, "detail": detail})
+    return out
+
+
 def _probe_ssh_keys(ssh_dir: str, names: Sequence[str]) -> list[dict]:
     """``~/.ssh`` shows exactly the card's keys, each is readable, and the ssh client starts."""
     if not names:
@@ -1252,6 +1305,7 @@ def _probe(spec: dict) -> list[dict]:
         check("private /var/tmp is empty and writable", False, str(exc))
     results += _probe_control_paths(spec["control_paths"], spec["run_key"])
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
+    results += _probe_scratch_folders(spec["workspace"], spec["other_workspace"])
     results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
     bashrc = Path(spec["home"]) / ".bashrc"
     try:
@@ -1322,9 +1376,9 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     out = stream or sys.stdout
     root = Path(hermes_root or get_default_hermes_root())
     home = Path.home()
-    base = root / "cache" / "kanban-sandbox-selftest"
+    base = root / "kanban" / "workspaces"
     base.mkdir(parents=True, exist_ok=True)
-    ws = Path(tempfile.mkdtemp(prefix="ws-", dir=base))
+    ws, other_ws = (Path(tempfile.mkdtemp(prefix=f"selftest-{name}-", dir=base)) for name in ("own", "other"))
     run_key = f"selftest-{os.getpid()}"
     worker_env = dict(os.environ)
     worker_env["HERMES_KANBAN_DB"] = str(kb.kanban_db_path())
@@ -1341,7 +1395,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     plan = None
     try:
         listed = tenant_rw_paths(_kanban_config(), tenant) if tenant else []
-        own_ws = [str(ws), *(tenant_workspaces(_kanban_config(), tenant) if tenant else [])]
+        own_ws = tenant_workspaces(_kanban_config(), tenant) if tenant else []
         ssh_keys = card_ssh_keys(_kanban_config(), card) if card else []
         ssh_dir = home / ".ssh"
         hermes_argv = _resolve_hermes_argv()
@@ -1362,7 +1416,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
                                                   "PWD", "OLDPWD", "SHLVL", "_")),
             "env_files": [str(root / ".env")] if (root / ".env").is_file() else [],
             "tier1": sorted(TIER1_ENV_KEYS), "scratch": str(plan.scratch_dir), "home": str(home),
-            "workspace": str(ws), "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
+            "workspace": str(ws), "other_workspace": str(other_ws),
+            "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
             "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
@@ -1379,6 +1434,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         print(f"sandbox-selftest: FAIL — {exc}", file=out)
         return 1
     finally:
+        for folder in (ws, other_ws):
+            shutil.rmtree(folder, ignore_errors=True)
         if plan is not None:
             plan.close()
     try:
@@ -1388,7 +1445,6 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
               f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}", file=out)
         return 1
     finally:
-        shutil.rmtree(ws, ignore_errors=True)
         if plan is not None:
             shutil.rmtree(plan.scratch_dir, ignore_errors=True)
     results.append(refusal)
