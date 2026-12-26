@@ -29,11 +29,11 @@ from typing import TYPE_CHECKING
 from hermes_cli.kanban_db_run_scopes import _restart_safe_worker_argv, reap_ended_run_scopes
 from hermes_cli.kanban_db_respawn_pr import _clean_park_resume, _is_handoff_event, _never_ran
 from hermes_cli.kanban_crash_storm import _error_fingerprint, systemic_fingerprints
-from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
+from hermes_cli.kanban_sandbox import SandboxUnavailable, WorkspaceRefused, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_db_dispatch_argv import _absolute_hermes_path, _is_windows_batch_shim, _module_hermes_argv
-from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _held_back
+from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _held_back, _resolve_allowed_workspace
 from hermes_cli.kanban_db_origin_stall import tick_origin_stalls
 from hermes_cli.kanban_db_schedule import tick_wake_quota_parks, tick_wake_scheduled
 from hermes_cli.kanban_provider_outage import failed_in_outage, provider_outages, release_outage_blocks
@@ -2188,7 +2188,8 @@ def _dispatch_lane_task(
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     route = _lane_route(conn, routing, task_id, assignee, lane)
-    if _held_back(conn, result, task_id, _routed_guard(conn, task_id, lane, route), route, dry_run=dry_run):
+    if _held_back(conn, result, task_id, _routed_guard(conn, task_id, lane, route), route,
+                  dry_run=dry_run, board=board):
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2210,15 +2211,12 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
-        resolved_branch_name = None
-        if claimed.workspace_kind == "worktree":
-            workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
-        else:
-            workspace = _kbw.resolve_workspace(claimed, board=board)
+        workspace, resolved_branch_name = _resolve_allowed_workspace(claimed, board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            force_trip=isinstance(exc, WorkspaceRefused),
         ):
             result.auto_blocked.append(claimed.id)
         return False

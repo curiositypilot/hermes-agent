@@ -25,8 +25,8 @@ def _build(host, listed, command=("true",), run_key="t_rw-r1"):
 def _argv(host, listed):
     plan = _build(host, listed)
     plan.close()
-    # memfd numbers differ per build; everything else must be comparable.
-    return ["FD" if i and plan.argv[i - 1] == "--ro-bind-data" else a for i, a in enumerate(plan.argv)]
+    # fd numbers differ per build; everything else must be comparable.
+    return ["FD" if i and plan.argv[i - 1] in ("--ro-bind-data", "--bind-fd") else a for i, a in enumerate(plan.argv)]
 
 
 def _plan_for(host, monkeypatch, cfg, tenant):

@@ -74,8 +74,8 @@ def _fake_host(base, *, env_file=True):
         (root / '.env').write_text('OPENROUTER_API_KEY=ok\nBINANCE_SECRET=leak\n')
     socks = {rel: _listen(root / rel) for rel in
              ('gateway.sock', 'profiles/other/gateway.sock', 'state/gateway.loop-tick.1.sock')}
-    ws = base / 'ws'
-    ws.mkdir()
+    ws = root / 'kanban' / 'workspaces' / 't_ws'  # where Hermes puts a scratch card
+    ws.mkdir(parents=True)
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(home), 'XDG_RUNTIME_DIR': str(home / 'run'),
            'HERMES_HOME': str(root), 'BINANCE_SECRET': 'leak', 'OPENROUTER_API_KEY': 'leak',
            'HERMES_KANBAN_TASK': 'parent-task'}
@@ -147,6 +147,7 @@ def spawn(tmp_path, monkeypatch):
     monkeypatch.setattr(managed, '_owner_control_socket', lambda: host.root / 'gateway.sock')
     monkeypatch.setattr(config, 'load_config', config_read)
     monkeypatch.setattr(kbs, 'build_sandbox', build)
+    monkeypatch.setattr(kbs, '_require_bind_fd', lambda bwrap: None)  # it would run through the fake Popen
     monkeypatch.setattr(session_kanban, 'watch_submitter_from_owner',
                         lambda context, closed, kill: state.watches.append(context))
     monkeypatch.setattr(session_kanban, 'record_worker_loss',
@@ -438,7 +439,7 @@ def test_owner_close_reaps_a_sandboxed_worker_and_its_tool_children(host_dir):
     plan = kbs.build_sandbox([sys.executable, '-c', _TOOL_CHILD], worker_env=host.env, workspace=host.ws,
                              run_key='t_8-r1', hermes_root=host.root, home=host.home)
     process = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               env=plan.outer_env, **WORKER_POPEN)
+                               env=plan.outer_env, pass_fds=plan.pass_fds, **WORKER_POPEN)
     plan.close()
     pids = []
     try:
@@ -474,7 +475,8 @@ _OWNER = textwrap.dedent('''
     import json, subprocess, sys
     from gateway.session_managed_worker import WORKER_POPEN
     spec = json.loads(sys.argv[1])
-    worker = subprocess.Popen(spec['argv'], env=spec['env'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, **WORKER_POPEN)
+    worker = subprocess.Popen(spec['argv'], env=spec['env'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              pass_fds=spec['fds'], **WORKER_POPEN)
     print(worker.pid, worker.stdout.readline().decode().strip(), flush=True)
     worker.wait()
 ''')
@@ -488,10 +490,11 @@ def test_sandboxed_worker_and_its_tool_children_die_with_the_owner(host_dir):
     env = dict(host.env, PYTHONPATH=str(ROOT))
     plan = kbs.build_sandbox([sys.executable, '-c', _ORPHANED], worker_env=env, workspace=host.ws,
                              run_key='t_9-r1', hermes_root=host.root, home=host.home)
-    assert plan.pass_fds == ()  # no .env on the fake host: nothing to hand through the owner
-    owner = subprocess.Popen([sys.executable, '-c', _OWNER, json.dumps({'argv': plan.argv, 'env': plan.outer_env})],
-                             cwd=ROOT, env={**os.environ, 'PYTHONPATH': str(ROOT)},
+    spec = {'argv': plan.argv, 'env': plan.outer_env, 'fds': plan.pass_fds}
+    owner = subprocess.Popen([sys.executable, '-c', _OWNER, json.dumps(spec)],
+                             cwd=ROOT, env={**os.environ, 'PYTHONPATH': str(ROOT)}, pass_fds=plan.pass_fds,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    plan.close()
     pids = []
     try:
         forwarder, ready = owner.stdout.readline().split()

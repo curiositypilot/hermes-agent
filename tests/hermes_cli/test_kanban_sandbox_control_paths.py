@@ -129,17 +129,19 @@ def test_cron_stays_read_only_after_the_host_replaces_the_job_file(host):
 @needs_bwrap
 @pytest.mark.parametrize("workspace", ["scripts", ".", "hermes-agent", "profiles", "profiles/mine",
                                        "profiles/mine/cron", ".git"])
-def test_a_workspace_does_not_reopen_a_control_path(host, workspace):
-    ws = host.root / workspace
-    ws.mkdir(parents=True, exist_ok=True)
-    paths = [host.root / "scripts" / "f", host.root / "hermes-agent" / "f", host.root / "profiles/mine/cron/f"]
-    (got,) = _in_sandbox(host, [["write", str(p)] for p in paths], workspace=ws)
-    assert all("Read-only" in r for r in got), got
+def test_a_workspace_cannot_be_or_reopen_a_control_path(host, workspace):
+    refused = host.root / workspace
+    refused.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(kbs.WorkspaceRefused):
+        _in_sandbox(host, [], workspace=refused)
+    steps = [["write", str(p)] for p in (host.root / "scripts" / "f", host.root / "hermes-agent" / "f",
+                                          host.root / "profiles/mine/cron/f")]
     if host.moved:
-        (got,) = _in_sandbox(host, [["write", str(host.root / ".git" / "commondir")],
-                                    ["rename", str(host.root / "profiles/mine"), str(host.root / "profiles/m2")]],
-                             workspace=ws)
-        assert "ok" not in got
+        steps += [["write", str(host.root / ".git" / "commondir")],
+                  ["rename", str(host.root / "profiles/mine"), str(host.root / "profiles/m2")]]
+    (got,) = _in_sandbox(host, steps)  # the same paths, from an allowed workspace
+    assert "ok" not in got, got
+    assert all("Read-only" in r for r in got[:3]), got
 
 
 @needs_bwrap
