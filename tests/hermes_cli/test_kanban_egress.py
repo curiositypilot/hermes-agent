@@ -92,6 +92,7 @@ def _argv_for(host, monkeypatch, cfg):
     monkeypatch.setattr(kbs, "_kanban_config", lambda: {"sandbox": "bwrap", "sandbox_tenants": ["pilot"], **cfg})
     real = kbs.build_sandbox
     with monkeypatch.context() as m:
+        m.setenv("HERMES_HOME", str(host.root))  # the card's own folders are looked up there too
         m.setattr(kbs, "build_sandbox", lambda command, **kw: real(
             command, **{**kw, "hermes_root": host.root, "home": host.home, "bwrap": "/usr/bin/bwrap"}))
         plan, _note = kbs.plan_for_managed_worker(
