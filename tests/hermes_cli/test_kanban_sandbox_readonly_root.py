@@ -86,9 +86,10 @@ def test_config_stays_read_only_after_the_host_replaces_it(host):
 
 @needs_bwrap
 @pytest.mark.parametrize("workspace", [".", ".."])
-def test_a_workspace_holding_the_root_does_not_reopen_it(host, workspace):
-    (got,) = _in_sandbox(host, [["write", str(host.root / "f")], ["write", str(host.root / "skills" / "f")]],
-                         workspace=host.root / workspace)
+def test_a_workspace_holding_the_root_is_refused(host, workspace):
+    with pytest.raises(kbs.WorkspaceRefused):
+        _build(host, workspace=host.root / workspace)
+    (got,) = _in_sandbox(host, [["write", str(host.root / "f")], ["write", str(host.root / "skills" / "f")]])
     assert all("Read-only" in r for r in got), got
 
 
@@ -171,16 +172,16 @@ def test_a_worker_cannot_turn_the_next_root_writable_through_the_board(host, rep
 ])
 def test_a_planted_workspace_link_is_refused(host, plant):
     workspaces, planted = host.root / "kanban" / "workspaces", host.root / "kanban" / "workspaces" / "t_next"
-    workspaces.mkdir()
+    workspaces.mkdir(exist_ok=True)
     (host.root / "t_next").mkdir()
     (host.root / "kanban" / "t_next").mkdir()
     (got,) = _in_sandbox(host, [["run", "sh", "-c", f"cd {host.root} && {plant}"]])
     assert got == ["ok"]
-    with pytest.raises(kbs.SandboxUnavailable, match="leads through a symlink"):
+    with pytest.raises(kbs.WorkspaceRefused):
         _build(host, workspace=planted)
 
 
-def test_only_a_workspace_link_that_touches_the_root_is_refused(tmp_path):
+def test_a_workspace_link_counts_by_where_it_leads(tmp_path):
     root, src = tmp_path / "real" / "hermes", tmp_path / "src"
     for folder in (root / "kanban" / "workspaces" / "t_1", root / "skills", src / "new"):
         folder.mkdir(parents=True)
@@ -189,9 +190,9 @@ def test_only_a_workspace_link_that_touches_the_root_is_refused(tmp_path):
     (src / "into").symlink_to(root / "skills")
     for ws in (root / "kanban/workspaces/t_1", tmp_path / "alias/hermes/kanban/workspaces/t_1", src / "old"):
         for spelling in (root, tmp_path / "alias" / "hermes"):
-            kbs._refuse_linked_workspace(ws, spelling)
-    with pytest.raises(kbs.SandboxUnavailable):
-        kbs._refuse_linked_workspace(src / "into", root)
+            kbs.allowed_workspace_root(ws, hermes_root=spelling, listed=[src / "new"])
+    with pytest.raises(kbs.WorkspaceRefused):
+        kbs.allowed_workspace_root(src / "into", hermes_root=root, listed=[src / "new"])
 
 
 @needs_bwrap

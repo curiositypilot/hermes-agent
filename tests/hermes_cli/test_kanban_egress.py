@@ -99,8 +99,9 @@ def _argv_for(host, monkeypatch, cfg):
             worker_env=host.env, profile_home=host.root, allow_control_socket=None)
     assert plan is not None
     plan.close()
-    # memfd numbers differ per build; everything else must be comparable.
-    return plan, ["FD" if i and plan.argv[i - 1] == "--ro-bind-data" else a for i, a in enumerate(plan.argv)]
+    # fd numbers differ per build; everything else must be comparable.
+    fd_flags = ("--ro-bind-data", "--bind-fd")
+    return plan, ["FD" if i and plan.argv[i - 1] in fd_flags else a for i, a in enumerate(plan.argv)]
 
 
 def test_off_is_the_default_and_changes_nothing(tmp_path, monkeypatch):
@@ -110,7 +111,7 @@ def test_off_is_the_default_and_changes_nothing(tmp_path, monkeypatch):
     _plan, unset = _argv_for(host, monkeypatch, {})
     for section in ({"mode": "off"}, {"mode": False}, {}, None, {"mode": "audti"}):
         plan, argv = _argv_for(host, monkeypatch, {"egress": section})
-        assert argv == unset and plan.warning == ""
+        assert argv == unset and plan.warning == kbs._UNMOVED_BOARD_WARNING  # nothing about egress
     assert unset[3] == "exec" and not [k for k, _ in _pairs(unset, "--setenv") if "PROXY" in k.upper()]
     assert not kbe.egress_log_dir(host.root).exists()
 

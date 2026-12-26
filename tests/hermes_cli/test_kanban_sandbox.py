@@ -209,8 +209,8 @@ def _fake_host(tmp_path: Path):
         finally:
             os.chdir(cwd)
         socks.append(s)
-    ws = tmp_path / "ws"
-    ws.mkdir()
+    ws = root / "kanban" / "workspaces" / "t_ws"  # where Hermes puts a scratch card
+    ws.mkdir(parents=True)
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "XDG_RUNTIME_DIR": str(home / "run"),
            "HERMES_HOME": str(root / "profiles" / "mine"), "BINANCE_SECRET": "leak"}
     return SimpleNamespace(home=home, root=root, ws=ws, env=env, socks=socks)
@@ -261,7 +261,8 @@ def test_build_sandbox_argv_shape(tmp_path):
         assert "--die-with-parent" in argv and "--clearenv" in argv
         assert ("/", "/") in _pairs(argv, "--ro-bind")
         binds = dict(_pairs(argv, "--bind"))
-        assert binds[str(host.root)] == str(host.root) and binds[str(host.ws)] == str(host.ws)
+        assert binds[str(host.root)] == str(host.root) and str(host.ws) not in binds
+        assert [dst for _fd, dst in _pairs(argv, "--bind-fd")] == [str(host.ws)]
         assert str(plan.scratch_dir) in binds and plan.scratch_dir.name == "kanban-t_1-r5"
 
         tmpfs = [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"]
@@ -277,10 +278,10 @@ def test_build_sandbox_argv_shape(tmp_path):
         assert str(host.root / "profiles/mine/auth.json") not in devnull
         data_dsts = [argv[i + 2] for i, a in enumerate(argv) if a == "--ro-bind-data"]
         assert data_dsts == [str(host.root / ".env"), str(host.root / "profiles/mine/.env")]
-        assert len(plan.pass_fds) == 2
+        assert len(plan.pass_fds) == 3
 
         # Masks come after every rw grant, the private scratch bind after the shared-scratch tmpfs.
-        last_grant = max(i for i, a in enumerate(argv) if a == "--bind" and argv[i + 1] != str(plan.scratch_dir))
+        last_grant = max(i for i, a in enumerate(argv) if a in ("--bind", "--bind-fd") and argv[i + 1] != str(plan.scratch_dir))
         first_mask = min(i for i, a in enumerate(argv) if a in ("--tmpfs",) and i > 20)
         assert first_mask > last_grant
         assert argv.index(str(host.root / "cache" / "scratch")) < argv.index(str(plan.scratch_dir))
@@ -544,6 +545,7 @@ def test_thin_client_is_never_wrapped_for_a_sandboxed_tenant(monkeypatch, tmp_pa
     only dials gateway.sock, so the dispatcher spawns it bare even for a listed tenant."""
     host = _fake_host(tmp_path)
     monkeypatch.setattr(kbs.shutil, "which", lambda _n: "/usr/bin/bwrap")
+    monkeypatch.setattr(kbs, "_require_bind_fd", lambda _bwrap: None)  # it would run through the fake Popen
     kbd, captured = _patch_spawn(monkeypatch, tmp_path, {"sandbox": "bwrap", "sandbox_tenants": ["pilot"]})
 
     kbd._default_spawn(_task("pilot"), str(host.ws))

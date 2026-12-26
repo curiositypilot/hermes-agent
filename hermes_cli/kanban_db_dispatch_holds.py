@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 if TYPE_CHECKING:
@@ -104,21 +105,91 @@ def _record_guard(conn: sqlite3.Connection, result: DispatchResult, task_id: str
 
 
 def _held_back(conn: sqlite3.Connection, result: DispatchResult, task_id: str, guard_reason: Optional[str],
-               route: Optional[RouteDecision], *, dry_run: bool) -> bool:
-    """True when the row must not be claimed this tick: a respawn/routing guard, or a card that would
-    run on the host without the host's approval (a sandboxed worker can write the board with SQL)."""
+               route: Optional[RouteDecision], *, dry_run: bool, board: Optional[str] = None) -> bool:
+    """True when the row must not be claimed this tick: a respawn/routing guard, a card that would run on
+    the host without the host's approval (a sandboxed worker can write the board with SQL), or a sandboxed
+    card whose workspace is in no folder the host allows."""
     from hermes_cli.kanban_host_seal import hold_unsealed
 
     if guard_reason is not None:
         _record_guard(conn, result, task_id, guard_reason, route, dry_run=dry_run)
         return True
+    reason = "host_seal_missing"
     if hold_unsealed(conn, task_id, dry_run=dry_run) is None:
+        reason = _hold_workspace(conn, task_id, board, dry_run=dry_run)
+    if reason is None:
         return False
-    if dry_run:
-        result.respawn_guarded.append((task_id, "host_seal_missing"))
+    if reason == "sandbox_unavailable":  # the host's config, not the card: wait, do not block
+        _record_guard(conn, result, task_id, reason, route, dry_run=dry_run)
+    elif dry_run:
+        result.respawn_guarded.append((task_id, reason))
     else:
         result.auto_blocked.append(task_id)
     return True
+
+
+def _workspace_places(task: Any, board: Optional[str]) -> list[Path]:
+    """Where the resolver would put the card's workspace, best guess first; [] when Hermes picks the
+    place itself or the resolver refuses the value (missing or relative) before it touches the disk."""
+    from hermes_cli import kanban_db as _kb
+
+    named = task.workspace_path
+    if not named and task.workspace_kind == "worktree":
+        named = _kb.read_board_metadata(board or _kb.get_current_board()).get("default_workdir")
+    path = Path(str(named or "").strip()).expanduser()
+    if not path.is_absolute():
+        return []
+    # A repo root only anchors the card's own worktree; the claim path checks where it really landed.
+    return [path, path / ".worktrees" / task.id] if task.workspace_kind == "worktree" else [path]
+
+
+def _hold_workspace(conn: sqlite3.Connection, task_id: str, board: Optional[str], *, dry_run: bool) -> Optional[str]:
+    """Why a sandboxed card's workspace keeps it from starting, else None. ``workspace_refused`` blocks the
+    card for MB: left to the spawn, it would count as a host problem and be retried forever."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_sandbox import SandboxUnavailable, WorkspaceRefused, check_card_workspace
+
+    task = _kb.get_task(conn, task_id)
+    if task is None:
+        return None
+    try:
+        check_card_workspace(task, *_workspace_places(task, board))
+    except WorkspaceRefused as exc:
+        if not dry_run:
+            _kb.block_task(conn, task_id, reason=_workspace_hold_reason(task, exc.folder), kind="needs_input",
+                           dispatcher_hold=True)
+        return "workspace_refused"
+    except SandboxUnavailable as exc:
+        _kb._log.warning("kanban dispatch: %s waits, the sandbox config is refused: %s", task_id, exc)
+        return "sandbox_unavailable"
+    return None
+
+
+def _resolve_allowed_workspace(claimed: Any, board: Optional[str]) -> tuple[Path, Optional[str]]:
+    """``(workspace, branch)`` of a claimed card, made on disk and checked again on the real place: a
+    worktree can land in a parent repo, and the row may have changed since :func:`_held_back`."""
+    from hermes_cli import kanban_db_workspace as _kbw
+    from hermes_cli.kanban_sandbox import check_card_workspace
+
+    branch = None
+    if claimed.workspace_kind == "worktree":
+        workspace, branch = _kbw._resolve_worktree_workspace(claimed, board=board)
+    else:
+        workspace = _kbw.resolve_workspace(claimed, board=board)
+    check_card_workspace(claimed, Path(workspace))
+    return workspace, branch
+
+
+def _workspace_hold_reason(task: Any, folder: Path) -> str:
+    """MB's yes/no, in the form of :func:`hermes_cli.kanban_sandbox.hold_for_host_run`. The folder and tenant
+    are quoted: they come from the card, and a line break in one must not add a line of its own."""
+    tenant = task.tenant or ""
+    return (f"Workspace hold: card {task.id} of project {tenant!r} would work in {str(folder)!r}, which is not "
+            "on that project's list of allowed folders.\n"
+            f"Ask: May sandboxed cards of project {tenant!r} work in and change {str(folder)!r}?\n"
+            "Options: yes | no\n"
+            "Why: A sandboxed worker can file or change a card, so a new folder needs your yes once.\n"
+            f"Yes = add the folder to kanban.sandbox_workspaces for {tenant!r}, then unblock. No = archive.")
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:

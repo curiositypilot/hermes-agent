@@ -95,6 +95,10 @@ KANBAN_DEFAULTS = {
         # Folders a sandboxed tenant may write besides its workspace: {tenant: ["~/src/app", ...]}.
         # Masks still win; a folder that overlaps a mask or contains the home folder is refused.
         "sandbox_rw_paths": {},
+        # Folders a sandboxed card's `dir:` or `worktree:` workspace may be in, besides those in
+        # sandbox_rw_paths and Hermes' own workspace folders: {tenant: ["~/src/app", ...]}. Grants nothing
+        # by itself: only the card that works there may write it. Any other folder blocks the card for you.
+        "sandbox_workspaces": {},
         # SSH keys a sandboxed card may use: {card id: [key file name in ~/.ssh]}. That card sees those
         # files read-only; everything else in ~/.ssh stays hidden, and so does ~/.ssh for other cards.
         "sandbox_ssh_keys": {},

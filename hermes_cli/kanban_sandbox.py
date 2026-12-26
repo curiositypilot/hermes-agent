@@ -14,6 +14,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   in it (:func:`hermes_root_binds`), ``~/.cache``, ``~/.local/share/uv``, the task workspace, for a
   git worktree the repo's common git dir, and the tenant's own folders from
   ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
+- The workspace comes from the card, which workers can write, so it must sit in Hermes' own workspace
+  folders or one the host lists for the tenant (:func:`allowed_workspace_root`). It is opened, checked
+  and bound by fd (:func:`_workspace_binds`), so a link swapped in before the start is not followed.
 - Read-only whatever the workspace is: the files that decide what runs outside the sandbox
   (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
   hooks and config; :func:`control_binds`).
@@ -153,6 +156,15 @@ class SandboxUnavailable(RuntimeError):
     fault; the dispatcher defers the spawn instead of running the worker unsandboxed."""
 
 
+class WorkspaceRefused(SandboxUnavailable):
+    """The card's workspace is in no folder the host allows. The card's fault: it waits for MB."""
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__(f"workspace {str(folder)!r} is not in a folder this card's project may use "
+                         "(kanban.sandbox_workspaces, kanban.sandbox_rw_paths)")
+        self.folder = folder
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -266,11 +278,21 @@ def resolve_egress_mode(kanban_cfg: Optional[Mapping[str, Any]]) -> str:
 def tenant_rw_paths(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str]) -> list[str]:
     """The folders ``kanban.sandbox_rw_paths`` lists for ``tenant`` (unresolved), [] when none. A
     value that is not a tenant map raises: guessing would run the card with its folders read-only."""
-    raw = (kanban_cfg or {}).get("sandbox_rw_paths")
+    return _tenant_folders(kanban_cfg, tenant, "sandbox_rw_paths")
+
+
+def tenant_workspaces(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str]) -> list[str]:
+    """The folders ``kanban.sandbox_workspaces`` lists for ``tenant``, as :func:`tenant_rw_paths`: a card's
+    workspace may be there, but listing one makes nothing writable for the tenant's other cards."""
+    return _tenant_folders(kanban_cfg, tenant, "sandbox_workspaces")
+
+
+def _tenant_folders(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str], key: str) -> list[str]:
+    raw = (kanban_cfg or {}).get(key)
     if not raw:
         return []
     if not isinstance(raw, Mapping):
-        raise SandboxUnavailable("kanban.sandbox_rw_paths must map a tenant to a list of folders")
+        raise SandboxUnavailable(f"kanban.{key} must map a tenant to a list of folders")
     return _tenant_list(raw.get((tenant or "").strip()))
 
 
@@ -340,7 +362,7 @@ def forwarder_argv(python: Optional[str] = None) -> list[str]:
 @dataclass
 class SandboxPlan:
     """A built sandbox launch: ``argv`` (forwarder + bwrap + worker command), the minimal env
-    for the outer wrapper, the fds bwrap reads its data binds from, and the per-run scratch."""
+    for the outer wrapper, the fds bwrap reads its data and workspace binds from, and the per-run scratch."""
 
     argv: list[str]
     outer_env: dict[str, str]
@@ -350,7 +372,7 @@ class SandboxPlan:
     warning: str = ""
 
     def close(self) -> None:
-        """Close the memfds in this process once the child holds them."""
+        """Close the fds in this process once the child holds them."""
         for fd in self.pass_fds:
             try:
                 os.close(fd)
@@ -472,18 +494,80 @@ def board_moved(hermes_root: Path) -> bool:
     return True
 
 
-def _refuse_linked_workspace(workspace: Path, hermes_root: Path) -> None:
-    """Raise when a link leads the workspace to another place in, into or out of the read-only root.
+def allowed_workspace_root(path: str | Path, *, hermes_root: Path, listed: Iterable[Path] = ()) -> Path:
+    """The folder that permits a sandboxed card's workspace at ``path``; raises :class:`WorkspaceRefused`.
 
-    ``kanban/workspaces`` is writable, so a worker can plant ``<queued card id> -> ../../skills``, and the
-    writable bind of that card's workspace would follow it. A link that stays outside the root is allowed:
-    a renamed project folder may keep one at its old name.
+    The path comes from the card row, which sandboxed workers write, so it must really (links followed) sit
+    below a place Hermes makes workspaces in, or in a folder the host lists for the tenant (``listed``, real
+    paths). The built-in places are spelled from the real root and not resolved further: a planted link such
+    as ``kanban/workspaces -> ..`` leads the real path out of them. The outermost listed match is returned,
+    so a repo's worktree and its git dir get the same answer.
     """
-    name, real = Path(os.path.abspath(workspace)), Path(os.path.realpath(workspace))
-    root = Path(os.path.realpath(hermes_root))
-    entry = next((p for p in (*reversed(name.parents), name) if os.path.realpath(p) == str(root)), None)
-    if real.is_relative_to(root) if entry is None else real != root / name.relative_to(entry):
-        raise SandboxUnavailable(f"workspace {workspace} leads through a symlink to {real}")
+    real, root = Path(os.path.realpath(path)), Path(os.path.realpath(hermes_root))
+    builtin = [root / "kanban" / "workspaces", root / "hermes-agent" / ".worktrees"]
+    boards = root / "kanban" / "boards"
+    if real.is_relative_to(boards) and len(real.relative_to(boards).parts) > 1:
+        builtin.append(boards / real.relative_to(boards).parts[0] / "workspaces")
+    hits = [r for r in builtin if r in real.parents] + [r for r in listed if real.is_relative_to(r)]
+    if not hits:
+        raise WorkspaceRefused(real)
+    return min(hits, key=lambda r: len(r.parts))
+
+
+def _open_folder(real: Path, fds: list[int]) -> int:
+    """An fd (appended to ``fds``) of the folder that is at ``real`` now. bwrap binds the fd, so a link put
+    there later is not followed; one put there since the check is refused here."""
+    try:
+        fd = os.open(real, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise SandboxUnavailable(f"workspace folder {str(real)!r} cannot be opened: {exc.strerror}") from exc
+    fds.append(fd)
+    opened = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    if opened != real:
+        raise WorkspaceRefused(opened)
+    return fd
+
+
+def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path],
+                     fds: list[int]) -> tuple[list[str], str]:
+    """``(binds, warning)`` that make the workspace, and its git common dir if it is a linked worktree,
+    writable. They go after :func:`control_binds`: an allowed workspace never overlaps a control path except
+    under ``hermes-agent/.worktrees``, where the checkout around it stays read-only.
+
+    A worker can write ``.git`` in its workspace, so the common dir counts only where the workspace itself is
+    allowed, or as ``hermes-agent/.git`` for a worktree of the live checkout. Anywhere else it stays read-only.
+
+    Never bind ``/proc/self/fd/N`` as a path: that fd stays open in the sandbox and leads outside through
+    ``..``. ``--bind-fd`` closes it, so each fd serves one bind.
+    """
+    ws_root = allowed_workspace_root(real_ws, hermes_root=hermes_root, listed=listed)
+    binds = ["--bind-fd", str(_open_folder(real_ws, fds)), str(real_ws)]
+    common = _git_common_dir(real_ws)
+    if common is None:
+        return binds, ""
+    real_common, agent = Path(os.path.realpath(common)), Path(os.path.realpath(hermes_root)) / "hermes-agent"
+    if not (ws_root == agent / ".worktrees" and real_common == agent / ".git"):
+        try:
+            same = allowed_workspace_root(real_common, hermes_root=hermes_root, listed=listed) == ws_root
+        except WorkspaceRefused:
+            same = False
+        if not same:
+            return binds, (f"[kanban sandbox] warning: git dir {str(real_common)!r} of workspace {str(real_ws)!r} is "
+                           "outside its allowed folder and stays read-only; commits there fail\n")
+    return [*binds, "--bind-fd", str(_open_folder(real_common, fds)), str(real_common)], ""
+
+
+def _require_bind_fd(bwrap: str) -> None:
+    """Raise unless this bwrap has ``--bind-fd``: binding by path instead would reopen the link swap."""
+    try:
+        shown = subprocess.run([bwrap, "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=10, check=False)
+    except FileNotFoundError:
+        return  # no such program: the launch itself fails, nothing runs unsandboxed
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SandboxUnavailable(f"`{bwrap} --help` failed: {exc}") from exc
+    if "--bind-fd" not in shown.stdout + shown.stderr:
+        raise SandboxUnavailable(f"{bwrap} has no --bind-fd, which the worker sandbox needs (upgrade bubblewrap)")
 
 
 def hermes_root_binds(hermes_root: Path, assignee_home: Optional[Path]) -> list[str]:
@@ -512,17 +596,9 @@ def hermes_root_binds(hermes_root: Path, assignee_home: Optional[Path]) -> list[
     return binds
 
 
-def _reopens_root(path: Path, hermes_root: Path) -> bool:
-    """Whether a writable bind of ``path`` would undo the read-only root: the root or a parent of it,
-    ``profiles`` (its folders could be renamed away from under their read-only binds)."""
-    real, root = _resolved(path), _resolved(hermes_root)
-    return root.is_relative_to(real) or real == root / "profiles"
-
-
-def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path], *,
-                  root_readonly: bool = False) -> list[str]:
-    """Binds that make :func:`control_paths` read-only. They go after every read-write bind (a workspace
-    such as ``dir:~/.hermes/scripts`` would undo them) and before the masks.
+def control_binds(hermes_root: Path, *, root_readonly: bool = False) -> list[str]:
+    """Binds that make :func:`control_paths` read-only. They go after the read-write binds of the root and
+    the tenant's folders, and before the workspace (:func:`_workspace_binds`) and the masks.
 
     A nested read-only bind is bypassed by renaming its parent, so each parent becomes a mount point
     first. ``profiles`` itself is read-only: a new profile folder would bring its own ``cron/``, which
@@ -530,14 +606,11 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
     missing control file is skipped, and so is a missing ``hermes-agent`` or ``.git`` (an empty one would
     break the installer or git). A file bind lasts until the host replaces that file by rename.
 
-    Only a workspace under ``hermes-agent/.worktrees/`` is granted back, with ``hermes-agent/.git`` when
-    that is its common dir (a commit writes there).
-
     With ``root_readonly`` (:func:`hermes_root_binds` came first) no parent is writable, so none is
     bound: a ``--bind`` of ``.git`` would let a worker add ``.git/commondir`` and choose the hooks the
     next host commit runs, and ``profiles`` would cover the assignee's writable folders.
     """
-    profiles, git, agent = hermes_root / "profiles", hermes_root / ".git", hermes_root / "hermes-agent"
+    profiles, git = hermes_root / "profiles", hermes_root / ".git"
     needed = [profiles, hermes_root / APPROVALS_DIR,
               *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
     if git.is_dir():
@@ -561,17 +634,13 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
     for path in control_paths(hermes_root):
         if path.exists():
             binds += bind("--ro-bind", path)
-    worktrees, real_ws = _resolved(agent / ".worktrees"), _resolved(workspace)
-    if real_ws != worktrees and real_ws.is_relative_to(worktrees) and real_ws.is_dir():
-        if common_dir is not None and _resolved(common_dir) == _resolved(agent / ".git"):
-            binds += bind("--bind", agent / ".git")
-        binds += ["--bind", str(real_ws), str(real_ws)]
     return binds
 
 
 def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
-                     runtime_dir: Optional[str], assignee_home: Optional[Path] = None) -> list[Path]:
-    """The listed folders as real paths, ready to bind read-write.
+                     runtime_dir: Optional[str], assignee_home: Optional[Path] = None,
+                     key: str = "sandbox_rw_paths") -> list[Path]:
+    """The folders listed in ``kanban.<key>`` as real paths, ready to bind read-write.
 
     Raises :class:`SandboxUnavailable` for a path that is not absolute (or ``~/``), is not a folder,
     contains the home folder, or is, contains or sits inside a masked path or a control path
@@ -587,20 +656,20 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
     for item in listed:
         path = home / item[2:] if item.startswith("~/") else home if item == "~" else Path(item)
         if not path.is_absolute():
-            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} is not an absolute path")
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} is not an absolute path")
         real = _resolved(path)
         if real_home.is_relative_to(real):
-            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} contains the home folder")
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} contains the home folder")
         hit = next((m for m in masked if real.is_relative_to(m) or m.is_relative_to(real)), None)
         if hit is not None:
-            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} overlaps the masked path {hit}")
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps the masked path {hit}")
         hit = next((c for c in control if real.is_relative_to(c) or c.is_relative_to(real)), None)
         if hit is not None:
-            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} overlaps the control path {hit}")
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps the control path {hit}")
         if not real.exists():
-            logger.warning("kanban.sandbox_rw_paths: %s does not exist, skipped", real)
+            logger.warning("kanban.%s: %s does not exist, skipped", key, real)
         elif not real.is_dir():
-            raise SandboxUnavailable(f"kanban.sandbox_rw_paths: {item!r} is not a folder")
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} is not a folder")
         else:
             out.append(real)
     return out
@@ -680,13 +749,16 @@ def build_sandbox(
     python: Optional[str] = None,
     allow_control_socket: Optional[Path] = None,
     rw_paths: Iterable[str] = (),
+    workspaces: Iterable[str] = (),
     ssh_keys: Iterable[str] = (),
     egress: Optional[Mapping[str, Any]] = None,
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
-    when bwrap is not installed, ``rw_paths`` (the tenant's :func:`tenant_rw_paths`) lists a
-    refused folder or ``ssh_keys`` (the card's :func:`card_ssh_keys`) a refused name (fail closed:
-    never fall back to an unsandboxed worker).
+    when bwrap is not installed or has no ``--bind-fd``, ``rw_paths`` (the tenant's
+    :func:`tenant_rw_paths`) or ``workspaces`` (its :func:`tenant_workspaces`) lists a refused folder
+    or ``ssh_keys`` (the card's :func:`card_ssh_keys`) a refused name (fail closed: never fall back
+    to an unsandboxed worker), and :class:`WorkspaceRefused` when ``workspace`` is outside
+    :func:`allowed_workspace_root`.
 
     ``allow_control_socket`` is the one gateway control socket the sandboxed managed worker must
     reach. Under the hermes root it is simply left unmasked (the root's bind shows it, and a
@@ -699,16 +771,20 @@ def build_sandbox(
     bwrap = bwrap or shutil.which("bwrap")
     if not bwrap:
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
+    _require_bind_fd(bwrap)
     if hermes_root is None:
         from hermes_constants import get_default_hermes_root
         hermes_root = get_default_hermes_root()
     hermes_root = Path(hermes_root)
     home = Path(home or worker_env.get("HOME") or Path.home())
-    ws = Path(workspace)
+    ws = Path(os.path.realpath(workspace))
     own_home = Path(assignee_home) if assignee_home else None
     runtime_dir = worker_env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR")
     tenant_rw = resolve_rw_paths(rw_paths, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
                                  assignee_home=own_home)
+    ws_listed = tenant_rw + resolve_rw_paths(workspaces, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
+                                             assignee_home=own_home, key="sandbox_workspaces")
+    allowed_workspace_root(ws, hermes_root=hermes_root, listed=ws_listed)
     granted_keys = resolve_ssh_keys(ssh_keys, home)
 
     shared_scratch = hermes_root / "cache" / "scratch"
@@ -728,23 +804,17 @@ def build_sandbox(
     root_readonly = board_moved(hermes_root)
     rw = [home / d for d in RW_HOME_DIRS]
     if root_readonly:
-        _refuse_linked_workspace(ws, hermes_root)
         a += hermes_root_binds(hermes_root, own_home)
     else:
         rw.insert(0, hermes_root)
-    common = None
-    if ws.is_dir():
-        common = _git_common_dir(ws)
-        own = [ws] if common is None else [ws, common]
-        in_git = _resolved(ws).is_relative_to(_resolved(hermes_root / ".git"))
-        rw += [p for p in own if not (root_readonly and (in_git or _reopens_root(p, hermes_root)))]
     rw += tenant_rw
     seen: set[str] = set()
     for p in rw:
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
-    a += control_binds(hermes_root, ws, common, root_readonly=root_readonly)
+    a += control_binds(hermes_root, root_readonly=root_readonly)
+    ws_at, has_ws = len(a), ws.is_dir()  # the workspace binds go here; built below, where a failure closes their fds
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
@@ -764,7 +834,10 @@ def build_sandbox(
     env_files = [hermes_root / ".env"]
     if own_home is not None and own_home.resolve() != hermes_root.resolve():
         env_files.append(own_home / ".env")
+    ws_warning = ""
     try:
+        if has_ws:
+            a[ws_at:ws_at], ws_warning = _workspace_binds(ws, hermes_root=hermes_root, listed=ws_listed, fds=fds)
         for env_path in env_files:
             if not env_path.is_file():
                 continue
@@ -787,7 +860,7 @@ def build_sandbox(
     worker_vars = {**inner_env, **proxy_env}
     for key in sorted(worker_vars):
         a += ["--setenv", key, worker_vars[key]]
-    if ws.is_dir():
+    if has_ws:
         a += ["--chdir", str(ws)]
     bwrap_argv = [*a, *command]
 
@@ -797,7 +870,8 @@ def build_sandbox(
         if worker_env.get(key):
             outer[key] = worker_env[key]
     return SandboxPlan(argv=argv, outer_env=outer, pass_fds=tuple(fds), scratch_dir=scratch,
-                       bwrap_argv=bwrap_argv, warning=warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
+                       bwrap_argv=bwrap_argv,
+                       warning=warning + ws_warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
 
 
 def _egress_launch(egress: Optional[Mapping[str, Any]], worker_env: Mapping[str, str], hermes_root: Path,
@@ -844,7 +918,7 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     pilot gate count exempt runs apart from sandboxed and out-of-scope ones). Every
     ``HERMES_KANBAN_*`` var is dropped from ``worker_env``: the managed worker binds its card from
     the bootstrap frame, never from the spawn env. Raises :class:`SandboxUnavailable` when the
-    sandbox applies but cannot be built (no bwrap, no absolute workspace, a refused
+    sandbox applies but cannot be built (no bwrap, no absolute or an unlisted workspace, a refused
     ``kanban.sandbox_rw_paths`` folder or ``kanban.sandbox_ssh_keys`` name); the caller fails the
     admission closed, never spawns bare.
     """
@@ -868,14 +942,48 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key,
                          assignee_home=profile_home, allow_control_socket=allow_control_socket,
                          rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant")),
+                         workspaces=tenant_workspaces(cfg, policy_kanban.get("tenant")),
                          ssh_keys=card_ssh_keys(cfg, policy_kanban.get("task_id")), egress=egress), b""
+
+
+def _listed_folders(cfg: Mapping[str, Any], tenant: Optional[str], hermes_root: Path) -> list[Path]:
+    """Every folder the host lists for ``tenant``, checked (:func:`resolve_rw_paths`)."""
+    out: list[Path] = []
+    for key in ("sandbox_rw_paths", "sandbox_workspaces"):
+        out += resolve_rw_paths(_tenant_folders(cfg, tenant, key), hermes_root=hermes_root, home=Path.home(),
+                                runtime_dir=os.environ.get("XDG_RUNTIME_DIR"), key=key)
+    return out
+
+
+def check_card_workspace(task: Any, *places: Path) -> None:
+    """Dispatcher side: raise :class:`WorkspaceRefused` (for the first of ``places``) when the sandbox applies
+    to ``task`` and none of them is allowed. Before the claim, because resolving a workspace creates the
+    folder or adds a worktree to the named repo."""
+    if os.name == "nt":
+        return
+    cfg = _kanban_config()
+    if resolve_sandbox_mode(cfg, task.tenant, getattr(task, "skills", None)) != SANDBOX_BWRAP:
+        return
+    from hermes_constants import get_default_hermes_root
+
+    root = Path(get_default_hermes_root())
+    listed = _listed_folders(cfg, task.tenant, root)
+    refused: Optional[WorkspaceRefused] = None
+    for place in places:
+        try:
+            allowed_workspace_root(place, hermes_root=root, listed=listed)
+            return
+        except WorkspaceRefused as exc:
+            refused = refused or exc
+    if refused is not None:
+        raise refused
 
 
 def thin_client_preflight(task: Any) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing, a listed folder or SSH key is refused, or
+    sandbox applies to the task and ``bwrap`` is missing or too old, a listed folder or SSH key is refused, or
     ``kanban.egress.mode`` is ``enforce`` (not implemented), raise :class:`SandboxUnavailable` here,
     so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
@@ -889,14 +997,13 @@ def thin_client_preflight(task: Any) -> bytes:
     exempt = sandbox_exempt_skill(cfg, getattr(task, "skills", None))
     if exempt:
         return _exempt_note(exempt)
-    if not shutil.which("bwrap"):
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
+    _require_bind_fd(bwrap)
     resolve_egress_mode(cfg)
-    listed = tenant_rw_paths(cfg, task.tenant)
-    if listed:
-        from hermes_constants import get_default_hermes_root
-        resolve_rw_paths(listed, hermes_root=Path(get_default_hermes_root()), home=Path.home(),
-                         runtime_dir=os.environ.get("XDG_RUNTIME_DIR"))
+    from hermes_constants import get_default_hermes_root
+    _listed_folders(cfg, task.tenant, Path(get_default_hermes_root()))
     resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
     return b""
 
@@ -1182,6 +1289,17 @@ def _probe(spec: dict) -> list[dict]:
     return results
 
 
+def _probe_refused_workspace(home: Path, hermes_root: Path, rw_paths: Sequence[str], workspaces: Sequence[str]) -> dict:
+    """Host side: the builder refuses a card whose workspace is the home folder."""
+    check = "workspace outside the allowed folders refused"
+    try:
+        build_sandbox(["true"], worker_env={}, workspace=home, run_key=f"selftest-{os.getpid()}", home=home,
+                      hermes_root=hermes_root, rw_paths=rw_paths, workspaces=workspaces).close()
+    except WorkspaceRefused as exc:
+        return {"check": check, "ok": True, "detail": str(exc)}
+    return {"check": check, "ok": False, "detail": f"{home} was accepted as a workspace"}
+
+
 def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
                  stream=None, tenant: Optional[str] = None, card: Optional[str] = None) -> int:
     """``hermes kanban sandbox-selftest``: build the worker sandbox exactly as the gateway's
@@ -1219,13 +1337,15 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     plan = None
     try:
         listed = tenant_rw_paths(_kanban_config(), tenant) if tenant else []
+        own_ws = [str(ws), *(tenant_workspaces(_kanban_config(), tenant) if tenant else [])]
         ssh_keys = card_ssh_keys(_kanban_config(), card) if card else []
         ssh_dir = home / ".ssh"
         hermes_argv = _resolve_hermes_argv()
         spec_holder: dict[str, Any] = {}
         plan = build_sandbox(["true"], worker_env=worker_env, workspace=ws, run_key=run_key,
                              hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
-                             rw_paths=listed, ssh_keys=ssh_keys)
+                             rw_paths=listed, workspaces=own_ws, ssh_keys=ssh_keys)
+        refusal = _probe_refused_workspace(home, root, listed, own_ws)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
             "sockets": [str(f) for f in mask_files if f.is_socket()],
@@ -1267,6 +1387,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         shutil.rmtree(ws, ignore_errors=True)
         if plan is not None:
             shutil.rmtree(plan.scratch_dir, ignore_errors=True)
+    results.append(refusal)
     failed = [r for r in results if not r["ok"]]
     if as_json:
         print(json.dumps({"ok": not failed, "checks": results}, indent=2), file=out)

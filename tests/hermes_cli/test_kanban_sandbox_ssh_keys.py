@@ -36,8 +36,8 @@ def _build(host, names, command=("true",), **kw):
 def _argv(host, names):
     plan = _build(host, names)
     plan.close()
-    # memfd numbers differ per build; everything else must be comparable.
-    return ["FD" if i and plan.argv[i - 1] == "--ro-bind-data" else a for i, a in enumerate(plan.argv)]
+    # fd numbers differ per build; everything else must be comparable.
+    return ["FD" if i and plan.argv[i - 1] in ("--ro-bind-data", "--bind-fd") else a for i, a in enumerate(plan.argv)]
 
 
 def _run(host, names, command):
