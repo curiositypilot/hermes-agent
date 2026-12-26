@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import contextvars
+import errno
 import logging
 import threading
 import uuid
@@ -1422,6 +1423,10 @@ def _reconcile_send_consent_once() -> None:
     except Exception as exc:
         if is_busy_error(exc):  # every send pass reconciles again before it sends
             logger.info("Shared-metrics store busy; startup send-consent reconcile skipped")
+        elif isinstance(exc, OSError) and exc.errno == errno.EROFS:
+            # A sandboxed worker: a store it cannot write is one it cannot send from, and every
+            # send pass on the host reconciles again before it sends.
+            logger.info("Shared-metrics store is read-only here; startup send-consent reconcile skipped")
         else:
             logger.warning("Unable to reconcile shared-metrics send consent", exc_info=True)
 
