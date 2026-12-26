@@ -492,13 +492,6 @@ def set_current_board(slug: str) -> Path:
     return path
 
 
-def clear_current_board() -> None:
-    """Remove ``<root>/kanban/current`` so the active board reverts to ``default``."""
-    _assert_not_delegated_child_mutation()
-    with contextlib.suppress(FileNotFoundError):
-        current_board_path().unlink()
-
-
 def board_dir(board: Optional[str] = None) -> Path:
     """``<root>/kanban/boards/<slug>/``. For ``default`` this holds metadata
     only (board.json, workspaces/, logs/) — its DB stays at ``<root>/kanban.db``
@@ -574,8 +567,12 @@ def _board_path(
 
 def kanban_db_path(board: Optional[str] = None) -> Path:
     """``kanban.db`` path: ``HERMES_KANBAN_DB`` pins it (injected into workers);
-    ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir."""
-    return _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+    ``default`` -> ``<root>/kanban.db`` (back-compat), else the board dir.
+
+    A symlink (the board moved to ``kanban/db/``) is resolved: the lock files are named after this
+    path, so the host and a sandboxed worker, whose root is read-only, must derive the same ones."""
+    path = _board_path("HERMES_KANBAN_DB", board, ("kanban.db",), "kanban.db")
+    return path.resolve() if path.is_symlink() else path
 
 
 def workspaces_root(board: Optional[str] = None) -> Path:

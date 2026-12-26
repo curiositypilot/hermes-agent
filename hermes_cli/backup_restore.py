@@ -157,6 +157,18 @@ def _restore_auth_json(src: Path, dst: Path) -> bool:
         return False
 
 
+def _behind_link(dst: Path) -> Path:
+    """The file a symlinked database path (a moved ``kanban.db``) points to, else *dst*.
+
+    Holders have the real file open, so the holder scan must name it, and the unlink+move fallback
+    would replace the link itself with a plain file."""
+    if not dst.is_symlink():
+        return dst
+    real = dst.resolve()
+    real.parent.mkdir(parents=True, exist_ok=True)
+    return real
+
+
 def _safe_restore_db(src: Path, dst: Path) -> bool:
     """Restore only while holding the destination authority's maintenance reservation.
 
@@ -177,7 +189,7 @@ def _safe_restore_db(src: Path, dst: Path) -> bool:
     try:
         with exclusive_maintenance([dst.absolute().parent, dst.resolve().parent]):
             with _restore_epoch_source(src, dst) as prepared:
-                return _restore_db_pages(prepared, dst)
+                return _restore_db_pages(prepared, _behind_link(dst))
     except (OwnershipConflict, OSError, sqlite3.Error) as exc:
         logger.error("%s", exc)
         return False
@@ -603,6 +615,7 @@ def _import_db_member_exclusive(
     Raises ``OSError`` when the database could not be replaced safely, so the
     caller reports a skipped file instead of counting a silent success.
     """
+    target = _behind_link(target)
     if not target.exists():
         # "Missing" is not "unheld": a gateway or dashboard that had the database open when it
         # was unlinked still writes the deleted inode (the ``(deleted)`` fingerprint of #90950).

@@ -25,6 +25,12 @@ def _dir_holds_board(d: Path) -> bool:
     return (d / "board.json").exists()
 
 
+def clear_current_board() -> None:
+    """Remove ``<root>/kanban/current`` so the active board reverts to ``default``."""
+    _kb._assert_not_delegated_child_mutation()
+    _kb.current_board_path().unlink(missing_ok=True)
+
+
 def board_metadata_path(board: Optional[str] = None) -> Path:
     """``board.json`` path — display metadata only; the directory slug is the identity."""
     return _kb.board_dir(_kb._slug_or_default(board)) / "board.json"
@@ -166,7 +172,7 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
 
     # If the user removed the currently-active board, revert to default.
     if _kb.get_current_board() == normed:
-        _kb.clear_current_board()
+        clear_current_board()
 
     # A concurrent connect() after the rename recreates an empty DB file; drop
     # the init cache first so the schema pass re-runs on it.
