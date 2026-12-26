@@ -1083,12 +1083,13 @@ def check_card_workspace(task: Any, *places: Path) -> None:
         raise refused
 
 
-def thin_client_preflight(task: Any) -> bytes:
+def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing or too old, a listed folder or SSH key is refused, or
-    ``kanban.egress.mode`` is ``enforce`` (not implemented), raise :class:`SandboxUnavailable` here,
+    sandbox applies to the task and ``bwrap`` is missing or too old, a listed folder or SSH key is refused,
+    the card's intake is still being filed, or ``kanban.egress.mode`` is ``enforce`` (not implemented),
+    raise :class:`SandboxUnavailable` here,
     so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
     the dispatcher writes to the card's worker log, as before the agent moved into the gateway.
@@ -1106,9 +1107,13 @@ def thin_client_preflight(task: Any) -> bytes:
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
     _require_bind_fd(bwrap)
     resolve_egress_mode(cfg)
+    from hermes_cli.kanban_sandbox_records import adopt_drops, own_records
     from hermes_constants import get_default_hermes_root
-    _listed_folders(cfg, task.tenant, Path(get_default_hermes_root()))
+    root = Path(get_default_hermes_root())
+    _listed_folders(cfg, task.tenant, root)
     resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
+    adopt_drops(root)
+    own_records(root, task.id, board)
     return b""
 
 

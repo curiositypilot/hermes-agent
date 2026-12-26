@@ -195,6 +195,33 @@ def test_a_card_waits_for_its_intake_record_but_not_forever(root, conn):
     assert records.own_records(root, card, None) == [root / DEFAULT / card]
 
 
+def test_an_intake_still_being_filed_costs_its_card_no_retry(root, conn, monkeypatch):
+    """The dispatcher puts the start off before the gateway could lose the attempt, then starts the card."""
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    monkeypatch.setattr(kbs.shutil, "which", lambda _n: "/usr/bin/bwrap")
+    monkeypatch.setattr(kbs, "_require_bind_fd", lambda _bwrap: None)
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    intake, card = _filed(root, conn, stage="lreview")
+    seal._sql(conn, "UPDATE tasks SET status='done' WHERE id=?", intake)
+    started = []
+
+    def spawn(task, workspace, board=None):
+        kbs.thin_client_preflight(task, board)
+        started.append(task.id)
+
+    for _ in range(3):
+        assert kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=2).auto_blocked == []
+    row = conn.execute("SELECT status, consecutive_failures FROM tasks WHERE id=?", (card,)).fetchone()
+    assert (row["status"], row["consecutive_failures"], started) == ("ready", 0, [])
+    errors = [r[0] for r in conn.execute("SELECT error FROM task_runs WHERE task_id=?", (card,))]
+    assert errors and all("still being filed" in e for e in errors)
+
+    _drop(root, intake, lreview=card)
+    kbd.dispatch_once(conn, spawn_fn=spawn, failure_limit=2)
+    assert started == [card] and (root / INTAKE / intake / "intake.json").is_file()
+
+
 def test_a_named_boards_card_owns_that_boards_attachments(root):
     (root / "kanban" / "boards" / "x").mkdir(parents=True)
     assert records.own_records(root, "t_a", "x") == [root / NAMED / "t_a"]
