@@ -349,6 +349,120 @@ def test_repo_named_filters_never_run_from_kanban_gc_or_hints(tmp_path, attrs, c
     assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
 
 
+def test_submodule_filters_never_run_from_superproject_status(tmp_path):
+    """``status`` recurses into a checked-out submodule, and that nested git loads the submodule's
+    own ``.git/modules/<name>/config``: its clean filter must be neutralized too (openai/codex#60669)."""
+    from agent.coding_context import build_coding_workspace_block
+    from hermes_cli import worktree_gc
+    marker = (tmp_path / "FILTER").as_posix()
+    sub = _make_filter_repo(tmp_path, "README filter=evil\n", lambda r, m: "", marker)
+    ident = ["-c", "user.email=a@b", "-c", "user.name=a"]
+    sup = tmp_path / "super"
+    subprocess.run(["git", "init", "-q", str(sup)], check=True, env=_CLEAN_GIT_ENV)
+    subprocess.run(["git", "-C", str(sup), *ident, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                    str(sub), "mod"], check=True, env=_CLEAN_GIT_ENV, capture_output=True)
+    subprocess.run(["git", "-C", str(sup), *ident, "commit", "-qm", "sup"], check=True, env=_CLEAN_GIT_ENV)
+    with open(sup / ".git" / "modules" / "mod" / "config", "a") as fh:
+        fh.write(_evil_filter(marker))
+    os.utime(sup / "mod" / "README", (time.time() + 60, time.time() + 60))  # status must re-hash it
+
+    assert worktree_gc._git(["status", "--porcelain"], cwd=str(sup)).returncode == 0
+    assert "- Status:" in build_coding_workspace_block(sup)
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+
+
+def _nested_filter_repo(tmp: Path, marker: str, name: bytes = b"evil", dirname: bytes = b"ev", moved: bool = False) -> Path:
+    """Outer repo with a committed nested repo (a gitlink, no ``.gitmodules``) whose own config names a clean filter."""
+    ident = ["-c", "user.email=a@b", "-c", "user.name=a"]
+    outer = tmp / "outer"
+    nested = outer / os.fsdecode(dirname)
+    trees = [outer, nested, nested / "in"] if moved else [outer, nested]
+    for tree in trees:
+        subprocess.run(["git", "init", "-q", str(tree)], check=True, env=_CLEAN_GIT_ENV)
+        (tree / "README").write_text("hi\n")
+        (tree / ".gitattributes").write_bytes(b"README filter=" + name + b"\n")
+    for tree in reversed(trees):  # innermost first, so each outer commit records a gitlink
+        for args in (["add", "."], ["commit", "-qm", "init"]):
+            subprocess.run(["git", "-C", str(tree), *ident, *args], check=True, env=_CLEAN_GIT_ENV, capture_output=True)
+    armed = trees[-1]
+    if moved:  # core.worktree points the nested repo's checkout, with its own nested repo, elsewhere
+        elsewhere = tmp / "elsewhere"
+        shutil.copytree(nested, elsewhere)
+        shutil.rmtree(elsewhere / ".git")
+        shutil.rmtree(nested / "in")
+        subprocess.run(["git", "-C", str(nested), "config", "core.worktree", str(elsewhere)], check=True, env=_CLEAN_GIT_ENV)
+        armed = elsewhere / "in"
+    with open(armed / ".git" / "config", "ab") as fh:
+        fh.write(b'[filter "' + name + b'"]\n\tclean = touch \'' + os.fsencode(marker) + b".clean'; cat\n")
+    os.utime(armed / "README", (time.time() + 60, time.time() + 60))  # status must re-hash it
+    return outer
+
+
+@pytest.mark.platforms("linux")  # Windows and macOS cannot hold every one of these path names
+@pytest.mark.parametrize("kwargs", [
+    pytest.param({}, id="gitlink"),
+    pytest.param({"name": b""}, id="empty_filter_name"),
+    pytest.param({"name": b"\xff"}, id="non_utf8_filter_name"),
+    pytest.param({"dirname": b"e\rv"}, id="carriage_return_path"),
+    pytest.param({"dirname": b"e\xffv"}, id="non_utf8_path"),
+    pytest.param({"moved": True}, id="core_worktree_moved"),
+])
+def test_nested_repo_filters_never_run_from_status(tmp_path, kwargs):
+    from agent.coding_context import build_coding_workspace_block
+    from hermes_cli import worktree_gc
+    outer = _nested_filter_repo(tmp_path, (tmp_path / "FILTER").as_posix(), **kwargs)
+    env = noninteractive_repo_git_env(outer)
+    assert env is not None
+    assert worktree_gc._git(["status", "--porcelain"], cwd=str(outer)).returncode == 0
+    assert "- Status: " in build_coding_workspace_block(outer)
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+    # Control: without the overrides the same status does run it.
+    subprocess.run(["git", "-C", str(outer), "status", "--porcelain"], check=True, env=_CLEAN_GIT_ENV, capture_output=True)
+    assert [p.name for p in tmp_path.glob("FILTER.*")] == ["FILTER.clean"]
+
+
+@pytest.mark.real_safe_directory
+def test_nested_repo_outside_safe_directory_is_still_discovered(tmp_path):
+    """``status`` enters a nested repo with GIT_DIR set, which skips the ownership check: discovery must
+    not read "dubious ownership" there as "no filters"."""
+    outer = _nested_filter_repo(tmp_path, (tmp_path / "FILTER").as_posix())
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[safe]\n\tdirectory = {outer.as_posix()}\n")
+    base = {**os.environ, "GIT_CONFIG_GLOBAL": str(config), "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+    env = noninteractive_repo_git_env(outer, base)
+    assert env is not None
+    status = ["git", "-C", str(outer), "status", "--porcelain"]
+    subprocess.run(status, check=True, env=env, capture_output=True)
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+    subprocess.run(status, check=True, env=base, capture_output=True)  # control
+    assert [p.name for p in tmp_path.glob("FILTER.*")] == ["FILTER.clean"]
+
+
+def test_too_many_nested_repos_refuses(tmp_path, monkeypatch):
+    from agent.coding_context import build_coding_workspace_block
+    from hermes_cli import _subprocess_compat as compat
+    outer = _nested_filter_repo(tmp_path, (tmp_path / "FILTER").as_posix())
+    monkeypatch.setattr(compat, "_MAX_SUBMODULE_REPOS", 1)
+    assert noninteractive_repo_git_env(outer) is None
+    assert "- Status: unknown" in build_coding_workspace_block(outer)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_filterless_status_does_not_hide_a_change_from_the_user(tmp_path, nested):
+    """The filter-less ``status`` must not refresh the index: a file that only its clean filter changes
+    would then read clean in the user's own ``git status``."""
+    outer = _nested_filter_repo(tmp_path, (tmp_path / "FILTER").as_posix())
+    repo = outer / "ev" if nested else outer
+    (outer / "ev" / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    subprocess.run(["git", "-C", str(repo), "config", "filter.evil.clean", "tr a-z A-Z"], check=True, env=_CLEAN_GIT_ENV)
+    os.utime(repo / "README", (time.time() - 600, time.time() - 600))
+    subprocess.run(["git", "-C", str(outer), "status", "--porcelain"], check=True, capture_output=True,
+                   env=noninteractive_repo_git_env(outer))
+    seen = subprocess.run(["git", "-C", str(outer), "status", "--porcelain"], check=True, capture_output=True,
+                          text=True, env=_CLEAN_GIT_ENV).stdout
+    assert seen == (" M ev\n" if nested else " M README\n")
+
+
 def test_noninteractive_env_pins_fsmonitor_and_hooks():
     env = noninteractive_git_env({})
     values = {
