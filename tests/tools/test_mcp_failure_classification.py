@@ -66,6 +66,60 @@ class TestClassifyMcpFailure:
         g = _group(_group(FileNotFoundError("cmd not found")))
         assert _classify_mcp_failure(g) == "permanent"
 
+    @pytest.mark.parametrize("code,message,expected", [
+        (-32600, "Redirect to https://new.example/mcp not followed; use that URL as the endpoint", "permanent"),
+        (-32600, "Redirect to http://h/mcp not followed: it would downgrade this HTTPS endpoint", "permanent"),
+        (-32600, "Invalid Request", "transient"),
+        (-32600, "Redirect to the login page failed", "transient"),
+        (-32600, "Upstream said: redirect to https://x not followed", "transient"),
+        (-32603, "Redirect to https://new.example/mcp not followed", "transient"),
+        (-32603, "Server returned an error response", "transient"),
+    ])
+    def test_unfollowed_redirect_is_permanent(self, code, message, expected):
+        from mcp.shared.exceptions import MCPError
+        assert _classify_mcp_failure(_group(MCPError(code, message))) == expected
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_redirecting_server_is_asked_once(monkeypatch, tmp_path, status):
+    """Through the real SDK: a cross-origin redirect parks on the first attempt, so discovery does not
+    hold the shared lock for the retry ladder. Fails if an SDK bump rewords the redirect error."""
+    import http.server
+    import threading
+
+    from tools import mcp_tool, mcp_tool_discovery, mcp_tool_lifecycle
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    posts = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def _redirect(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.command == "POST":
+                posts.append(self.path)
+            self.send_response(status)
+            self.send_header("Location", "http://moved.invalid/mcp")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_HEAD = do_POST = do_DELETE = _redirect
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert mcp_tool_discovery.register_mcp_servers(
+            {"moved": {"url": f"http://127.0.0.1:{server.server_port}/mcp", "connect_timeout": 10}}) == []
+        assert len(posts) == 1
+        assert "http://moved.invalid/mcp" in mcp_tool._server_connect_errors["moved"]
+        assert not mcp_tool._servers["moved"]._task.done()  # parked, so the timed self-probe can recover it
+    finally:
+        mcp_tool_lifecycle.shutdown_mcp_servers()
+        server.shutdown()
+        server.server_close()
+
 
 # ── _auth_error_detail / _mcp_call_failed_message ────────────────────────────
 
