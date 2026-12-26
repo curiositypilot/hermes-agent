@@ -456,8 +456,32 @@ def control_paths(hermes_root: Path) -> list[Path]:
 
 
 def board_moved(hermes_root: Path) -> bool:
-    """Whether ``kanban.db`` lives outside the root folder itself, so the root can be read-only."""
-    return _resolved(hermes_root / "kanban.db").parent != _resolved(hermes_root)
+    """Whether ``kanban.db`` is the link the board move leaves behind, so the root can be read-only.
+
+    Only the link in the root itself decides: a worker cannot change that one once the root is read-only,
+    while ``kanban/db`` is writable. A link that no longer leads to the board there raises instead of
+    counting as unmoved, or a worker could re-point it to get the next worker a writable root.
+    """
+    link, board = hermes_root / "kanban.db", Path(os.path.realpath(hermes_root)) / "kanban" / "db" / "kanban.db"
+    if not link.is_symlink():
+        return False
+    if os.path.realpath(link) != str(board) or not board.is_file():
+        raise SandboxUnavailable(f"{link} does not lead to a regular file at {board}")
+    return True
+
+
+def _refuse_linked_workspace(workspace: Path, hermes_root: Path) -> None:
+    """Raise when a link leads the workspace to another place in, into or out of the read-only root.
+
+    ``kanban/workspaces`` is writable, so a worker can plant ``<queued card id> -> ../../skills``, and the
+    writable bind of that card's workspace would follow it. A link that stays outside the root is allowed:
+    a renamed project folder may keep one at its old name.
+    """
+    name, real = Path(os.path.abspath(workspace)), Path(os.path.realpath(workspace))
+    root = Path(os.path.realpath(hermes_root))
+    entry = next((p for p in (*reversed(name.parents), name) if os.path.realpath(p) == str(root)), None)
+    if real.is_relative_to(root) if entry is None else real != root / name.relative_to(entry):
+        raise SandboxUnavailable(f"workspace {workspace} leads through a symlink to {real}")
 
 
 def hermes_root_binds(hermes_root: Path, assignee_home: Optional[Path]) -> list[str]:
@@ -701,6 +725,7 @@ def build_sandbox(
     root_readonly = board_moved(hermes_root)
     rw = [home / d for d in RW_HOME_DIRS]
     if root_readonly:
+        _refuse_linked_workspace(ws, hermes_root)
         a += hermes_root_binds(hermes_root, own_home)
     else:
         rw.insert(0, hermes_root)

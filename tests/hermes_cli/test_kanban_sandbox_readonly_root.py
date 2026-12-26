@@ -150,6 +150,51 @@ def test_a_planted_symlink_is_not_granted(tmp_path, planted):
 
 
 @needs_bwrap
+@pytest.mark.parametrize("repoint", [
+    "cd kanban/db && mv kanban.db real.db && ln -s ../../kanban.db.init.lock kanban.db",
+    "cd kanban && mv db db2 && ln -s .. db",
+    "rm kanban/db/kanban.db",
+])
+def test_a_worker_cannot_turn_the_next_root_writable_through_the_board(host, repoint):
+    (host.root / "kanban.db.init.lock").touch()
+    (got,) = _in_sandbox(host, [["run", "sh", "-c", f"cd {host.root} && {repoint}"]])
+    assert got == ["ok"]
+    with pytest.raises(kbs.SandboxUnavailable, match="does not lead to a regular file"):
+        _build(host)
+
+
+@needs_bwrap
+@pytest.mark.parametrize("plant", [
+    "ln -s ../../skills kanban/workspaces/t_next",
+    "ln -s ../../.. kanban/workspaces/t_next",                                # out of the root
+    "mv kanban/workspaces kanban/old && ln -s .. kanban/workspaces",          # a linked parent
+])
+def test_a_planted_workspace_link_is_refused(host, plant):
+    workspaces, planted = host.root / "kanban" / "workspaces", host.root / "kanban" / "workspaces" / "t_next"
+    workspaces.mkdir()
+    (host.root / "t_next").mkdir()
+    (host.root / "kanban" / "t_next").mkdir()
+    (got,) = _in_sandbox(host, [["run", "sh", "-c", f"cd {host.root} && {plant}"]])
+    assert got == ["ok"]
+    with pytest.raises(kbs.SandboxUnavailable, match="leads through a symlink"):
+        _build(host, workspace=planted)
+
+
+def test_only_a_workspace_link_that_touches_the_root_is_refused(tmp_path):
+    root, src = tmp_path / "real" / "hermes", tmp_path / "src"
+    for folder in (root / "kanban" / "workspaces" / "t_1", root / "skills", src / "new"):
+        folder.mkdir(parents=True)
+    (tmp_path / "alias").symlink_to("real")          # the root under a second name
+    (src / "old").symlink_to("new")                  # a renamed project folder
+    (src / "into").symlink_to(root / "skills")
+    for ws in (root / "kanban/workspaces/t_1", tmp_path / "alias/hermes/kanban/workspaces/t_1", src / "old"):
+        for spelling in (root, tmp_path / "alias" / "hermes"):
+            kbs._refuse_linked_workspace(ws, spelling)
+    with pytest.raises(kbs.SandboxUnavailable):
+        kbs._refuse_linked_workspace(src / "into", root)
+
+
+@needs_bwrap
 @pytest.mark.parametrize("moved", [True, False])
 def test_the_selftest_fails_on_an_unmoved_board(sandbox_base_dir, monkeypatch, moved):
     host = _prepare(_bwrap_fake_host(sandbox_base_dir))
