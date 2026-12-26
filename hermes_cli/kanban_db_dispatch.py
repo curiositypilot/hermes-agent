@@ -33,7 +33,7 @@ from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_db_dispatch_argv import _absolute_hermes_path, _is_windows_batch_shim, _module_hermes_argv
-from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _record_guard
+from hermes_cli.kanban_db_dispatch_holds import _ROUTING_HOLD_REASONS, _held_back
 from hermes_cli.kanban_db_origin_stall import tick_origin_stalls
 from hermes_cli.kanban_db_schedule import tick_wake_quota_parks, tick_wake_scheduled
 from hermes_cli.kanban_provider_outage import failed_in_outage, provider_outages, release_outage_blocks
@@ -2188,9 +2188,7 @@ def _dispatch_lane_task(
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     route = _lane_route(conn, routing, task_id, assignee, lane)
-    guard_reason = _routed_guard(conn, task_id, lane, route)
-    if guard_reason is not None:
-        _record_guard(conn, result, task_id, guard_reason, route, dry_run=dry_run)
+    if _held_back(conn, result, task_id, _routed_guard(conn, task_id, lane, route), route, dry_run=dry_run):
         return False
 
     def _count_spawn(name: str) -> None:

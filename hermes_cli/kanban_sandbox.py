@@ -143,6 +143,8 @@ INSTALL_RW_GLOBS = ("*/.install.lock", "*/pm-runtime/.prepare.lock", "*/environm
 READONLY_PROBE_DIRS = ("skills", "tools", "venvs", "workspace", "installs")
 _UNMOVED_BOARD_WARNING = ("[kanban sandbox] warning: kanban.db still sits directly in the hermes root, so the "
                           "whole root stays writable; run scripts/kanban_db_relocate.py\n")
+# Root only: the host's approvals of cards that run unsandboxed (kanban_host_seal.APPROVALS_DIR).
+APPROVALS_DIR = "kanban-approvals"
 SSH_CONFIG_DROPINS = Path("/etc/ssh/ssh_config.d")
 
 
@@ -452,7 +454,7 @@ def control_paths(hermes_root: Path) -> list[Path]:
     """Every path a sandboxed worker must not write, whether or not it exists right now."""
     git = hermes_root / ".git"
     return [*(home / name for home in (hermes_root, *_profile_dirs(hermes_root)) for name in CONTROL_PATHS),
-            hermes_root / "hermes-agent", git / "hooks", git / "config"]
+            hermes_root / APPROVALS_DIR, hermes_root / "hermes-agent", git / "hooks", git / "config"]
 
 
 def board_moved(hermes_root: Path) -> bool:
@@ -536,7 +538,8 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
     next host commit runs, and ``profiles`` would cover the assignee's writable folders.
     """
     profiles, git, agent = hermes_root / "profiles", hermes_root / ".git", hermes_root / "hermes-agent"
-    needed = [profiles, *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
+    needed = [profiles, hermes_root / APPROVALS_DIR,
+              *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
     if git.is_dir():
         needed.append(git / "hooks")
     for folder in needed:

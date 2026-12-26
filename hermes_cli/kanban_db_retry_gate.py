@@ -151,3 +151,48 @@ def gate_claim(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
         "remedy": "change the body, model, assignee or parents, or comment what changed and why, then unblock",
     })
     return None
+
+
+def previous_block_answered_by(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Why the previous block no longer counts toward the loop breaker, or None.
+
+    The breaker exists for the blind loop: a cron unblocks, the worker re-blocks
+    for the same cause, nobody answered anything. A block someone DID answer is
+    a new question, not a recurrence. "Answered" between the previous block
+    event and this one means either:
+
+    * ``comment`` -- a comment posted while the card was parked, i.e. after the
+      block and before the next ``claimed``. No worker of this card runs in that
+      window, so the author is a human or an orchestrator (an ``unblock
+      --reason`` lands here too). Worker comments on their own run precede the
+      block or follow the claim and do not count; author names cannot separate
+      them because orchestrator and worker often share a profile.
+    * ``parent_completed`` -- a parent completed after the block.
+
+    A bare ``unblocked`` event is deliberately NOT an answer: every re-block
+    follows one (block_task only fires from running/ready), so counting it
+    would disable the breaker for exactly the cron loop it guards.
+    """
+    last_block = conn.execute(
+        "SELECT MAX(id) FROM task_events WHERE task_id = ? "
+        "AND kind IN ('blocked', 'block_loop_detected')", (task_id,),
+    ).fetchone()[0]
+    if last_block is None:
+        return None
+    next_claim = conn.execute(
+        "SELECT MIN(id) FROM task_events WHERE task_id = ? AND kind = 'claimed' AND id > ?",
+        (task_id, last_block),
+    ).fetchone()[0]
+    comment = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'commented' "
+        "AND id > ? AND id < ? LIMIT 1",
+        (task_id, last_block, next_claim if next_claim is not None else 1 << 62),
+    ).fetchone()
+    if comment:
+        return "comment"
+    parent_done = conn.execute(
+        "SELECT 1 FROM task_events e JOIN task_links l ON l.parent_id = e.task_id "
+        "WHERE l.child_id = ? AND e.kind = 'completed' AND e.id > ? LIMIT 1",
+        (task_id, last_block),
+    ).fetchone()
+    return "parent_completed" if parent_done else None

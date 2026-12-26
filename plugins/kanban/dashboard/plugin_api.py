@@ -720,7 +720,9 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
-    with kanban_db.write_txn(conn):
+    from hermes_cli.kanban_host_seal import resealing
+
+    with kanban_db.write_txn(conn), resealing(conn, task_id):
         sets, vals = [], []
         if payload.title is not None:
             if not payload.title.strip():

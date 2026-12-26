@@ -100,6 +100,11 @@ KANBAN_DEFAULTS = {
         "sandbox_ssh_keys": {},
         # Cards with any of these skills run unsandboxed (exact name), e.g. hindsight-ops.
         "sandbox_exempt_skills": [],
+        # Cards that would run outside the sandbox need the host's approval record
+        # (hermes_cli/kanban_host_seal.py): "off" | "warn" (host_seal_missing event, then start) |
+        # "enforce" (block the card and ask). Read from the root config.yaml. Before turning it on,
+        # approve the open cards once: `hermes kanban seal-existing`.
+        "host_card_check": "off",
         # Network log of sandboxed workers (hermes_cli/kanban_egress.py), read at every spawn. "audit"
         # logs host, port, bytes, card and time per connection and blocks nothing; "enforce" (an
         # allow-list) is not implemented and refuses the spawn. Report: `hermes kanban egress-report`.

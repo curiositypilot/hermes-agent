@@ -101,8 +101,9 @@ def decompose_triage_task(
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready,
+        write_txn, recompute_ready, get_task,
     )
+    from hermes_cli.kanban_host_seal import refusal, seal
 
     if not children:
         return None
@@ -132,6 +133,10 @@ def decompose_triage_task(
             _insert_decomposed_child(conn, task_id, root_row, child, author, now, anchor)
             for child in children
         ]
+        # A forged root (kanban_host_seal) must not get its children approved.
+        if refusal(conn, get_task(conn, task_id)) is None:
+            for cid in child_ids:
+                seal(conn, cid)
         # Sibling edges within the decomposed graph.
         for idx, child in enumerate(children):
             for p_idx in child.get("parents") or []:

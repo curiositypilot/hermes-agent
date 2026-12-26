@@ -103,6 +103,24 @@ def _record_guard(conn: sqlite3.Connection, result: DispatchResult, task_id: str
         _record_respawn_guard(conn, task_id, reason)
 
 
+def _held_back(conn: sqlite3.Connection, result: DispatchResult, task_id: str, guard_reason: Optional[str],
+               route: Optional[RouteDecision], *, dry_run: bool) -> bool:
+    """True when the row must not be claimed this tick: a respawn/routing guard, or a card that would
+    run on the host without the host's approval (a sandboxed worker can write the board with SQL)."""
+    from hermes_cli.kanban_host_seal import hold_unsealed
+
+    if guard_reason is not None:
+        _record_guard(conn, result, task_id, guard_reason, route, dry_run=dry_run)
+        return True
+    if hold_unsealed(conn, task_id, dry_run=dry_run) is None:
+        return False
+    if dry_run:
+        result.respawn_guarded.append((task_id, "host_seal_missing"))
+    else:
+        result.auto_blocked.append(task_id)
+    return True
+
+
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
