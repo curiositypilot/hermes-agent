@@ -621,6 +621,9 @@ def noninteractive_repo_git_env(
     automatic git operation instead of running with only partial hardening.
     """
     env = noninteractive_git_env(base)
+    # ``git config`` reads GIT_CONFIG as its only file, other commands ignore it: discovery would
+    # read a different config than the guarded command runs with.
+    env.pop("GIT_CONFIG", None)
     # ``status``/``diff`` recurse into every checked-out submodule to report it dirty, and that
     # nested git loads the SUBMODULE's own config, filters included (openai/codex#60669). The
     # neutralizing overrides travel in the inherited env, so discover each submodule's names too.

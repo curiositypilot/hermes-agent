@@ -478,6 +478,25 @@ def test_filterless_status_does_not_hide_a_change_from_the_user(tmp_path, nested
     assert seen == (" M ev\n" if nested else " M README\n")
 
 
+def test_inherited_git_config_does_not_hide_repo_filters_from_discovery(tmp_path, monkeypatch):
+    """``git config`` reads an inherited GIT_CONFIG instead of the repository's config, while the
+    guarded ``status`` and ``worktree add`` ignore it: discovery must see what they will load."""
+    from agent.coding_context import build_coding_workspace_block
+    from hermes_cli import worktree_ops
+    marker = (tmp_path / "FILTER").as_posix()
+    repo = _make_filter_repo(tmp_path, "README filter=evil\n", lambda r, m: _evil_filter(m), marker)
+    inert = tmp_path / "inert.config"
+    inert.write_text("")
+    monkeypatch.setenv("GIT_CONFIG", str(inert))
+    os.utime(repo / "README", (time.time() + 120, time.time() + 120))  # status must re-hash it
+    assert build_coding_workspace_block(repo)
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+    assert worktree_ops._worktree_add(str(repo), tmp_path / "wt", "hermes/inert", "HEAD", "HEAD")
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+    subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True)  # control
+    assert [p.name for p in tmp_path.glob("FILTER.*")] == ["FILTER.clean"]
+
+
 def test_noninteractive_env_pins_fsmonitor_and_hooks():
     env = noninteractive_git_env({})
     values = {
