@@ -436,14 +436,15 @@ async def _hold_event(runner: Any, event: Any, source: Any, error: Any, *, refus
 
 def _retract_wakes(digests: list[str]) -> bool:
     """Sync (runs in to_thread): ``retract_origin_woken`` on every board, as an entry does not record
-    which board its wakes came from. False: at least one board failed."""
-    from gateway.kanban_watchers_common import _board_slugs
+    which board its wakes came from. False: at least one board failed. Raises when the boards cannot be
+    listed: ``_board_slugs`` would fall back to the default board and hide the ones not visited."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
     done = True
     with _kb.pin_first_board_resolution():
-        for slug in _board_slugs(_kb):
+        for board in _kb.list_boards(include_archived=False):
+            slug = board.get("slug") or _kb.DEFAULT_BOARD
             try:
                 conn = _kbc.connect(board=slug)
                 try:
