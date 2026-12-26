@@ -30,6 +30,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   their scratch roots under ``/var/tmp`` and a full run writes gigabytes.
 - tmpfs over the account-level credential stores (``MASKED_HOME_DIRS``, ``MASKED_HERMES_DIRS``) and
   ``$XDG_RUNTIME_DIR`` (hides the systemd user bus, which can run commands on the host).
+- Read-only tmpfs over the folders that hold copies of the whole home (``HIDDEN_COPY_DIRS``): the home
+  repo's ``.git`` and ``.worktrees``, and ``checkpoints`` and ``backups`` of the root and of every profile.
+  Git in ``~/.hermes`` itself therefore does not work for a worker; ``hermes-agent`` is its own repo.
 - A card listed in ``kanban.sandbox_ssh_keys`` gets those key files of ``~/.ssh`` back, read-only
   (:func:`resolve_ssh_keys`); per card, because a key is a login on another machine. The rest of
   ``~/.ssh`` stays hidden, and no other card's sandbox changes.
@@ -120,6 +123,9 @@ MASKED_HOME_DIRS = (
 )
 # state-snapshots and migration hold whole copies of .env / auth.json.
 MASKED_HERMES_DIRS = ("mcp-tokens", ".wallet-backups", "vault", "secrets", "state-snapshots", "migration")
+# Copies of the whole home, live wallet and .env values included: hidden, or the other masks hide only the originals.
+HIDDEN_COPY_DIRS = (".git", ".worktrees", "checkpoints", "backups")
+PROFILE_HIDDEN_COPY_DIRS = ("checkpoints", "backups")
 MASKED_HERMES_FILES = (
     ".solana-wallet.json", ".evm-wallet.json", ".telegram-user-session.session",
     ".bountybook_token.json", ".anthropic_oauth.json", "webui/.signing_key",
@@ -449,10 +455,29 @@ def masked_paths(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
     return _existing(dirs, kind="dir"), _existing(dict.fromkeys(files), kind="file")
 
 
+def _hidden_copy_dirs(hermes_root: Path) -> list[Path]:
+    """``HIDDEN_COPY_DIRS`` of the root and its profiles, whether or not they exist right now."""
+    return [*(hermes_root / d for d in HIDDEN_COPY_DIRS),
+            *(prof / d for prof in sorted((hermes_root / "profiles").glob("*/")) for d in PROFILE_HIDDEN_COPY_DIRS)]
+
+
+def _mask_binds(dirs: Iterable[Path], files: Iterable[Path], hermes_root: Path) -> list[str]:
+    copies = set(_hidden_copy_dirs(hermes_root))
+    binds: list[str] = []
+    for d in dirs:
+        binds += ["--tmpfs", str(d)]
+        if d in copies:
+            binds += ["--remount-ro", str(d)]  # a write fails instead of vanishing with the tmpfs
+    for f in files:
+        binds += ["--ro-bind", "/dev/null", str(f)]
+    return binds
+
+
 def _mask_candidates(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
                      assignee_home: Optional[Path]) -> tuple[list[Path], list[Path]]:
     """Every ``(dir, file)`` the policy masks, whether or not it exists right now."""
     dirs = [home / d for d in MASKED_HOME_DIRS] + [hermes_root / d for d in MASKED_HERMES_DIRS]
+    dirs += _hidden_copy_dirs(hermes_root)  # the assignee's own profile too, unlike the loop below
     if runtime_dir:
         dirs.append(Path(runtime_dir))
     files = [hermes_root / f for f in MASKED_HERMES_FILES]
@@ -555,6 +580,9 @@ def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path]
             same = allowed_workspace_root(real_common, hermes_root=hermes_root, listed=listed) == ws_root
         except WorkspaceRefused:
             same = False
+        if real_common.is_relative_to(agent.parent / ".git"):
+            return binds, (f"[kanban sandbox] warning: git dir {str(real_common)!r} of workspace {str(real_ws)!r} is "
+                           "hidden from sandboxed workers; git does not work there\n")
         if not same:
             return binds, (f"[kanban sandbox] warning: git dir {str(real_common)!r} of workspace {str(real_ws)!r} is "
                            "outside its allowed folder and stays read-only; commits there fail\n")
@@ -822,10 +850,7 @@ def build_sandbox(
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
-    for d in mask_dirs:
-        a += ["--tmpfs", str(d)]
-    for f in mask_files:
-        a += ["--ro-bind", "/dev/null", str(f)]
+    a += _mask_binds(mask_dirs, mask_files, hermes_root)
 
     # Private scratch: hide every other session's entries (kernel RPC sockets), keep this run's.
     if shared_scratch.is_dir():
@@ -1163,6 +1188,22 @@ def _probe_ssh_keys(ssh_dir: str, names: Sequence[str]) -> list[dict]:
     return out
 
 
+def _probe_repos(hidden: Optional[str], visible: Optional[str]) -> list[dict]:
+    """Git cannot read the home repo and still works in the live checkout; None = no such repo on this host."""
+    out = []
+    for repo, readable in ((hidden, False), (visible, True)):
+        if repo is None:
+            continue
+        try:
+            p = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=30, stdin=subprocess.DEVNULL, check=False)
+            ok, detail = (p.returncode == 0) is readable, (p.stdout + p.stderr).strip()[-300:]
+        except (OSError, subprocess.SubprocessError) as exc:
+            ok, detail = False, str(exc)
+        out.append({"check": f"git in {repo} {'works' if readable else 'fails'}", "ok": ok, "detail": detail})
+    return out
+
+
 def _probe(spec: dict) -> list[dict]:
     """Runs INSIDE the sandbox: check each hidden path and each capability a worker needs."""
     results: list[dict] = []
@@ -1261,6 +1302,7 @@ def _probe(spec: dict) -> list[dict]:
     except OSError as exc:
         check("write ~/.bashrc blocked", True, type(exc).__name__)
 
+    results += _probe_repos(spec["hidden_repo"], spec["visible_repo"])
     ws = spec["workspace"]
     git = ["git", "-c", "user.email=probe@sandbox", "-c", "user.name=probe"]
     rc, out = run([*git, "init", "-q", "repo"], cwd=ws)
@@ -1368,6 +1410,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
                                                *control_paths(root)) if p.exists()],
             "board_moved": board_moved(root),
+            "hidden_repo": str(root) if (root / ".git").exists() else None,
+            "visible_repo": str(root / "hermes-agent") if (root / "hermes-agent" / ".git").exists() else None,
         })
         argv = [*plan.argv[:-1], *forwarder_argv(), "probe"]  # swap the placeholder command for the probe
         # The spec goes over stdin: it names every shared scratch entry, and Linux caps one argument
