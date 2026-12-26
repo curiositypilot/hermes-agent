@@ -151,11 +151,11 @@ def seal(conn: sqlite3.Connection, task_id: str) -> bool:
     the folder is read-only."""
     from hermes_cli import kanban_db as kb
 
-    task = kb.get_task(conn, task_id)
-    if task is None or host_run_reason(task.tenant, task.skills) is None:
-        return False
     if _is_sandboxed():
         logger.debug("%s not sealed: this process is sandboxed", task_id)
+        return False
+    task = kb.get_task(conn, task_id)
+    if task is None or host_run_reason(task.tenant, task.skills) is None:
         return False
     board = _board_key(conn)
     _write_record(_seal_path(board, task.id), {
