@@ -34,15 +34,22 @@ for line in sys.stdin:
 """
 
 
-@pytest.fixture
-def host(sandbox_base_dir):
+@pytest.fixture(params=["unmoved", "moved"])
+def host(sandbox_base_dir, request):
+    """A fake host whose board is still in the root (root writable) or in kanban/db (root read-only)."""
     host = _bwrap_fake_host(sandbox_base_dir)
+    host.moved = request.param == "moved"
     for home in (host.root, host.root / "profiles" / "mine"):
         for name in kbs.CONTROL_FILES:
             (home / name).write_text("x: 1\n")
     (host.root / "cron").mkdir()
     (host.root / "cron" / "jobs.json").write_text("{}")
-    (host.root / "kanban.db").write_text("")
+    if host.moved:
+        (host.root / "kanban" / "db").mkdir(parents=True)
+        (host.root / "kanban" / "db" / "kanban.db").write_text("")
+        (host.root / "kanban.db").symlink_to("kanban/db/kanban.db")
+    else:
+        (host.root / "kanban.db").write_text("")
     (host.root / "skills").mkdir()
     _git(host.root, "init", "-q")
     (host.root / "hermes-agent").mkdir()
@@ -88,7 +95,10 @@ def test_control_paths_refuse_a_write_and_the_rest_stays_writable(host):
     closed += [str(home / name) for home in (root, mine) for name in kbs.CONTROL_FILES]
     closed += [str(root / p) for p in ("hermes-agent/run_agent.py", ".git/hooks/post-commit", ".git/config",
                                        "cron/jobs.json", "profiles/new/cron/jobs.json")]
-    opened = [str(root / p) for p in ("kanban.db", "data/f", "skills/f", "profiles/mine/state.db", ".git/index")]
+    opened = [str(root / p) for p in ("kanban.db", "data/f", "profiles/mine/logs/f")]
+    # .git/commondir would let the worker choose the hooks the next host commit runs.
+    rest = [str(root / p) for p in ("skills/f", "profiles/mine/state.db", ".git/index", ".git/commondir")]
+    closed, opened = (closed + rest, opened) if host.moved else (closed, opened + rest)
     got_closed, got_open = _in_sandbox(host, [["write", p] for p in closed], [["write", p] for p in opened])
     assert {p: r for p, r in zip(closed, got_closed) if "Read-only file system" not in r} == {}
     assert dict(zip(opened, got_open)) == dict.fromkeys(opened, "ok")
@@ -117,13 +127,19 @@ def test_cron_stays_read_only_after_the_host_replaces_the_job_file(host):
 
 
 @needs_bwrap
-@pytest.mark.parametrize("workspace", ["scripts", ".", "hermes-agent", "profiles/mine/cron"])
+@pytest.mark.parametrize("workspace", ["scripts", ".", "hermes-agent", "profiles", "profiles/mine",
+                                       "profiles/mine/cron", ".git"])
 def test_a_workspace_does_not_reopen_a_control_path(host, workspace):
     ws = host.root / workspace
     ws.mkdir(parents=True, exist_ok=True)
     paths = [host.root / "scripts" / "f", host.root / "hermes-agent" / "f", host.root / "profiles/mine/cron/f"]
     (got,) = _in_sandbox(host, [["write", str(p)] for p in paths], workspace=ws)
     assert all("Read-only" in r for r in got), got
+    if host.moved:
+        (got,) = _in_sandbox(host, [["write", str(host.root / ".git" / "commondir")],
+                                    ["rename", str(host.root / "profiles/mine"), str(host.root / "profiles/m2")]],
+                             workspace=ws)
+        assert "ok" not in got
 
 
 @needs_bwrap

@@ -10,12 +10,15 @@ Opt-in per host and tenant (``kanban.sandbox: bwrap`` + ``kanban.sandbox_tenants
 default. A card with a skill in ``kanban.sandbox_exempt_skills`` runs unsandboxed (host-side
 Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decision card t_60716020):
 
-- ``/`` read-only; read-write for ``~/.hermes``, ``~/.cache``, ``~/.local/share/uv``, the task
-  workspace, for a git worktree the repo's common git dir, and the tenant's own folders from
+- ``/`` read-only, ``~/.hermes`` included; read-write for ``HERMES_RW_DIRS`` and the install locks
+  in it (:func:`hermes_root_binds`), ``~/.cache``, ``~/.local/share/uv``, the task workspace, for a
+  git worktree the repo's common git dir, and the tenant's own folders from
   ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
-- Read-only again inside ``~/.hermes``: the files that decide what runs outside the sandbox
+- Read-only whatever the workspace is: the files that decide what runs outside the sandbox
   (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
-  hooks and config; :func:`control_binds`). ``kanban.db``, ``skills/`` and the rest stay writable.
+  hooks and config; :func:`control_binds`).
+- Until ``kanban.db`` has moved to ``kanban/db/`` (:func:`board_moved`) the root stays writable
+  apart from those control files, because SQLite creates files beside the database.
 - Private ``/tmp`` and a per-run scratch dir: the shared ``~/.hermes/cache/scratch`` (which holds
   other sessions' ``hermes_rpc_*.sock`` kernel sockets) is covered by a tmpfs and only this run's
   ``kanban-<task>-r<run>`` subdir is bound back; ``TMPDIR`` and :func:`hermes_constants.get_scratch_dir`
@@ -130,6 +133,16 @@ RW_HOME_DIRS = (".cache", ".local/share/uv")
 CONTROL_FILES = ("config.yaml", "SOUL.md")
 CONTROL_DIRS = ("cron", "scripts", "hooks", "plugins", "bin")
 CONTROL_PATHS = (*CONTROL_FILES, *CONTROL_DIRS)
+# The writable part of a read-only hermes root, and of the assignee's profile folder.
+HERMES_RW_DIRS = ("data", "cache", "kanban", "logs", "worker-outboxes")
+PROFILE_RW_DIRS = ("data", "cache", "logs", "worker-outboxes")
+# Locks and leases a worker's own `hermes` takes in the installs it runs from; the code stays read-only.
+INSTALL_RW_GLOBS = ("*/.install.lock", "*/pm-runtime/.prepare.lock", "*/environments/*/.leases",
+                    "*/pm-runtime/generations/*/.leases")
+# Code and docs the self-test checks by name, besides the root itself.
+READONLY_PROBE_DIRS = ("skills", "tools", "venvs", "workspace", "installs")
+_UNMOVED_BOARD_WARNING = ("[kanban sandbox] warning: kanban.db still sits directly in the hermes root, so the "
+                          "whole root stays writable; run scripts/kanban_db_relocate.py\n")
 # Root only: the host's approvals of cards that run unsandboxed (kanban_host_seal.APPROVALS_DIR).
 APPROVALS_DIR = "kanban-approvals"
 SSH_CONFIG_DROPINS = Path("/etc/ssh/ssh_config.d")
@@ -444,7 +457,70 @@ def control_paths(hermes_root: Path) -> list[Path]:
             hermes_root / APPROVALS_DIR, hermes_root / "hermes-agent", git / "hooks", git / "config"]
 
 
-def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]) -> list[str]:
+def board_moved(hermes_root: Path) -> bool:
+    """Whether ``kanban.db`` is the link the board move leaves behind, so the root can be read-only.
+
+    Only the link in the root itself decides: a worker cannot change that one once the root is read-only,
+    while ``kanban/db`` is writable. A link that no longer leads to the board there raises instead of
+    counting as unmoved, or a worker could re-point it to get the next worker a writable root.
+    """
+    link, board = hermes_root / "kanban.db", Path(os.path.realpath(hermes_root)) / "kanban" / "db" / "kanban.db"
+    if not link.is_symlink():
+        return False
+    if os.path.realpath(link) != str(board) or not board.is_file():
+        raise SandboxUnavailable(f"{link} does not lead to a regular file at {board}")
+    return True
+
+
+def _refuse_linked_workspace(workspace: Path, hermes_root: Path) -> None:
+    """Raise when a link leads the workspace to another place in, into or out of the read-only root.
+
+    ``kanban/workspaces`` is writable, so a worker can plant ``<queued card id> -> ../../skills``, and the
+    writable bind of that card's workspace would follow it. A link that stays outside the root is allowed:
+    a renamed project folder may keep one at its old name.
+    """
+    name, real = Path(os.path.abspath(workspace)), Path(os.path.realpath(workspace))
+    root = Path(os.path.realpath(hermes_root))
+    entry = next((p for p in (*reversed(name.parents), name) if os.path.realpath(p) == str(root)), None)
+    if real.is_relative_to(root) if entry is None else real != root / name.relative_to(entry):
+        raise SandboxUnavailable(f"workspace {workspace} leads through a symlink to {real}")
+
+
+def hermes_root_binds(hermes_root: Path, assignee_home: Optional[Path]) -> list[str]:
+    """The hermes root read-only, then its short writable list. For a moved board only.
+
+    A writable folder that is a symlink is refused: a worker may have planted it while the folder
+    around it was still writable, and following it would grant whatever it points to.
+    """
+    root, installs = _resolved(hermes_root), _resolved(hermes_root / "installs")
+    folders = [hermes_root / d for d in HERMES_RW_DIRS]
+    if assignee_home is not None and _resolved(assignee_home).is_relative_to(root / "profiles"):
+        folders += [assignee_home / d for d in PROFILE_RW_DIRS]
+    binds = ["--ro-bind", str(hermes_root), str(hermes_root)]
+    for folder in folders:
+        if folder.is_symlink():
+            raise SandboxUnavailable(f"writable folder {folder} is a symlink")
+        try:
+            folder.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise SandboxUnavailable(f"writable folder {folder} cannot be created: {exc}") from exc
+        binds += ["--bind", str(folder), str(folder)]
+    for pattern in INSTALL_RW_GLOBS:
+        for path in sorted((hermes_root / "installs").glob(pattern)):
+            if not path.is_symlink() and _resolved(path).is_relative_to(installs):
+                binds += ["--bind", str(path), str(path)]
+    return binds
+
+
+def _reopens_root(path: Path, hermes_root: Path) -> bool:
+    """Whether a writable bind of ``path`` would undo the read-only root: the root or a parent of it,
+    ``profiles`` (its folders could be renamed away from under their read-only binds)."""
+    real, root = _resolved(path), _resolved(hermes_root)
+    return root.is_relative_to(real) or real == root / "profiles"
+
+
+def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path], *,
+                  root_readonly: bool = False) -> list[str]:
     """Binds that make :func:`control_paths` read-only. They go after every read-write bind (a workspace
     such as ``dir:~/.hermes/scripts`` would undo them) and before the masks.
 
@@ -456,6 +532,10 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
 
     Only a workspace under ``hermes-agent/.worktrees/`` is granted back, with ``hermes-agent/.git`` when
     that is its common dir (a commit writes there).
+
+    With ``root_readonly`` (:func:`hermes_root_binds` came first) no parent is writable, so none is
+    bound: a ``--bind`` of ``.git`` would let a worker add ``.git/commondir`` and choose the hooks the
+    next host commit runs, and ``profiles`` would cover the assignee's writable folders.
     """
     profiles, git, agent = hermes_root / "profiles", hermes_root / ".git", hermes_root / "hermes-agent"
     needed = [profiles, hermes_root / APPROVALS_DIR,
@@ -473,9 +553,11 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
         real = str(_resolved(path)) if path.is_symlink() else str(path)  # bwrap cannot mount on a symlink
         return [flag, real, real]
 
-    binds = bind("--ro-bind", profiles)
-    for parent in (*_profile_dirs(hermes_root), *([git] if git.is_dir() else [])):
-        binds += bind("--bind", parent)
+    binds: list[str] = []
+    if not root_readonly:
+        binds += bind("--ro-bind", profiles)
+        for parent in (*_profile_dirs(hermes_root), *([git] if git.is_dir() else [])):
+            binds += bind("--bind", parent)
     for path in control_paths(hermes_root):
         if path.exists():
             binds += bind("--ro-bind", path)
@@ -607,7 +689,7 @@ def build_sandbox(
     never fall back to an unsandboxed worker).
 
     ``allow_control_socket`` is the one gateway control socket the sandboxed managed worker must
-    reach. Under the hermes root it is simply left unmasked (the root's rw bind shows it, and a
+    reach. Under the hermes root it is simply left unmasked (the root's bind shows it, and a
     gateway restart's fresh inode with it). Anywhere else (the ``gateway.sock.path`` pointer's
     temp-dir target) its PARENT dir is bound back after the ``/tmp`` and ``$XDG_RUNTIME_DIR``
     masks, so a restarted gateway's new socket inode shows through too.
@@ -643,20 +725,26 @@ def build_sandbox(
     ]
     a += _private_var_tmp_binds(scratch, home)
     # Read-write grants first: a later mask must win over any grant that contains it.
-    rw = [hermes_root, *(home / d for d in RW_HOME_DIRS)]
+    root_readonly = board_moved(hermes_root)
+    rw = [home / d for d in RW_HOME_DIRS]
+    if root_readonly:
+        _refuse_linked_workspace(ws, hermes_root)
+        a += hermes_root_binds(hermes_root, own_home)
+    else:
+        rw.insert(0, hermes_root)
     common = None
     if ws.is_dir():
-        rw.append(ws)
         common = _git_common_dir(ws)
-        if common is not None:
-            rw.append(common)
+        own = [ws] if common is None else [ws, common]
+        in_git = _resolved(ws).is_relative_to(_resolved(hermes_root / ".git"))
+        rw += [p for p in own if not (root_readonly and (in_git or _reopens_root(p, hermes_root)))]
     rw += tenant_rw
     seen: set[str] = set()
     for p in rw:
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
-    a += control_binds(hermes_root, ws, common)
+    a += control_binds(hermes_root, ws, common, root_readonly=root_readonly)
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
@@ -709,7 +797,7 @@ def build_sandbox(
         if worker_env.get(key):
             outer[key] = worker_env[key]
     return SandboxPlan(argv=argv, outer_env=outer, pass_fds=tuple(fds), scratch_dir=scratch,
-                       bwrap_argv=bwrap_argv, warning=warning)
+                       bwrap_argv=bwrap_argv, warning=warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
 
 
 def _egress_launch(egress: Optional[Mapping[str, Any]], worker_env: Mapping[str, str], hermes_root: Path,
@@ -1083,6 +1171,14 @@ def _probe(spec: dict) -> list[dict]:
         check("kanban DB write lock", True, spec["kanban_db"])
     except sqlite3.Error as exc:
         check("kanban DB write lock", False, str(exc))
+    try:
+        with open(spec["kanban_db"] + ".init.lock", "ab"):
+            pass
+        check("kanban DB lock file writable", True, "opened")
+    except OSError as exc:
+        check("kanban DB lock file writable", False, str(exc))
+    check("kanban.db moved out of the hermes root", spec["board_moved"],
+          "moved" if spec["board_moved"] else "the whole root is writable; run scripts/kanban_db_relocate.py")
     return results
 
 
@@ -1145,7 +1241,9 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "workspace": str(ws), "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
-            "control_paths": [str(p) for p in (root / "profiles", *control_paths(root)) if p.exists()],
+            "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
+                                               *control_paths(root)) if p.exists()],
+            "board_moved": board_moved(root),
         })
         argv = [*plan.argv[:-1], *forwarder_argv(), "probe"]  # swap the placeholder command for the probe
         # The spec goes over stdin: it names every shared scratch entry, and Linux caps one argument
