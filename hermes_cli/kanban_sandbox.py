@@ -14,6 +14,8 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   in it (:func:`hermes_root_binds`), ``~/.cache``, ``~/.local/share/uv``, the task workspace, for a
   git worktree the repo's common git dir, and the tenant's own folders from
   ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
+- A tool folder that holds code the host runs too (``~/.gradle``) goes in ``kanban.sandbox_private_paths``
+  instead: at that path the worker gets its tenant's own persistent copy (:func:`resolve_private_paths`).
 - The workspace comes from the card, which workers can write, so it must sit in Hermes' own workspace
   folders or one the host lists for the tenant (:func:`allowed_workspace_root`). It is opened, checked
   and bound by fd (:func:`_workspace_binds`), so a link swapped in before the start is not followed.
@@ -142,6 +144,9 @@ MASKED_HERMES_FILES = (
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 RW_HOME_DIRS = (".cache", ".local/share/uv")
+# Home-relative: <tenant>/<folder> below it is what a kanban.sandbox_private_paths folder really is in the
+# sandbox. No worker may get a folder around or in it, only the one mounted over its target.
+PRIVATE_STORE_DIR = ".local/share/hermes-sandbox"
 
 # What the host runs, or reads to decide what runs outside the sandbox: read-only for a worker, in
 # the hermes root and in every profile.
@@ -299,6 +304,11 @@ def tenant_workspaces(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[
     return _tenant_folders(kanban_cfg, tenant, "sandbox_workspaces")
 
 
+def tenant_private_paths(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str]) -> list[str]:
+    """The folders ``kanban.sandbox_private_paths`` lists for ``tenant``, as :func:`tenant_rw_paths`."""
+    return _tenant_folders(kanban_cfg, tenant, "sandbox_private_paths")
+
+
 def _tenant_folders(kanban_cfg: Optional[Mapping[str, Any]], tenant: Optional[str], key: str) -> list[str]:
     raw = (kanban_cfg or {}).get(key)
     if not raw:
@@ -382,6 +392,7 @@ class SandboxPlan:
     scratch_dir: Path
     bwrap_argv: list[str] = field(default_factory=list)
     warning: str = ""
+    private_paths: list[tuple[Path, Path]] = field(default_factory=list)  # (store, target), see resolve_private_paths
 
     def close(self) -> None:
         """Close the fds in this process once the child holds them."""
@@ -737,15 +748,15 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
     """The folders listed in ``kanban.<key>`` as real paths, ready to bind read-write.
 
     Raises :class:`SandboxUnavailable` for a path that is not absolute (or ``~/``), is not a folder,
-    contains the home folder, or is, contains or sits inside a masked path or a control path
-    (:func:`control_paths`). Symlinks are resolved first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
+    contains the home folder, or is, contains or sits inside a masked path, a control path
+    (:func:`control_paths`) or ``PRIVATE_STORE_DIR``. Symlinks are resolved first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
     that does not exist is skipped with a warning (the self-test fails on it).
     """
     dirs, files = _mask_candidates(hermes_root, home, runtime_dir=runtime_dir, assignee_home=assignee_home)
     masked = [_resolved(m) for m in (*dirs, *files, hermes_root / "cache" / "scratch", hermes_root / ".env",
                                      *([assignee_home / ".env"] if assignee_home else []))]
     control = [_resolved(c) for c in (hermes_root / "profiles", *control_paths(hermes_root))]
-    real_home = _resolved(home)
+    real_home, stores = _resolved(home), _private_store_root(home)
     out: list[Path] = []
     for item in listed:
         path = home / item[2:] if item.startswith("~/") else home if item == "~" else Path(item)
@@ -760,6 +771,8 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
         hit = next((c for c in control if real.is_relative_to(c) or c.is_relative_to(real)), None)
         if hit is not None:
             raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps the control path {hit}")
+        if real.is_relative_to(stores) or stores.is_relative_to(real):
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps {stores}, the tenants' private copies")
         if not real.exists():
             logger.warning("kanban.%s: %s does not exist, skipped", key, real)
         elif not real.is_dir():
@@ -767,6 +780,67 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
         else:
             out.append(real)
     return out
+
+
+def _private_store_root(home: Path) -> Path:
+    """``PRIVATE_STORE_DIR`` with links followed above it only: one at the folder itself is refused."""
+    root = home / PRIVATE_STORE_DIR
+    return _resolved(root.parent) / root.name
+
+
+def resolve_private_paths(listed: Iterable[str], *, tenant: Optional[str], hermes_root: Path, home: Path,
+                          runtime_dir: Optional[str], assignee_home: Optional[Path] = None,
+                          granted: Iterable[Path] = ()) -> list[tuple[Path, Path]]:
+    """``(store, target)`` for each folder in ``kanban.sandbox_private_paths``: the worker sees ``store``, its
+    tenant's own copy, at the path ``target``; the host's folder is neither shown nor written. Creates nothing.
+
+    A target passes the :func:`resolve_rw_paths` checks, is inside the home folder, and overlaps neither
+    ``granted`` (what the host lists for the tenant otherwise, real paths) nor another target. Inside a folder
+    every worker may write it is refused too: renaming a folder between the two would uncover the host's.
+    A link in the store path is refused, because it could lead back to a folder the host uses.
+    """
+    key, listed = "sandbox_private_paths", list(listed)
+    if not listed:
+        return []
+    name = (tenant or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
+        raise SandboxUnavailable(f"kanban.{key}: tenant {name!r} cannot be a folder name")
+    real_home, stores = _resolved(home), _private_store_root(home)
+    writable = [_resolved(p) for p in (hermes_root, *(home / d for d in RW_HOME_DIRS))]
+    taken = list(granted)
+    out: list[tuple[Path, Path]] = []
+    for item in listed:
+        for target in resolve_rw_paths([item], hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
+                                       assignee_home=assignee_home, key=key):
+            if not target.is_relative_to(real_home):
+                raise SandboxUnavailable(f"kanban.{key}: {item!r} is outside the home folder")
+            hit = next((t for t in taken if target.is_relative_to(t) or t.is_relative_to(target)), None)
+            hit = hit or next((w for w in writable if w in target.parents), None)
+            if hit is not None:
+                raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps {hit}, which the worker gets otherwise")
+            store = stores / name / target.relative_to(real_home)
+            for part in (store, *store.parents):
+                if part.is_relative_to(stores) and (part.is_symlink() or (part.exists() and not part.is_dir())):
+                    raise SandboxUnavailable(f"kanban.{key}: {part} is not a plain folder")
+            taken.append(target)
+            out.append((store, target))
+    return out
+
+
+def _private_binds(pairs: Iterable[tuple[Path, Path]]) -> tuple[list[str], str]:
+    """``(binds, warning)`` for :func:`resolve_private_paths`; a missing store is created empty."""
+    binds, warning = [], ""
+    for store, target in pairs:
+        if not store.exists():
+            try:
+                for part in (*reversed(store.parents), store):
+                    if not part.exists():
+                        part.mkdir(mode=0o700, exist_ok=True)
+            except OSError as exc:
+                raise SandboxUnavailable(f"private folder {store} cannot be created: {exc}") from exc
+            warning += f"[kanban sandbox] warning: {store} was missing; it starts empty, not as a copy of {target}\n"
+        binds += ["--bind", str(store), str(target)]
+    return binds, warning
 
 
 def resolve_ssh_keys(names: Iterable[str], home: Path) -> list[Path]:
@@ -847,6 +921,8 @@ def build_sandbox(
     ssh_keys: Iterable[str] = (),
     egress: Optional[Mapping[str, Any]] = None,
     own_records: Iterable[Path] = (),
+    private_paths: Iterable[str] = (),
+    tenant: Optional[str] = None,
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
     when bwrap is not installed or has no ``--bind-fd``, ``rw_paths`` (the tenant's
@@ -864,6 +940,9 @@ def build_sandbox(
     ``egress`` (the card, run and project labels) turns the network log on for this worker.
     ``own_records`` are the attachments and intake folders the card may write
     (:func:`hermes_cli.kanban_sandbox_records.own_records`); every other card's are read-only.
+
+    ``private_paths`` (:func:`tenant_private_paths`) are shown as ``tenant``'s own copies; a refused one
+    raises :class:`SandboxUnavailable` (:func:`resolve_private_paths`).
     """
     from hermes_cli.kanban_sandbox_records import record_binds
 
@@ -884,6 +963,8 @@ def build_sandbox(
     ws_listed = tenant_rw + resolve_rw_paths(workspaces, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
                                              assignee_home=own_home, key="sandbox_workspaces")
     allowed_workspace_root(ws, hermes_root=hermes_root, listed=ws_listed)
+    private = resolve_private_paths(private_paths, tenant=tenant, hermes_root=hermes_root, home=home,
+                                    runtime_dir=runtime_dir, assignee_home=own_home, granted=ws_listed)
     granted_keys = resolve_ssh_keys(ssh_keys, home)
 
     shared_scratch = hermes_root / "cache" / "scratch"
@@ -914,6 +995,8 @@ def build_sandbox(
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
+    private_binds, private_warning = _private_binds(private)
+    a += private_binds
     a += control_binds(hermes_root, root_readonly=root_readonly)
     ws_at, has_ws = len(a), ws.is_dir()  # the workspace binds go here; built below, where a failure closes their fds
 
@@ -968,8 +1051,8 @@ def build_sandbox(
         if worker_env.get(key):
             outer[key] = worker_env[key]
     return SandboxPlan(argv=argv, outer_env=outer, pass_fds=tuple(fds), scratch_dir=scratch,
-                       bwrap_argv=bwrap_argv,
-                       warning=warning + ws_warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
+                       bwrap_argv=bwrap_argv, private_paths=private,
+                       warning=warning + ws_warning + private_warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
 
 
 def _egress_launch(egress: Optional[Mapping[str, Any]], worker_env: Mapping[str, str], hermes_root: Path,
@@ -1017,8 +1100,9 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     ``HERMES_KANBAN_*`` var is dropped from ``worker_env``: the managed worker binds its card from
     the bootstrap frame, never from the spawn env. Raises :class:`SandboxUnavailable` when the
     sandbox applies but cannot be built (no bwrap, no absolute or an unlisted workspace, a refused
-    ``kanban.sandbox_rw_paths`` folder or ``kanban.sandbox_ssh_keys`` name, an intake still being
-    filed); the caller fails the admission closed, never spawns bare.
+    ``kanban.sandbox_rw_paths`` or ``kanban.sandbox_private_paths`` folder or
+    ``kanban.sandbox_ssh_keys`` name, an intake still being filed); the caller fails the admission
+    closed, never spawns bare.
     """
     from hermes_cli.kanban_sandbox_records import adopt_drops, own_records
     from hermes_constants import get_default_hermes_root
@@ -1047,6 +1131,8 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
                          assignee_home=profile_home, allow_control_socket=allow_control_socket,
                          rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant")),
                          workspaces=tenant_workspaces(cfg, policy_kanban.get("tenant")),
+                         private_paths=tenant_private_paths(cfg, policy_kanban.get("tenant")),
+                         tenant=policy_kanban.get("tenant"),
                          ssh_keys=card_ssh_keys(cfg, policy_kanban.get("task_id")), egress=egress), b""
 
 
@@ -1110,7 +1196,9 @@ def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
     from hermes_cli.kanban_sandbox_records import adopt_drops, own_records
     from hermes_constants import get_default_hermes_root
     root = Path(get_default_hermes_root())
-    _listed_folders(cfg, task.tenant, root)
+    resolve_private_paths(tenant_private_paths(cfg, task.tenant), tenant=task.tenant, hermes_root=root,
+                          home=Path.home(), runtime_dir=os.environ.get("XDG_RUNTIME_DIR"),
+                          granted=_listed_folders(cfg, task.tenant, root))
     resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
     adopt_drops(root)
     own_records(root, task.id, board)
@@ -1215,6 +1303,34 @@ def _probe_rw_paths(paths: Iterable[str], run_key: str) -> list[dict]:
         except OSError as exc:
             ok, detail = False, type(exc).__name__
         out.append({"check": f"tenant folder {path} writable", "ok": ok, "detail": detail})
+    return out
+
+
+def _probe_private_paths(paths: Iterable[str], name: str) -> list[dict]:
+    """Inside the sandbox: leave a file in each private folder for :func:`_check_private_paths`."""
+    out = []
+    for path in paths:
+        target = os.path.join(path, name)
+        try:
+            with open(target, "x", encoding="utf-8"):
+                pass
+            ok, detail = True, "written"
+        except OSError as exc:
+            ok, detail = False, type(exc).__name__
+        out.append({"check": f"private folder {path} writable", "ok": ok, "detail": detail})
+    return out
+
+
+def _check_private_paths(pairs: Iterable[tuple[Path, Path]], name: str) -> list[dict]:
+    """On the host afterwards: the file is in the tenant's copy and not in the host's folder. Removes it."""
+    out = []
+    for store, target in pairs:
+        in_store, in_target = (store / name).exists(), (target / name).exists()
+        for folder in (store, target):
+            (folder / name).unlink(missing_ok=True)
+        out.append({"check": f"private folder {target} is not the host's", "ok": in_store and not in_target,
+                    "detail": "WRITTEN TO THE HOST'S FOLDER" if in_target else
+                    f"in {store}" if in_store else f"nothing arrived in {store}"})
     return out
 
 
@@ -1410,6 +1526,7 @@ def _probe(spec: dict) -> list[dict]:
     results += _probe_control_paths(spec["control_paths"], spec["run_key"])
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
     results += _probe_card_folders(spec["card_folders"])
+    results += _probe_private_paths(spec["private_paths"], spec["private_probe"])
     results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
     bashrc = Path(spec["home"]) / ".bashrc"
     try:
@@ -1469,7 +1586,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     managed-worker spawn would (the root profile's own control socket left reachable), run the
     probe inside it, print the checks, return 0 only when every check passes. With ``tenant`` the
     sandbox also gets, and the probe also writes to, that tenant's ``kanban.sandbox_rw_paths``
-    (whether or not the tenant is switched on yet). With ``card`` it gets that card's
+    and ``kanban.sandbox_private_paths`` (whether or not the tenant is switched on yet); a file written to
+    a private folder must arrive in the tenant's copy and not in the host's folder. With ``card`` it gets that card's
     ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those."""
     import tempfile
 
@@ -1505,6 +1623,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     try:
         listed = tenant_rw_paths(_kanban_config(), tenant) if tenant else []
         own_ws = tenant_workspaces(_kanban_config(), tenant) if tenant else []
+        private = tenant_private_paths(_kanban_config(), tenant) if tenant else []
+        private_probe = f".sandbox-selftest-{run_key}-private"
         ssh_keys = card_ssh_keys(_kanban_config(), card) if card else []
         ssh_dir = home / ".ssh"
         hermes_argv = _resolve_hermes_argv()
@@ -1512,7 +1632,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         plan = build_sandbox(["true"], worker_env=worker_env, workspace=ws, run_key=run_key,
                              hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
                              rw_paths=listed, workspaces=own_ws, ssh_keys=ssh_keys,
-                             own_records=[Path(own) for _, own, _ in card_folders[1:]])
+                             own_records=[Path(own) for _, own, _ in card_folders[1:]],
+                             private_paths=private, tenant=tenant)
         refusal = _probe_refused_workspace(home, root, listed, own_ws)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
@@ -1531,6 +1652,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
+            "private_paths": [os.path.expanduser(p) for p in private], "private_probe": private_probe,
             "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
                                                *control_paths(root)) if p.exists()],
             "board_moved": board_moved(root),
@@ -1543,6 +1665,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=600, pass_fds=plan.pass_fds, env=plan.outer_env,
                               input=json.dumps(spec_holder), check=False)
+        private_rows = _check_private_paths(plan.private_paths, private_probe)
     except SandboxUnavailable as exc:
         print(f"sandbox-selftest: FAIL — {exc}", file=out)
         return 1
@@ -1561,7 +1684,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     finally:
         if plan is not None:
             shutil.rmtree(plan.scratch_dir, ignore_errors=True)
-    results.append(refusal)
+    results += [refusal, *private_rows]
     failed = [r for r in results if not r["ok"]]
     if as_json:
         print(json.dumps({"ok": not failed, "checks": results}, indent=2), file=out)
