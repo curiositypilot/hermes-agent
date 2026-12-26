@@ -606,6 +606,37 @@ def test_sql_does_not_restart_a_finished_card(conn, finish, reopen):
     _assert_status_held(conn, tid, "it was finished")
 
 
+def _refused_completion(conn, tid, tmp_path):
+    with pytest.raises(kb.ArtifactPreservationError):
+        kb.complete_task(conn, tid, summary="done", metadata={"artifacts": [str(tmp_path / "missing.txt")]},
+                         expected_run_id=kb.get_task(conn, tid).current_run_id)
+
+
+def test_a_refused_completion_does_not_release_the_child(conn, tmp_path):
+    parent = _create(conn)
+    child = _create(conn, parents=[parent])
+    _refused_completion(conn, parent, tmp_path)
+    _set(conn, parent, status="done")
+    assert child not in _tick(conn)
+    assert khs.read_hold(conn, parent) is None
+
+
+def test_a_card_starts_again_after_a_refused_completion(conn, tmp_path):
+    tid = _create(conn)
+    assert _tick(conn) == [tid]
+    _refused_completion(conn, tid, tmp_path)
+    assert kb.reclaim_task(conn, tid, reason="died")
+    assert _tick(conn) == [tid]
+
+
+def test_a_card_goes_to_review_after_a_refused_completion(conn, tmp_path):
+    tid = _create(conn)
+    assert _tick(conn) == [tid]
+    _refused_completion(conn, tid, tmp_path)
+    assert kb.request_review(conn, tid, summary="done", expected_run_id=kb.get_task(conn, tid).current_run_id)
+    assert khs.start_refusal(conn, kb.get_task(conn, tid)) is None
+
+
 def test_a_deleted_card_inserted_again_is_held(conn):
     _parent, tid = _waiting(conn)
     row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
