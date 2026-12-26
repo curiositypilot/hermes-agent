@@ -162,6 +162,10 @@ def build_gateway_parser(
         help=("With --when-idle: seconds to hold new Kanban work before releasing it while Kanban runs "
               "older than the hold keep going; re-held when they end (default: 600; 0 = hold until "
               "--idle-timeout; a window at or above --idle-timeout never releases)"))
+    gateway_restart.add_argument("--hold-max-runs", dest="hold_max_runs", type=int, default=4, metavar="N",
+        help=("With --when-idle: start a hold only when at most N of the gateway's Kanban runs are "
+              "live; above that, wait without holding (default: 4; 0 = hold only when no Kanban run is "
+              "live; ignored with --hold-window 0)"))
 
     gateway_status = gateway_subparsers.add_parser("status", help="Show gateway status")
     _flag(gateway_status, "--deep", help="Deep status check")

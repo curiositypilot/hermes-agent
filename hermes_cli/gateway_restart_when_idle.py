@@ -14,6 +14,11 @@ the gateway reports no live work, and the round repeats. ``--idle-timeout`` caps
 Accepted trade-off: a card claimed while unheld must finish too, so a restart today's hold would
 land when the pre-hold runs end can be missed if that card outlives the cap (exit 1, as on any
 timeout). ``--hold-window 0`` keeps the old hold-until-timeout behaviour.
+
+The hold also waits for a chance to work (t_cc5a2cf4): with many runs live the window only expires and
+every start was frozen for nothing. Before each hold, first or repeated, the call waits unheld while
+more than ``--hold-max-runs`` of this gateway's Kanban runs are live. A board that stays above the
+limit until ``--idle-timeout`` is never held and exits 1. ``--hold-window 0`` skips this gate.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ POLL_S = 10
 REPORT_EVERY_S = 60
 HOLD_SLACK_S = 120
 HOLD_WINDOW_S = 600
+HOLD_MAX_RUNS = 4
 
 
 def _sleep(seconds: float) -> None:
@@ -51,6 +57,9 @@ def preflight(args) -> None:
 
     if int(getattr(args, "hold_window", HOLD_WINDOW_S) or 0) < 0:
         print_error("--hold-window must be 0 (hold until --idle-timeout) or a positive number of seconds.")
+        sys.exit(2)
+    if int(getattr(args, "hold_max_runs", HOLD_MAX_RUNS) or 0) < 0:
+        print_error("--hold-max-runs must be 0 (hold only when no Kanban run is live) or a positive number of runs.")
         sys.exit(2)
     if not getattr(args, "when_idle", False):
         return
@@ -176,15 +185,35 @@ def _blockers_gone(pid: int, blockers: list[dict[str, Any]]) -> bool:
     return not any((b["board"], b["run_id"]) in live for b in blockers)
 
 
-def _wait_for_idle(home: Path, pid: int, timeout_s: float, hold_window_s: float) -> None:
+def _wait_for_few_runs(home: Path, pid: int, start: float, timeout_s: float, max_runs: int) -> None:
+    """Wait unheld while more than ``max_runs`` Kanban runs are live; an unreadable board does not wait."""
+    def _count() -> int:
+        return len(gateway_kanban_runs(pid) or [])
+
+    count = _count()
+    if count <= max_runs:
+        return
+    print(f"--when-idle: {count} Kanban runs live (more than {max_runs}); waiting unheld until "
+          f"{max_runs} or fewer are left.")
+    # Idle here (rows the dispatcher has not ended yet) also returns: the held poll restarts at once.
+    _poll(home, pid, start, timeout_s, held=False, stop_when=lambda: _count() <= max_runs)
+
+
+def _wait_for_idle(home: Path, pid: int, timeout_s: float, hold_window_s: float, max_runs: int) -> None:
     """Return with the hold engaged once ``home``'s gateway reports no live work; exit 1 on timeout."""
     from hermes_cli import kanban_restart_hold
 
     start = _now()
+    held_before = False
     while True:
+        if hold_window_s > 0:
+            _wait_for_few_runs(home, pid, start, timeout_s, max_runs)
         remaining = max(timeout_s - (_now() - start), 0)
         kanban_restart_hold.engage(pid, remaining + HOLD_SLACK_S, f"hermes gateway restart --when-idle (pid {os.getpid()})")
         held_since, t0 = _now(), _wall()
+        print(f"--when-idle: new Kanban work held {'again ' if held_before else ''}in gateway pid {pid}"
+              + (f" (released after {int(hold_window_s)}s while older Kanban runs keep going)." if hold_window_s else "."))
+        held_before = True
         window = (lambda since=held_since: _now() - since >= hold_window_s) if hold_window_s > 0 else None
         if _poll(home, pid, start, timeout_s, held=True, stop_when=window):
             return
@@ -199,7 +228,6 @@ def _wait_for_idle(home: Path, pid: int, timeout_s: float, hold_window_s: float)
         # Idle here (e.g. a crashed worker whose row the dispatcher has not ended yet) also re-engages:
         # the held poll then sees the zero answer at once and the restart runs held, as before.
         _poll(home, pid, start, timeout_s, held=False, stop_when=lambda held=blockers: _blockers_gone(pid, held))
-        print("--when-idle: re-engaging the Kanban dispatch hold.")
 
 
 @contextmanager
@@ -224,10 +252,10 @@ def dispatch_hold_until_idle(args) -> Iterator[None]:
     home = found[0]
     timeout_s = max(int(getattr(args, "idle_timeout", 3600) or 0), 0)
     hold_window_s = max(int(getattr(args, "hold_window", HOLD_WINDOW_S) or 0), 0)
+    max_runs = max(int(getattr(args, "hold_max_runs", HOLD_MAX_RUNS) or 0), 0)
     try:
-        print(f"--when-idle: new Kanban work held in gateway pid {pid}; waiting up to {timeout_s}s for live work to finish"
-              + (f" (hold released after {hold_window_s}s while older Kanban runs keep going)." if hold_window_s else "."))
-        _wait_for_idle(home, pid, timeout_s, hold_window_s)
+        print(f"--when-idle: waiting up to {timeout_s}s for live work in gateway pid {pid} to finish.")
+        _wait_for_idle(home, pid, timeout_s, hold_window_s, max_runs)
         yield
     finally:
         kanban_restart_hold.release()
