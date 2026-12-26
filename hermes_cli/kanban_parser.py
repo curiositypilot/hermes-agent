@@ -384,8 +384,17 @@ _SPECS = [
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
+        _arg("--approve-host-run", action="store_true",
+             help="Also approve the card, as it reads now, to run outside the worker sandbox (the yes to a "
+                  "'Sandbox hold:' card; nothing else)"),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
+    _cmd("seal-existing", [
+        # SUPPRESS: a default here would overwrite `hermes kanban --board B seal-existing`.
+        _arg("--board", default=argparse.SUPPRESS, metavar="<slug>", help="Only this board (default: every board)"),
+        _arg("--dry-run", action="store_true", help="Print the cards; approve nothing"),
+    ], help="Approve every open card that runs outside the worker sandbox, except 'Sandbox hold:' cards "
+            "(once, before kanban.host_card_check is turned on)"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),

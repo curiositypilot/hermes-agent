@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from hermes_cli import kanban_host_seal
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
 from utils import unlink_files_older_than
@@ -1390,6 +1391,7 @@ def create_task(
                         "data_class": data_class,
                     },
                 )
+                kanban_host_seal.seal(conn, task_id)
                 if task_status == "blocked":
                     _append_event(
                         conn,
@@ -3046,7 +3048,7 @@ def edit_task(
     if tenant is not None:
         tenant = normalize_tenant(tenant)
     fields = (("title", title), ("body", body), ("priority", priority))
-    with write_txn(conn):
+    with write_txn(conn), kanban_host_seal.resealing(conn, task_id):
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
@@ -3088,6 +3090,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, metadata: Optional[dict] = None,
+    dispatcher_hold: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3102,7 +3105,12 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    ``dispatcher_hold``: the dispatcher refuses an unclaimed ``ready``/``review`` card. Never counted
+    as an unblock loop: triage would hand the refused card to the auto-decomposer.
     """
+    from hermes_cli.kanban_db_retry_gate import previous_block_answered_by
+
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
@@ -3134,6 +3142,8 @@ def block_task(
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
+        if dispatcher_hold and cur_row["status"] == "review":
+            source_status = "review"
         requested_kind = kind
         rekind_reason = None
         # ``dependency`` only waits on incomplete parents. A worker filing that
@@ -3144,10 +3154,10 @@ def block_task(
             kind = "needs_input"
             rekind_reason = "no_open_parent"
         prev_recurrences = int(_row_get(cur_row, "block_recurrences") or 0)
-        answered_by = _previous_block_answered_by(conn, task_id) if prev_recurrences else None
+        answered_by = previous_block_answered_by(conn, task_id) if prev_recurrences else None
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=0 if answered_by else prev_recurrences,
+            prev_recurrences=0 if answered_by or dispatcher_hold else prev_recurrences,
             implementation_complete=_implementation_complete(conn, task_id, source_status),
         )
         if answered_by:
@@ -3163,7 +3173,7 @@ def block_task(
                        worker_pid    = NULL,
                        {set_sql}
                  WHERE id = ?
-                   AND status IN ('running', 'ready')
+                   AND status IN ({"'ready', 'review'" if dispatcher_hold else "'running', 'ready'"})
                 """
         params = (*params, task_id)
         if expected_run_id is not None:
@@ -3182,51 +3192,6 @@ def block_task(
             return True
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
-
-
-def _previous_block_answered_by(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """Why the previous block no longer counts toward the loop breaker, or None.
-
-    The breaker exists for the blind loop: a cron unblocks, the worker re-blocks
-    for the same cause, nobody answered anything. A block someone DID answer is
-    a new question, not a recurrence. "Answered" between the previous block
-    event and this one means either:
-
-    * ``comment`` -- a comment posted while the card was parked, i.e. after the
-      block and before the next ``claimed``. No worker of this card runs in that
-      window, so the author is a human or an orchestrator (an ``unblock
-      --reason`` lands here too). Worker comments on their own run precede the
-      block or follow the claim and do not count; author names cannot separate
-      them because orchestrator and worker often share a profile.
-    * ``parent_completed`` -- a parent completed after the block.
-
-    A bare ``unblocked`` event is deliberately NOT an answer: every re-block
-    follows one (block_task only fires from running/ready), so counting it
-    would disable the breaker for exactly the cron loop it guards.
-    """
-    last_block = conn.execute(
-        "SELECT MAX(id) FROM task_events WHERE task_id = ? "
-        "AND kind IN ('blocked', 'block_loop_detected')", (task_id,),
-    ).fetchone()[0]
-    if last_block is None:
-        return None
-    next_claim = conn.execute(
-        "SELECT MIN(id) FROM task_events WHERE task_id = ? AND kind = 'claimed' AND id > ?",
-        (task_id, last_block),
-    ).fetchone()[0]
-    comment = conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'commented' "
-        "AND id > ? AND id < ? LIMIT 1",
-        (task_id, last_block, next_claim if next_claim is not None else 1 << 62),
-    ).fetchone()
-    if comment:
-        return "comment"
-    parent_done = conn.execute(
-        "SELECT 1 FROM task_events e JOIN task_links l ON l.parent_id = e.task_id "
-        "WHERE l.child_id = ? AND e.kind = 'completed' AND e.id > ? LIMIT 1",
-        (task_id, last_block),
-    ).fetchone()
-    return "parent_completed" if parent_done else None
 
 
 def _implementation_complete(conn: sqlite3.Connection, task_id: str, source_status: str) -> bool:
@@ -3276,7 +3241,7 @@ def _route_block(
     (un-typed None compares equal to a prior un-typed block). At
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human,
     unless *implementation_complete* (it then stays ``blocked``). Answered
-    blocks reset the count before this runs (:func:`_previous_block_answered_by`).
+    blocks reset the count before this runs (:func:`kanban_db_retry_gate.previous_block_answered_by`).
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
@@ -3808,7 +3773,7 @@ def specify_triage_task(
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
     assignee = _canonical_assignee(assignee)
-    with write_txn(conn):
+    with write_txn(conn), kanban_host_seal.resealing(conn, task_id):
         existing = conn.execute(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
