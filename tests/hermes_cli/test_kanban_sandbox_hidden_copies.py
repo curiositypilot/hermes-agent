@@ -216,3 +216,22 @@ def test_the_selftest_probe_allows_only_the_config_copy_in_a_hidden_folder(tmp_p
     assert oks() == [False, True, True]
     copy.unlink()
     assert oks() == [False, True, False]
+
+
+@needs_bwrap
+def test_chat_history_and_tool_logs_are_hidden(host):
+    """``state.db*``, ``sessions`` and the host logs hold keys pasted into a chat; look-alikes stay readable."""
+    root, mine = host.root, host.root / "profiles" / "mine"
+    dirs = [root / d for d in ("sessions", "session-index", "disk-cleanup", "telegram-bot-api")] + [mine / "sessions"]
+    files = [home / name for home in (root, mine) for name in ("state.db", "state.db-wal")]
+    shown = [root / "data" / "sessions" / "note", root / "data" / "state.db", host.ws / "state.db"]
+    for path in (*(d / "copy" for d in dirs), *files, *shown):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(MARKER)
+    steps = [["list", str(d)] for d in dirs] + [["write", str(d / "f")] for d in dirs]
+    steps += [["read", str(f)] for f in (*files, *shown)]
+    got, _warning = _work(host, host.ws, steps, worker=_READER)
+    n = len(dirs)
+    assert got[:n] == [[]] * n and got[n:2 * n] == ["Read-only file system"] * n
+    assert MARKER not in got[2 * n:2 * n + len(files)]
+    assert got[-len(shown):] == [MARKER] * len(shown)

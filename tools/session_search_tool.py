@@ -10,11 +10,13 @@ No LLM calls — every shape returns actual DB messages.
 
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone, UTC
 from typing import Any, Dict, List, Optional, Union
 
+from hermes_cli.kanban_sandbox import SANDBOX_BWRAP, SANDBOX_ENV
 from hermes_state_common import _BOUNDARY_END_REASONS
 from hermes_time import safe_strftime
 
@@ -607,6 +609,9 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int =
     from hermes_constants import get_hermes_home
     from hermes_state import SessionDB, format_session_db_unavailable
     from hermes_state_registry import release_or_close
+    if os.environ.get(SANDBOX_ENV) == SANDBOX_BWRAP:  # before any open: every profile's state.db is masked
+        return tool_error("Chat history is hidden from sandboxed Kanban workers because it holds live keys. "
+                          "Work from the card and its comments.", success=False)
     owned_dbs: list[Any] = []
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.

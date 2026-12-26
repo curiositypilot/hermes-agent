@@ -15,20 +15,14 @@ import sqlite3
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from typing import Callable
-from typing import Iterable
-from typing import Iterator
-from typing import Mapping
-from typing import Optional
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Optional
 
 from hermes_cli.kanban_db_run_scopes import _restart_safe_worker_argv, reap_ended_run_scopes
 from hermes_cli.kanban_db_respawn_pr import _clean_park_resume, _is_handoff_event, _never_ran
 from hermes_cli.kanban_crash_storm import _error_fingerprint, systemic_fingerprints
+from hermes_cli.kanban_run_usage import fill_run_usage
 from hermes_cli.kanban_sandbox import SandboxUnavailable, WorkspaceRefused, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -554,6 +548,7 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
     if alive:
         reaped.append(row["task_id"])
     _kbw.cleanup_scratch_after_run(conn, row["task_id"])
+    fill_run_usage(conn, row["id"])  # last: worker-written metadata can raise, and the row is not visited again
 
 
 def _worker_survived_termination(termination: dict) -> bool:

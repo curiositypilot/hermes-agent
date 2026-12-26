@@ -62,3 +62,15 @@ def test_a_readable_handle_is_still_used_as_given(home, tmp_path):
         passed.close()
         home_db.close()
     assert [r["session_id"] for r in payload["results"]] == ["passed-in"]
+
+
+@pytest.mark.parametrize("profile", [None, "default"])
+def test_a_sandboxed_worker_is_told_the_history_is_hidden(monkeypatch, profile):
+    import json
+
+    from hermes_cli.kanban_sandbox import SANDBOX_BWRAP, SANDBOX_ENV
+    from tools.session_search_tool import session_search
+
+    monkeypatch.setenv(SANDBOX_ENV, SANDBOX_BWRAP)
+    error = json.loads(session_search(query="x", profile=profile))["error"]
+    assert "hidden from sandboxed" in error and "doctor" not in error
