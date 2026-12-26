@@ -9,6 +9,7 @@ Split out of ``hermes_cli.kanban_db_dispatch``; ``kanban_db`` is late-imported (
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -130,13 +131,18 @@ def _held_back(conn: sqlite3.Connection, result: DispatchResult, task_id: str, g
 
 def _workspace_places(task: Any, board: Optional[str]) -> list[Path]:
     """Where the resolver would put the card's workspace, best guess first; [] when Hermes picks the
-    place itself or the resolver refuses the value (missing or relative) before it touches the disk."""
+    place itself or the resolver refuses the value (missing, relative or no path at all) before it touches
+    the disk. A worker can write the value: raising here would end the tick for every card of the board."""
     from hermes_cli import kanban_db as _kb
 
     named = task.workspace_path
-    if not named and task.workspace_kind == "worktree":
-        named = _kb.read_board_metadata(board or _kb.get_current_board()).get("default_workdir")
-    path = Path(str(named or "").strip()).expanduser()
+    try:
+        if not named and task.workspace_kind == "worktree":
+            named = _kb.read_board_metadata(board or _kb.get_current_board()).get("default_workdir")
+        path = Path(str(named or "").strip()).expanduser()  # RuntimeError: ``~`` of an unknown user
+        os.path.realpath(path)  # ValueError: a NUL byte or a lone surrogate
+    except (RuntimeError, ValueError):
+        return []
     if not path.is_absolute():
         return []
     # A repo root only anchors the card's own worktree; the claim path checks where it really landed.

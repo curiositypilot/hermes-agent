@@ -503,7 +503,11 @@ def allowed_workspace_root(path: str | Path, *, hermes_root: Path, listed: Itera
     as ``kanban/workspaces -> ..`` leads the real path out of them. The outermost listed match is returned,
     so a repo's worktree and its git dir get the same answer.
     """
-    real, root = Path(os.path.realpath(path)), Path(os.path.realpath(hermes_root))
+    root = Path(os.path.realpath(hermes_root))
+    try:
+        real = Path(os.path.realpath(path))
+    except ValueError as exc:  # a NUL byte: no folder at all, so none that is allowed
+        raise WorkspaceRefused(Path(path)) from exc
     builtin = [root / "kanban" / "workspaces", root / "hermes-agent" / ".worktrees"]
     boards = root / "kanban" / "boards"
     if real.is_relative_to(boards) and len(real.relative_to(boards).parts) > 1:

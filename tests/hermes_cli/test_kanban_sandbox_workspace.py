@@ -302,6 +302,45 @@ def test_a_worktree_that_lands_in_an_unlisted_parent_repo_does_not_start(root, c
     assert kb.get_task(conn, tid).status == "blocked"
 
 
+_NOT_A_PATH = ["~nosuchuser/x", "/a\0b", "~a\0b/x"]
+
+
+def _assert_only_the_bad_card_fails(conn, bad, healthy):
+    assert seal._tick(conn, dry_run=True) == [] and seal._tick(conn) == [healthy]
+    assert seal._events(conn, bad, "spawn_failed")[0]["error"].startswith("workspace: ")
+    assert _blocked(conn, bad) == []  # no question for MB: a yes could not make this a folder
+
+
+@pytest.mark.parametrize("tenant", ["boxed", "open"])
+@pytest.mark.parametrize("kind", ["scratch", "dir", "worktree"])
+@pytest.mark.parametrize("value", _NOT_A_PATH)
+def test_a_value_that_is_no_path_fails_only_its_own_card(conn, tenant, kind, value):
+    bad = seal._create(conn, tenant=tenant, priority=9)
+    healthy = seal._create(conn, tenant=tenant)
+    seal._sql(conn, "UPDATE tasks SET workspace_kind = ?, workspace_path = ? WHERE id = ?", kind, value, bad)
+    _assert_only_the_bad_card_fails(conn, bad, healthy)
+
+
+@pytest.mark.parametrize("tenant", ["boxed", "open"])
+@pytest.mark.parametrize("board_json", [
+    *(json.dumps({"default_workdir": v}).encode() for v in [*_NOT_A_PATH, "/a\ud800"]), b"\xff"])
+def test_an_unusable_default_workdir_fails_only_the_card_that_needs_it(conn, tenant, board_json):
+    bad = seal._create(conn, tenant=tenant, priority=9)
+    healthy = seal._create(conn, tenant=tenant)
+    seal._sql(conn, "UPDATE tasks SET workspace_kind = 'worktree', workspace_path = NULL WHERE id = ?", bad)
+    kbb.write_board_metadata("default", name="b")
+    kbb.board_metadata_path("default").write_bytes(board_json)
+    _assert_only_the_bad_card_fails(conn, bad, healthy)
+
+
+def test_a_forged_id_that_is_no_path_blocks_only_its_own_card(conn, tmp_path):
+    repo = _repo(tmp_path / "other")
+    healthy = seal._create(conn, tenant="boxed")
+    bad = seal._forge(conn, "t_a\0b", tenant="boxed", workspace_kind="worktree", workspace_path=str(repo))
+    assert seal._tick(conn) == [healthy]
+    assert _blocked(conn, bad)[0].startswith("Workspace hold:") and not (repo / ".worktrees").exists()
+
+
 @pytest.mark.parametrize("card, sandbox", [
     ({"tenant": "open"}, "bwrap"), ({"tenant": "boxed", "skills": ["host-skill"]}, "bwrap"), ({"tenant": "boxed"}, "off")])
 def test_a_card_outside_the_sandbox_is_not_checked(root, conn, tmp_path, card, sandbox):
