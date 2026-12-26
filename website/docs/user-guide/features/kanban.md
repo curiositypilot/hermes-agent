@@ -346,6 +346,11 @@ kanban:
                                    # nothing, and so does an unreadable config.
 ```
 
+A shorter `dispatch_interval_seconds` picks up ready tasks sooner without
+changing the crash-storm brake (three tasks crashing with the same error within
+60 seconds) or the "dispatcher stuck" warning (ready tasks but no spawn for at
+least five minutes), because both are timed in seconds.
+
 Override the config flag at runtime via `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0`
 for debugging. Standard gateway supervision applies: run `hermes gateway
 start` directly, or wire the gateway up as a systemd user unit (see the

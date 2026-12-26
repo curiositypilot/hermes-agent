@@ -35,7 +35,9 @@ from gateway.kanban_watchers_dispatcher import (
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
+# Stuck warning: at least this many bad ticks in a row, spanning at least this long.
 _HEALTH_WINDOW = 6
+_HEALTH_WINDOW_SECONDS = 300
 
 
 class GatewayKanbanWatchersMixin:
@@ -276,9 +278,11 @@ class GatewayKanbanWatchersMixin:
         await asyncio.sleep(5)
 
         # Health telemetry (mirrors `_cmd_daemon`): warn when the ready queue
-        # is non-empty but spawns are 0 for N consecutive ticks — usually a
-        # broken PATH, missing venv, or credential loss.
+        # is non-empty but spawns are 0 for N consecutive ticks and
+        # _HEALTH_WINDOW_SECONDS — usually a broken PATH, missing venv, or
+        # credential loss.
         bad_ticks = 0
+        bad_since = 0
         last_warn_at = 0
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
@@ -324,7 +328,10 @@ class GatewayKanbanWatchersMixin:
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty, held_ids)
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
-                if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
+                if bad_ticks <= 1:  # no streak, or its first tick
+                    bad_since = now
+                stuck = bad_ticks >= _HEALTH_WINDOW and now - bad_since >= _HEALTH_WINDOW_SECONDS
+                if stuck and now - last_warn_at >= 300:
                     held = _holds.describe_suppression(res for _slug, res in (results or []))
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
