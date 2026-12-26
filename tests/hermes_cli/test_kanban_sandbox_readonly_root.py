@@ -60,9 +60,10 @@ def test_the_root_and_its_code_folders_refuse_a_new_file(host):
     leases = root / "installs" / "i1" / "environments" / "e1" / ".leases"
     leases.mkdir(parents=True)
     lock.touch()
-    closed = [root / "new", *(root / d / "f" for d in kbs.READONLY_PROBE_DIRS),
+    closed = [root / "new", root / "data" / "f", *(root / d / "f" for d in kbs.READONLY_PROBE_DIRS),
               root / "installs/i1/code.py", root / "profiles/mine/state.db", root / "profiles/other/logs/f"]
     opened = [*(root / d / "f" for d in kbs.HERMES_RW_DIRS), host.ws / "f", lock, leases / "l1",
+              *(root / "data" / d / "f" for d in kbs.DATA_RW_DIRS),
               *(root / "profiles/mine" / d / "f" for d in kbs.PROFILE_RW_DIRS)]
     moves = [["rename", str(root / d), str(root / f"{d}2")] for d in ("data", "kanban")]
     got_closed, got_open, got_moves = _in_sandbox(host, [["write", str(p)] for p in closed],

@@ -168,9 +168,9 @@ def test_a_scratch_workspace_that_names_the_home_repo_starts_with_a_warning_and_
 
 @needs_bwrap
 def test_folders_of_the_same_name_elsewhere_stay_visible(host):
-    files = [parent / name / "f" for parent in (host.ws, host.root / "data") for name in ("backups", "checkpoints")]
+    files = [parent / name / "f" for parent in (host.ws, host.root / "logs") for name in ("backups", "checkpoints")]
     for path in files:
-        path.parent.mkdir()
+        path.parent.mkdir(parents=True)
         path.write_text("mine")
     got, _warning = _work(host, host.ws, [["read", str(p)] for p in files] + [["write", str(p)] for p in files],
                           worker=_READER)

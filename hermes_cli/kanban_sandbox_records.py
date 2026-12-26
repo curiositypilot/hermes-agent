@@ -7,7 +7,7 @@ bound by :func:`record_binds`). A new intake has no folder to write yet, so a sa
 ``data/intake-new/<intake>`` and the host moves it over (:func:`adopt_drops`).
 
 ``~/.hermes/scripts/intake_pipeline.py`` writes and reads the intake folders. The rest of ``data`` is
-still shared.
+read-only, except what a worker's plugins write (``kanban_sandbox.data_binds``).
 """
 
 from __future__ import annotations
@@ -52,20 +52,20 @@ def record_binds(hermes_root: Path, own: Iterable[Path]) -> list[str]:
     """Every card's attachments and every intake folder read-only, then the card's ``own`` folders back.
 
     Goes right after ``scratch_workspace_binds``, which makes ``kanban`` and each board a mount point:
-    a read-only folder inside a plain writable one could be renamed away. ``data`` and ``data/intake-new``
-    are mount points for the same reason. Raises ``SandboxUnavailable`` for a link in place of any of these
+    a read-only folder inside a plain writable one could be renamed away. ``data`` comes first, read-only
+    with its own short writable list (``data_binds``). Raises ``SandboxUnavailable`` for a link in place of any of these
     folders or the lock file, and for an ``own`` folder that is not directly inside one of them.
     """
-    from hermes_cli.kanban_sandbox import SandboxUnavailable, _plain_folder
+    from hermes_cli.kanban_sandbox import SandboxUnavailable, _plain_folder, data_binds
 
-    data = hermes_root / "data"
-    intake, drops = data / "intake", data / "intake-new"
+    intake, drops = hermes_root / "data" / "intake", hermes_root / "data" / "intake-new"
     roots = [*_attachment_roots(hermes_root), intake]
     own = list(own)
     for folder in own:
         if folder.parent not in roots or folder.name == "..":
             raise SandboxUnavailable(f"{folder} is not a card's own folder")
-    for folder in (data, drops, *roots, *own):
+    binds = data_binds(hermes_root)
+    for folder in (drops, *roots, *own):
         _plain_folder(folder)
     lock = intake / INTAKE_LOCK
     if lock.is_symlink() or (lock.exists() and not lock.is_file()):
@@ -74,8 +74,7 @@ def record_binds(hermes_root: Path, own: Iterable[Path]) -> list[str]:
         lock.touch()
     except OSError as exc:
         raise SandboxUnavailable(f"{lock} cannot be created: {exc}") from exc
-    binds: list[str] = []
-    for flag, paths in (("--bind", (data, drops)), ("--ro-bind", roots), ("--bind", (*own, lock))):
+    for flag, paths in (("--bind", (drops,)), ("--ro-bind", roots), ("--bind", (*own, lock))):
         for path in paths:
             binds += [flag, str(path), str(path)]
     return binds
