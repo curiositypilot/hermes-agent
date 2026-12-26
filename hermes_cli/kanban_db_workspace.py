@@ -569,6 +569,61 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
         pass  # best-effort
 
 
+def _is_cards_own_scratch_folder(resolved: Path, task_id: str) -> bool:
+    """True iff *resolved* is exactly ``<workspaces root>/<task_id>``.
+
+    Compared as plain paths: *resolved* must not be resolved again, or a worker that swaps a folder for a
+    link between two lookups gets a path checked that is not the one deleted.
+    """
+    root = resolved.parent
+    kanban = _kb.kanban_home().resolve() / "kanban"
+    roots = [kanban / "workspaces"]
+    if root.parent.parent == kanban / "boards":
+        roots.append(root.parent / "workspaces")
+    override = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
+    if override:
+        configured = Path(override).expanduser()
+        roots.append(configured.parent.resolve() / configured.name)
+    return resolved.name == task_id and root in roots
+
+
+def _remove_finished_scratch(conn: sqlite3.Connection, task_id: str) -> None:
+    row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
+    if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
+        return
+    if not _is_terminal_task(conn, task_id) or _has_active_children(conn, task_id):
+        return
+    # A worker can edit card rows and swap folders for links while this runs: resolve once, delete that value,
+    # and only the card's own folder. A finished card that used another folder leaves it to `hermes kanban gc`.
+    wp = Path(row["workspace_path"]).expanduser().resolve()
+    if not _is_cards_own_scratch_folder(wp, task_id):
+        return
+    if not wp.is_dir() or not _is_managed_scratch_path(wp) or _workspace_in_use_by_other(conn, task_id, wp):
+        return
+    release_lsp_clients(str(wp))
+    shutil.rmtree(wp, ignore_errors=True)
+    _kb._log.debug("Removed scratch workspace of %s after its run: %s", task_id, wp)
+
+
+def cleanup_scratch_after_run(conn: sqlite3.Connection, task_id: str) -> None:
+    """Host side, once a run's worker is gone: remove the finished scratch folders of the card and its parents.
+
+    A sandboxed worker's own :func:`_cleanup_workspace` cannot do it: other cards' folders are read-only
+    there, and its own is a mount point that can only be emptied. Scratch only: worktree cleanup runs git
+    in a folder the worker could write, which the host must not do for a sandboxed card. Never raises.
+    """
+    try:
+        parents = [r[0] for r in conn.execute("SELECT parent_id FROM task_links WHERE child_id = ?", (task_id,))]
+    except sqlite3.Error as exc:
+        _kb._log.warning("Cannot read the parents of task %s for scratch cleanup: %s", task_id, exc)
+        parents = []
+    for card in (task_id, *parents):
+        try:
+            _remove_finished_scratch(conn, card)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # Value/Runtime: a row that is no path
+            _kb._log.warning("Scratch cleanup of task %s after a run of %s failed: %s", card, task_id, exc)
+
+
 def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
     """Kill the tmux session associated with a task's assignee, if dead."""
     try:

@@ -176,8 +176,9 @@ def test_a_planted_workspace_link_is_refused(host, plant):
     (host.root / "t_next").mkdir()
     (host.root / "kanban" / "t_next").mkdir()
     (got,) = _in_sandbox(host, [["run", "sh", "-c", f"cd {host.root} && {plant}"]])
-    assert got == ["ok"]
-    with pytest.raises(kbs.WorkspaceRefused):
+    assert got != ["ok"] and not os.path.lexists(planted)
+    subprocess.run(["sh", "-c", plant], cwd=host.root, check=True)  # one planted before this limit existed
+    with pytest.raises(kbs.SandboxUnavailable if "mv" in plant else kbs.WorkspaceRefused):
         _build(host, workspace=planted)
 
 
