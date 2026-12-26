@@ -450,7 +450,8 @@ _SPECS = [
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
     _cmd("sandbox-selftest", [
-        _arg("--tenant", help="Also check this tenant's kanban.sandbox_rw_paths folders are writable"),
+        _arg("--tenant", help="Also check this tenant's kanban.sandbox_rw_paths folders are writable and its "
+                              "kanban.sandbox_private_paths folders are its own copies"),
         _arg("--card", metavar="ID", help="Also check this card's kanban.sandbox_ssh_keys: exactly those "
                                           "keys are visible and the ssh client starts"),
         _json_flag(),
