@@ -491,7 +491,7 @@ def noninteractive_git_env(base: Mapping[str, str] | None = None) -> dict[str, s
     return env
 
 
-_FILTER_COMMAND_KEY = re.compile(r"^filter\..+\.(?:clean|smudge|process)$", re.IGNORECASE)
+_FILTER_COMMAND_KEY = re.compile(r"^filter\..*\.(?:clean|smudge|process)$", re.IGNORECASE | re.DOTALL)
 # ``includeIf`` is evaluated against the CURRENT checkout: ``onbranch:`` against the current branch,
 # ``gitdir:`` against the current git dir (``.git/worktrees/<name>`` during ``worktree add``), so
 # the spawned git can load an include this discovery's ``--includes`` skipped. Every include target
@@ -507,30 +507,35 @@ _MAX_INCLUDE_TARGETS = 16
 # Each discovered key costs two env entries; a repo with tens of thousands of filters would make
 # every spawn fail with E2BIG ("Argument list too long"), so refuse past a generous cap.
 _MAX_FILTER_KEYS = 256
+# Repositories (superproject + nested submodules) walked per hardened call; refuse past this many.
+_MAX_SUBMODULE_REPOS = 64
+# Variables that point git at another repository's data; ``status`` drops them when it enters a submodule.
+_REPO_LOCATION_VARS = frozenset({"GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
+                                 "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"})
+# Pathspec modes a user can export: they make ``ls-files :/`` match nothing or die, which reads as "no
+# submodules", while ``status`` takes no pathspec and still enters them.
+_PATHSPEC_MODES_OFF = {f"GIT_{mode}_PATHSPECS": "0" for mode in ("LITERAL", "GLOB", "NOGLOB", "ICASE")}
 # Stand-in stderr for a git call refused because filter discovery could not be trusted.
 FILTER_DISCOVERY_FAILED = "git filter discovery failed"
 
 
-def noninteractive_repo_git_env(
-    cwd: str | os.PathLike[str],
-    base: Mapping[str, str] | None = None,
-) -> dict[str, str] | None:
-    """Harden internal git for one repository, including named clean/smudge/process filters.
+def _discovery_probe(args, *, timeout, env):
+    """bounded_probe_run of ``git *args``: byte locale, stdout decoded here (text mode rewrites CR)."""
+    proc = bounded_probe_run(["git", *args], timeout=timeout, env={**env, **_PATHSPEC_MODES_OFF, "LC_ALL": "C"},
+                             text=False)
+    if proc is None:
+        return None
+    return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout.decode("utf-8", "surrogateescape"), "")
 
-    The static environment can pin fixed config keys such as core.fsmonitor and
-    core.hooksPath, but a repository chooses filter driver names through .gitattributes.
-    Discover the effective filter command keys for this checkout and append empty command
-    overrides plus required=false to the already-isolated config block. Discovery is
-    bounded and fail-closed: if filter discovery cannot be trusted, callers skip the
-    automatic git operation instead of running with only partial hardening.
-    """
-    env = noninteractive_git_env(base)
+
+def _repo_filter_names(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[str] | None:
+    """Filter-command and include keys git would load for the repository at *cwd*, or None when
+    discovery cannot be trusted (see :func:`noninteractive_repo_git_env`)."""
     # bounded_probe_run, not subprocess.run: Windows' post-timeout communicate() can deadlock and
     # a bare spawn flashes a console. (Not bounded_git_probe: rc 1 = "no filters" is a verdict.)
     # One probe lists the filter keys and the include paths with their origin file: -z --show-origin
     # yields "file:<origin>", "<key>\n<value>" pairs.
-    proc = bounded_probe_run(
-        ["git", "-C", str(cwd), "config", "--includes", "--show-origin", "-z", "--get-regexp",
+    proc = _discovery_probe(["-C", str(cwd), "config", "--includes", "--show-origin", "-z", "--get-regexp",
          _DISCOVERY_KEYS_REGEXP],
         timeout=2, env=env,
     )
@@ -554,7 +559,7 @@ def noninteractive_repo_git_env(
             if env.get("GIT_DIR") or env.get("GIT_WORK_TREE"):
                 return None
             if toplevel is None:
-                top = bounded_probe_run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                top = _discovery_probe(["-C", str(cwd), "rev-parse", "--show-toplevel"],
                                         timeout=2, env=env)
                 if top is None or top.returncode != 0:
                     return None
@@ -567,8 +572,7 @@ def noninteractive_repo_git_env(
         if not target.is_file() or len(targets) >= _MAX_INCLUDE_TARGETS:
             return None  # a FIFO/device/directory, or too many targets to read on every call
         targets.add(target)
-        probe = bounded_probe_run(
-            ["git", "config", "--file", str(target), "--name-only", "-z", "--get-regexp", _DISCOVERY_KEYS_REGEXP],
+        probe = _discovery_probe(["config", "--file", str(target), "--name-only", "-z", "--get-regexp", _DISCOVERY_KEYS_REGEXP],
             timeout=2, env=env,
         )
         if probe is None or probe.returncode not in (0, 1):
@@ -578,6 +582,62 @@ def noninteractive_repo_git_env(
         if any(_INCLUDE_KEY.fullmatch(name) for name in found):
             return None
         names.extend(found)
+
+    return names
+
+
+def _initialized_submodules(cwd: str | os.PathLike[str], env: Mapping[str, str]) -> list[Path] | None:
+    """Checked-out submodule roots (gitlinks with a ``.git`` entry) of the repository at *cwd*."""
+    # ``:/`` lists the whole index from any subdirectory; paths are relative to the top level. A non-zero
+    # exit (not a repository, unreadable index) is "no submodules": status would die on the same
+    # index read. Only a timeout is untrusted.
+    proc = _discovery_probe(["-C", str(cwd), "ls-files", "--stage", "--full-name", "-z", ":/"], timeout=5, env=env)
+    if proc is None:
+        return None
+    if proc.returncode != 0:
+        return []
+    links = [entry.partition("\t")[2] for entry in proc.stdout.split("\0") if entry.startswith("160000 ")]
+    if not links:
+        return []
+    # core.worktree can move the checkout away from *cwd*: resolve against the top level git uses.
+    top = _discovery_probe(["-C", str(cwd), "rev-parse", "--show-toplevel"], timeout=2, env=env)
+    if top is None or top.returncode != 0:
+        return None
+    root = Path(top.stdout.removesuffix("\n"))
+    return [root / path for path in links if os.path.lexists(root / path / ".git")]
+
+
+def noninteractive_repo_git_env(
+    cwd: str | os.PathLike[str],
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Harden internal git for one repository, including named clean/smudge/process filters.
+
+    The static environment can pin fixed config keys such as core.fsmonitor and
+    core.hooksPath, but a repository chooses filter driver names through .gitattributes.
+    Discover the effective filter command keys for this checkout and append empty command
+    overrides plus required=false to the already-isolated config block. Discovery is
+    bounded and fail-closed: if filter discovery cannot be trusted, callers skip the
+    automatic git operation instead of running with only partial hardening.
+    """
+    env = noninteractive_git_env(base)
+    # ``status``/``diff`` recurse into every checked-out submodule to report it dirty, and that
+    # nested git loads the SUBMODULE's own config, filters included (openai/codex#60669). The
+    # neutralizing overrides travel in the inherited env, so discover each submodule's names too.
+    # Enter it the way ``status`` does, with an explicit GIT_DIR: that skips git's ownership check,
+    # so without it a submodule outside ``safe.directory`` looks filterless here but still runs there.
+    nested_env = {key: value for key, value in env.items() if key not in _REPO_LOCATION_VARS}
+    names: list[str] = []
+    pending, visited = [(Path(cwd), env)], 0
+    while pending:
+        repo, repo_env = pending.pop()
+        visited += 1
+        found = _repo_filter_names(repo, repo_env) if visited <= _MAX_SUBMODULE_REPOS else None
+        subs = _initialized_submodules(repo, repo_env) if found is not None else None
+        if found is None or subs is None:
+            return None
+        names.extend(found)
+        pending.extend((sub, {**nested_env, "GIT_DIR": str(sub / ".git")}) for sub in subs)
 
     keys: list[str] = []
     required: list[str] = []
@@ -599,6 +659,11 @@ def noninteractive_repo_git_env(
 
     start = int(env["GIT_CONFIG_COUNT"])  # always set by noninteractive_git_env
     overrides = [(key, "") for key in keys] + [(key, "false") for key in required]
+    if keys:
+        # With the filters emptied a stat refresh hashes raw bytes: `status` and `diff` must not write
+        # it back to the index, or a file that only the clean filter changes reads clean to the user.
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        overrides.append(("diff.autoRefreshIndex", "false"))
     for offset, (key, value) in enumerate(overrides):
         env[f"GIT_CONFIG_KEY_{start + offset}"] = key
         env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
@@ -825,11 +890,12 @@ def _legacy_kill_process_tree(proc: subprocess.Popen) -> None:
 def bounded_probe_run(
     argv: Sequence[str], *, timeout: float, errors: str = "replace",
     env: Mapping[str, str] | None = None, cwd: str | os.PathLike[str] | None = None,
-    raise_on_spawn_failure: bool = False, input: str | None = None,
+    raise_on_spawn_failure: bool = False, input: str | None = None, text: bool = True,
 ) -> subprocess.CompletedProcess[str] | None:
     """Deadlock-safe ``subprocess.run(argv, capture_output=True, timeout=…)`` for fail-open probes.
 
     ``input`` is written to the child's stdin (closed afterwards); without it stdin is ``DEVNULL``.
+    ``text=False`` returns stdout/stderr as raw bytes (*errors* is then unused).
 
     Returns a ``CompletedProcess`` when the child finished within *timeout* (any exit code), or
     ``None`` on spawn failure or timeout. With ``raise_on_spawn_failure=True`` the ``Popen``
@@ -856,7 +922,7 @@ def bounded_probe_run(
         proc, job = spawn_server(
             list(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
-            text=True, encoding="utf-8", errors=errors,
+            **({"text": True, "encoding": "utf-8", "errors": errors} if text else {}),
             env=dict(env) if env is not None else None, cwd=cwd, **_popen_kwargs)
     except Exception:
         if raise_on_spawn_failure:
