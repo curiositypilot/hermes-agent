@@ -114,6 +114,8 @@ MASKED_HERMES_FILES = (
     ".solana-wallet.json", ".evm-wallet.json", ".telegram-user-session.session",
     ".bountybook_token.json", ".anthropic_oauth.json", "webui/.signing_key",
     "workspace/projects/finance-management/.env", "workspace/projects/world-mechanics/autodidactics/.env",
+    # The control panel's owner secret: whoever holds it posts as the owner.
+    "data/memory-view/owner-token",
 )
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
