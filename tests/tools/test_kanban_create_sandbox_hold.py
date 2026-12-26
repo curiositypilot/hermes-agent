@@ -104,6 +104,25 @@ def test_unreadable_config_holds(home):
     assert task.status == "blocked" and "could not be read" in out["held"]
 
 
+def _logged_errors(caplog):
+    return [r.exc_info[0] for r in caplog.records if r.name == "hermes_cli.kanban_sandbox" and r.exc_info]
+
+
+def test_undecodable_config_holds_and_logs_the_exact_error(home, caplog):
+    (home / "config.yaml").write_bytes(CONFIG.encode() + b"# \xff\n")
+    out, task = _create()
+    assert (task.status, task.assignee) == ("blocked", None) and "UnicodeDecodeError" in out["held"]
+    assert _logged_errors(caplog) == [UnicodeDecodeError]
+
+
+def test_wrong_shape_config_is_a_reason_and_logs_the_exact_error(home, caplog):
+    """Direct: with this config ``kanban_create`` itself refuses the card later on."""
+    from hermes_cli.kanban_sandbox import host_run_reason
+    (home / "config.yaml").write_text("kanban: [a]\n", encoding="utf-8")
+    assert "could not be read (AttributeError)" in host_run_reason("boxed", None)
+    assert _logged_errors(caplog) == [AttributeError]
+
+
 def test_profile_worker_is_judged_by_the_root_config(home, monkeypatch):
     profile = home / "profiles" / "side"
     profile.mkdir(parents=True)

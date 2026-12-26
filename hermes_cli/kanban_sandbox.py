@@ -201,7 +201,8 @@ def host_run_reason(tenant: Optional[str], skills: Optional[Iterable[str]]) -> O
         if _tenant_sandbox_mode(cfg, tenant) != SANDBOX_BWRAP:
             return f"tenant {tenant or '(none)'} is not sandboxed"
         exempt = sandbox_exempt_skill(cfg, skills)
-    except Exception as exc:  # health: allow BLE001 -- fail closed: any failure holds the card and names the error
+    except Exception as exc:  # health: allow BLE001 -- fail closed: any failure holds the card; the full error is logged
+        logger.warning("sandbox config unreadable; holding the card", exc_info=True)
         return f"the sandbox config could not be read ({type(exc).__name__})"
     return f"skill {exempt} is exempt from the sandbox" if exempt else None
 
