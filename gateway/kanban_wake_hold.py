@@ -11,8 +11,9 @@ That needs neither the entry's chat nor its profile: either may be gone, which i
 A refusal by the model's safety filter is not an outage: the same text may be refused again. The next
 tick retries it once, reduced to card titles and states. A second refusal hands the cards back to the
 brief (their ``origin_woken`` rows become ``origin_unheard``) and tells ``cron.failure_route``; the chat
-sees neither. A held or handed-back wake also leaves the live history: held text is sent again later,
-and refused text could get later turns refused.
+sees neither. If a board cannot be written, the entry stays and the reduced retry repeats. A held or
+handed-back wake also leaves the live history: held text is sent again later, and refused text could
+get later turns refused.
 
 State is one JSON value in the ``state_meta`` table of the gateway process's own home (a turn may run
 in another profile's scope). A wake counts as held only once that write landed: if it fails, the turn
@@ -21,7 +22,8 @@ answers as it did before and the notifier rewinds, so nothing is lost silently.
 Entry: ``{source, parts, since, attempts, next_try, inflight, routed, last_error, dropped, diagnostic}``,
 plus, only when they apply (older entries have none of them): ``refused`` (send the reduced text),
 ``bare`` (digests of the parts that came without the origin header), ``dropped_wakes`` (digests of the
-parts counted in ``dropped``).
+parts counted in ``dropped``), ``inflight.refused_since`` (another wake was refused while this retry was
+out, so an answer to the retry does not clear ``refused``).
 """
 
 from __future__ import annotations
@@ -222,6 +224,8 @@ class WakeHold:
                 entry["refused"] = True
                 if not entry["inflight"]:  # else another wake's retry is still out: it books first
                     entry["next_try"] = now
+                else:
+                    entry["inflight"]["refused_since"] = True
             return True
         await self._update(change)
         logger.warning("kanban wake held for %s after a provider failure: %s", key, error[:200])
@@ -251,7 +255,8 @@ class WakeHold:
                     del state[key]
                     return True
                 entry.update(inflight=None, dropped=0, since=now, attempts=0, routed=False, next_try=now)
-                entry.pop("refused", None)
+                if not inflight.get("refused_since"):
+                    entry.pop("refused", None)
                 entry.pop("dropped_wakes", None)
                 return True
             if not ok or inflight:
@@ -277,13 +282,14 @@ class WakeHold:
             return text, bool(entry.get("diagnostic"))
         return await self._update(change)
 
-    async def retry_refused(self, key: str, text: str) -> None:
-        """The retry never started a turn: keep the entry and try again soon."""
+    async def retry_refused(self, key: str, text: str, delay: float = REFUSED_RETRY_SECONDS) -> None:
+        """The retry *text* never started a turn, or its cards could not be handed back: keep the entry
+        and try again after *delay* seconds."""
         def change(state: dict) -> bool:
             entry = state.get(key)
             if entry is None or not entry["inflight"] or entry["inflight"]["digest"] != _digest(text):
                 return False
-            entry.update(inflight=None, next_try=self.clock() + REFUSED_RETRY_SECONDS)
+            entry.update(inflight=None, next_try=self.clock() + delay)
             return True
         await self._update(change)
 
@@ -428,13 +434,14 @@ async def _hold_event(runner: Any, event: Any, source: Any, error: Any, *, refus
         return False
 
 
-def _retract_wakes(digests: list[str]) -> None:
+def _retract_wakes(digests: list[str]) -> bool:
     """Sync (runs in to_thread): ``retract_origin_woken`` on every board, as an entry does not record
-    which board its wakes came from."""
+    which board its wakes came from. False: at least one board failed."""
     from gateway.kanban_watchers_common import _board_slugs
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
+    done = True
     with _kb.pin_first_board_resolution():
         for slug in _board_slugs(_kb):
             try:
@@ -445,17 +452,28 @@ def _retract_wakes(digests: list[str]) -> None:
                     conn.close()
             except Exception:
                 logger.warning("kanban wake hold: could not hand cards of board %s back", slug, exc_info=True)
+                done = False
+    return done
 
 
 async def _hand_back(hold: WakeHold, key: str, text: str, wakes: list[str]) -> None:
     """The reduced retry was refused too: its cards count as untold again and the entry lets them go.
-    The rows change first: a crash in between repeats the retry instead of losing the cards."""
+    The rows change first: a crash in between repeats the retry instead of losing the cards. So does a
+    board that could not be written; retracting again is harmless for the boards that worked."""
     from gateway.kanban_watchers_common import _to_thread_process_service
-    logger.warning("kanban wake for %s refused twice; its cards go back to the brief", key)
     try:
-        await _to_thread_process_service(_retract_wakes, wakes)
+        retracted = await _to_thread_process_service(_retract_wakes, wakes)
     except Exception:
         logger.warning("kanban wake hold: could not hand the cards of %s back", key, exc_info=True)
+        retracted = False
+    if not retracted:
+        logger.warning("kanban wake for %s refused twice, but its cards are not back in the brief; keeping it", key)
+        try:
+            await hold.retry_refused(key, text, RETRY_SECONDS)
+        except Exception:  # ``start_retry`` already moved ``next_try``
+            logger.warning("kanban wake hold: could not book the failed hand-back of %s", key, exc_info=True)
+        return
+    logger.warning("kanban wake for %s refused twice; its cards go back to the brief", key)
     try:
         await hold.answered(key, text, ok=False)
     except Exception:

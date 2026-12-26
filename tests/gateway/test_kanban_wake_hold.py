@@ -498,23 +498,26 @@ def routed(monkeypatch):
     return route
 
 
+def cover(conn, text):
+    """Add a card the wake *text* covered; returns a reader of its event kinds."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_notify as kbn
+    tid = kb.create_task(conn, title="Card", assignee="worker")
+    kbn.record_origin_woken(conn, task_id=tid, platform="telegram", chat_id="-100",
+                            payload={"reason": "finished", "event_ids": [1], "wake": kwh.wake_digest(text)})
+    return lambda: [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? AND kind LIKE 'origin_%'", (tid,))]
+
+
 @pytest.fixture
 def woken(tmp_path, monkeypatch):
-    """``woken(text)``: a card the wake *text* covered; returns a reader of its event kinds."""
+    """``woken(text)``: ``cover`` on one pinned board."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_notify as kbn
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
     kb.init_db()
     conn = kbc.connect()
-
-    def cover(text):
-        tid = kb.create_task(conn, title="Card", assignee="worker")
-        kbn.record_origin_woken(conn, task_id=tid, platform="telegram", chat_id="-100",
-                                payload={"reason": "finished", "event_ids": [1], "wake": kwh.wake_digest(text)})
-        return lambda: [r["kind"] for r in conn.execute(
-            "SELECT kind FROM task_events WHERE task_id = ? AND kind LIKE 'origin_%'", (tid,))]
-    yield cover
+    yield lambda text: cover(conn, text)
     conn.close()
 
 
@@ -586,32 +589,31 @@ async def test_answered_reduced_retry_reaches_the_chat(rig, routed, woken, path)
     routed.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("broken", [None, "retract", "route"])
-async def test_second_refusal_routes_once_and_keeps_later_parts(rig, routed, woken, monkeypatch, broken):
-    from hermes_cli import kanban_db_notify as kbn
-    if broken == "retract":
-        monkeypatch.setattr(kbn, "retract_origin_woken", MagicMock(side_effect=OSError("disk full")))
-    if broken == "route":
-        routed.side_effect = OSError("no router")
-    refused, late = origin_text("- done: Card A — a"), origin_text("- done: Card B — b")
-    kinds, late_kinds = woken(refused), woken(late)
+async def refuse_twice(rig, refused, late):
+    """*refused* is refused in full and reduced; *late* joins the entry during the reduced retry."""
     rig.result = refusal()
     await rig.wake(refused)
-
-    async def late_wake_arrives():
-        await rig.hold.absorb(build_session_key(source_for()), late)
     run = rig.runner._run_agent
 
     async def run_agent(**kw):
-        await late_wake_arrives()
+        await rig.hold.absorb(build_session_key(source_for()), late)
         return await run(**kw)
     rig.runner._run_agent = run_agent
     await rig.tick()
     rig.runner._run_agent = run
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [None, "route"])
+async def test_second_refusal_routes_once_and_keeps_later_parts(rig, routed, woken, broken):
+    if broken == "route":
+        routed.side_effect = OSError("no router")
+    refused, late = origin_text("- done: Card A — a"), origin_text("- done: Card B — b")
+    kinds, late_kinds = woken(refused), woken(late)
+    await refuse_twice(rig, refused, late)
+
     assert rig.sent == []
-    assert kinds() == (["origin_woken"] if broken == "retract" else ["origin_unheard"])
+    assert kinds() == ["origin_unheard"]
     assert late_kinds() == ["origin_woken"]
     routed.assert_called_once()
     assert routed.call_args.args[0]["text"] == kwh._REFUSED_TWICE
@@ -620,6 +622,111 @@ async def test_second_refusal_routes_once_and_keeps_later_parts(rig, routed, wok
     rig.result = success()
     await rig.tick()
     assert "- done: Card B — b" in rig.turns[-1]["message"], "the later part is sent in full"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["hermes_cli.kanban_db_notify.retract_origin_woken",
+                                    "gateway.kanban_wake_hold._retract_wakes"])
+async def test_a_failed_hand_back_keeps_the_entry_and_claims_nothing(rig, routed, woken, monkeypatch, target):
+    monkeypatch.setattr(target, MagicMock(side_effect=OSError("disk full")))
+    refused, late = origin_text("- done: Card A — a"), origin_text("- done: Card B — b")
+    kinds, late_kinds = woken(refused), woken(late)
+    await refuse_twice(rig, refused, late)
+
+    assert kinds() == late_kinds() == ["origin_woken"]
+    assert rig.sent == []
+    routed.assert_not_called()
+    entry = await rig.entry()
+    assert entry["parts"] == ["- done: Card A — a", "- done: Card B — b"]
+    assert entry["refused"] and entry["inflight"] is None
+    assert entry["next_try"] == rig.clock.now + kwh.RETRY_SECONDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state_write_fails", [False, True])
+async def test_a_failed_hand_back_is_tried_again_after_the_interval(rig, routed, woken, monkeypatch,
+                                                                    state_write_fails):
+    from hermes_cli import kanban_db_notify as kbn
+    text = origin_text("- done: Card A — private words")
+    kinds = woken(text)
+    rig.result = refusal()
+    await rig.wake(text)
+    with monkeypatch.context() as broken:
+        def retract(conn, digests):
+            if state_write_fails:
+                broken.setattr(kwh, "_write_state", MagicMock(side_effect=OSError("disk full")))
+            raise OSError("disk full")
+        broken.setattr(kbn, "retract_origin_woken", retract)
+        await rig.tick()
+    assert len(rig.turns) == 2 and rig.sent == []
+
+    rig.clock.now += kwh.RETRY_SECONDS - 1
+    await rig.tick()
+    assert len(rig.turns) == 2 and kinds() == ["origin_woken"]
+    routed.assert_not_called()
+
+    rig.clock.now += 1
+    await rig.tick()
+    await rig.tick()
+    assert len(rig.turns) == 3 and "private words" not in rig.turns[-1]["message"]
+    assert kinds() == ["origin_unheard"] and rig.sent == []
+    routed.assert_called_once()
+    assert await rig.entry() is None
+
+
+@pytest.mark.asyncio
+async def test_one_broken_board_does_not_stop_the_others_but_keeps_the_entry(rig, routed, monkeypatch):
+    from gateway.kanban_watchers_common import _board_slugs
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    kb.init_db()
+    kb.create_board("second")
+    broken, healthy = _board_slugs(kb)  # the first one visited breaks
+    text = origin_text("- done: Card A — a")
+    conns = {slug: kbc.connect(board=slug) for slug in (broken, healthy)}
+    try:
+        kinds = {slug: cover(conn, text) for slug, conn in conns.items()}
+        connect = kbc.connect
+
+        def connect_or_fail(*args, board=None, **kw):
+            if board == broken:
+                raise OSError("board not writable")
+            return connect(*args, board=board, **kw)
+        monkeypatch.setattr(kbc, "connect", connect_or_fail)
+        rig.result = refusal()
+        await rig.wake(text)
+        await rig.tick()
+        assert kinds[healthy]() == ["origin_unheard"] and kinds[broken]() == ["origin_woken"]
+    finally:
+        for conn in conns.values():
+            conn.close()
+    assert (await rig.entry())["parts"] == ["- done: Card A — a"]
+    routed.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_refused, second_refused", [(False, True), (True, True), (True, False)])
+async def test_an_answered_retry_clears_only_its_own_refusal(rig, first_refused, second_refused):
+    key, source = build_session_key(source_for()), source_for()
+    second = origin_text("- done: Card B — b")
+    await rig.hold.hold(key, source, origin_text("- done: Card A — a"), "x", refused=first_refused)
+    rig.clock.now += kwh.FIRST_RETRY_SECONDS
+    text, _ = await rig.hold.start_retry(key)
+    assert ("Card A — a" in text) is not first_refused
+    if second_refused:
+        await rig.hold.hold(key, source, second, "x", refused=True)
+    else:
+        await rig.hold.absorb(key, second)
+    await rig.hold.answered(key, text, ok=True)
+
+    entry = await rig.entry()
+    assert entry["parts"] == ["- done: Card B — b"] and bool(entry.get("refused")) is second_refused
+    rig.result = success()
+    await rig.tick()
+    assert "- done: Card B" in rig.turns[-1]["message"]
+    assert ("Card B — b" in rig.turns[-1]["message"]) is not second_refused
+    assert await rig.entry() is None
 
 
 @pytest.mark.asyncio
