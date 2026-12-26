@@ -438,6 +438,21 @@ def test_nested_repo_outside_safe_directory_is_still_discovered(tmp_path):
     assert [p.name for p in tmp_path.glob("FILTER.*")] == ["FILTER.clean"]
 
 
+@pytest.mark.parametrize("modes", [("LITERAL",), ("GLOB", "NOGLOB")], ids="+".join)
+def test_inherited_pathspec_modes_do_not_hide_nested_repos(tmp_path, modes):
+    """Discovery lists gitlinks with a pathspec, ``status`` takes none: an exported pathspec mode must
+    not leave discovery with "no nested repos" while ``status`` still enters them."""
+    outer = _nested_filter_repo(tmp_path, (tmp_path / "FILTER").as_posix())
+    base = {**os.environ, **{f"GIT_{mode}_PATHSPECS": "1" for mode in modes}}
+    env = noninteractive_repo_git_env(outer, base)
+    assert env is not None
+    status = ["git", "-C", str(outer), "status", "--porcelain"]
+    subprocess.run(status, check=True, env=env, capture_output=True)
+    assert sorted(p.name for p in tmp_path.glob("FILTER.*")) == []
+    subprocess.run(status, check=True, env=base, capture_output=True)  # control
+    assert [p.name for p in tmp_path.glob("FILTER.*")] == ["FILTER.clean"]
+
+
 def test_too_many_nested_repos_refuses(tmp_path, monkeypatch):
     from agent.coding_context import build_coding_workspace_block
     from hermes_cli import _subprocess_compat as compat

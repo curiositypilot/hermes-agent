@@ -512,13 +512,17 @@ _MAX_SUBMODULE_REPOS = 64
 # Variables that point git at another repository's data; ``status`` drops them when it enters a submodule.
 _REPO_LOCATION_VARS = frozenset({"GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
                                  "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"})
+# Pathspec modes a user can export: they make ``ls-files :/`` match nothing or die, which reads as "no
+# submodules", while ``status`` takes no pathspec and still enters them.
+_PATHSPEC_MODES_OFF = {f"GIT_{mode}_PATHSPECS": "0" for mode in ("LITERAL", "GLOB", "NOGLOB", "ICASE")}
 # Stand-in stderr for a git call refused because filter discovery could not be trusted.
 FILTER_DISCOVERY_FAILED = "git filter discovery failed"
 
 
 def _discovery_probe(args, *, timeout, env):
     """bounded_probe_run of ``git *args``: byte locale, stdout decoded here (text mode rewrites CR)."""
-    proc = bounded_probe_run(["git", *args], timeout=timeout, env={**env, "LC_ALL": "C"}, text=False)
+    proc = bounded_probe_run(["git", *args], timeout=timeout, env={**env, **_PATHSPEC_MODES_OFF, "LC_ALL": "C"},
+                             text=False)
     if proc is None:
         return None
     return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout.decode("utf-8", "surrogateescape"), "")
