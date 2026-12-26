@@ -81,6 +81,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1600,14 +1601,16 @@ def _remove_selftest_leftovers(base: Path) -> None:
 @contextlib.contextmanager
 def _selftest_folders(root: Path) -> Iterator[list[tuple[str, str, str]]]:
     """``(label, own, other)`` probe folders, removed on the way out. Python's default SIGTERM ends
-    the process without running ``finally``, so for the duration it raises ``SystemExit`` instead."""
+    the process without running ``finally``, so for the duration it raises ``SystemExit`` instead.
+    Only in the main thread: Python refuses a handler elsewhere (``/kanban`` in the gateway and the CLI)."""
     def _terminate(signum, _frame):
         signal.signal(signum, signal.SIG_IGN)  # a second one must not cut the cleanup short
         raise SystemExit(128 + signum)
 
     made: list[str] = []
     card_folders = []
-    previous = signal.signal(signal.SIGTERM, _terminate)
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, _terminate) if in_main_thread else None
     try:
         for label, base in (("scratch folder", root / "kanban" / "workspaces"),
                             ("attachments folder", root / "kanban" / "attachments"),
@@ -1621,7 +1624,8 @@ def _selftest_folders(root: Path) -> Iterator[list[tuple[str, str, str]]]:
     finally:
         for folder in made:
             shutil.rmtree(folder, ignore_errors=True)
-        signal.signal(signal.SIGTERM, previous)
+        if in_main_thread:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,

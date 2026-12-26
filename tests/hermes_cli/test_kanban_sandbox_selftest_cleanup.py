@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -65,3 +66,19 @@ def test_the_next_selftest_removes_only_old_empty_leftovers(tmp_path):
         assert all(os.path.isdir(p) for _, *pair in folders for p in pair)
     assert sorted(_left(tmp_path)) == sorted(recent + [p for p in full if p.name != "t_card"])
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_selftest_in_a_worker_thread_cleans_up_and_leaves_sigterm_alone(tmp_path):
+    """``/kanban sandbox-selftest`` runs off the main thread, where Python refuses to set a signal handler."""
+    before = signal.getsignal(signal.SIGTERM)
+
+    def run():
+        with kbs._selftest_folders(tmp_path) as folders:
+            return [os.path.isdir(p) for _, *pair in folders for p in pair], signal.getsignal(signal.SIGTERM)
+
+    with ThreadPoolExecutor(1) as pool:
+        made, during = pool.submit(run).result()
+    assert made == [True] * 6
+    assert during is before
+    assert signal.getsignal(signal.SIGTERM) is before
+    assert _left(tmp_path) == []
