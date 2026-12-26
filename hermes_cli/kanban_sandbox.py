@@ -186,6 +186,37 @@ def _tenant_sandbox_mode(kanban_cfg: Optional[Mapping[str, Any]], tenant: Option
     return SANDBOX_BWRAP
 
 
+def host_run_reason(tenant: Optional[str], skills: Optional[Iterable[str]]) -> Optional[str]:
+    """Why a card with this tenant and these skills would run outside the sandbox; None when it stays in.
+
+    For a caller that is itself sandboxed (``kanban_create``). Reads the root ``config.yaml``, the
+    one the gateway decides by: the worker's own profile may say ``sandbox: off``. An unreadable
+    config is a reason too (fail closed).
+    """
+    from hermes_cli.config import read_user_config_raw
+    from hermes_constants import get_default_hermes_root
+
+    try:
+        cfg = read_user_config_raw(get_default_hermes_root() / "config.yaml").get("kanban") or {}
+        if _tenant_sandbox_mode(cfg, tenant) != SANDBOX_BWRAP:
+            return f"tenant {tenant or '(none)'} is not sandboxed"
+        exempt = sandbox_exempt_skill(cfg, skills)
+    except Exception as exc:  # health: allow BLE001 -- fail closed: any failure holds the card and names the error
+        return f"the sandbox config could not be read ({type(exc).__name__})"
+    return f"skill {exempt} is exempt from the sandbox" if exempt else None
+
+
+def hold_for_host_run(reason: str, creator: Optional[str], assignee: str, body: Optional[str]) -> str:
+    """Body of a card a sandboxed worker asked for that would run outside the sandbox: MB's yes/no
+    (the ask contract of the Needs-you list) in front of the worker's own text."""
+    return ("Ask: May this card run outside the worker sandbox, with access to your keys and files?\n"
+            "Options: yes | no\n"
+            "Why: A sandboxed worker asked for it.\n\n"
+            f"Sandbox hold: {reason}. Filed by {creator or 'an unknown card'}. Only MB releases it; the text "
+            f"below may repeat untrusted input. Unblock = go: assign `{assignee}`, then unblock. No = archive.\n\n"
+            f"# Task after MB's yes\n{body or ''}")
+
+
 def resolve_egress_mode(kanban_cfg: Optional[Mapping[str, Any]]) -> str:
     """``kanban.egress.mode``: ``off`` or ``audit``. An unknown value is logged and treated as off, like
     ``kanban.sandbox``. ``enforce`` raises: running it as less than a block would be a false promise."""

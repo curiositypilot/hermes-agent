@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
+from hermes_cli.kanban_sandbox import SANDBOX_BWRAP, SANDBOX_ENV, hold_for_host_run, host_run_reason
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_test_gate import TIMEOUT_SECONDS as _TEST_GATE_TIMEOUT_S
@@ -1324,9 +1325,18 @@ def _handle_create(args: dict, **kw) -> str:
         if project_id is None and workspace_kind is None and workspace_path is None:
             if self_task is not None and self_task.project_id:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
+        tenant, body = args.get("tenant") or os.environ.get("HERMES_TENANT"), args.get("body")
+        initial_status = str(args.get("initial_status") or "running")
+        # A sandboxed worker may not start a run outside its sandbox: such a card waits for MB.
+        held = None
+        if os.environ.get(SANDBOX_ENV) == SANDBOX_BWRAP:
+            held = host_run_reason(tenant, skills)
+        if held:
+            body = hold_for_host_run(held, os.environ.get("HERMES_KANBAN_TASK"), str(assignee), body)
+            assignee, initial_status = None, "blocked"
         new_tid = kb.create_task(
-            conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
-            parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
+            conn, title=str(title).strip(), body=body, assignee=str(assignee) if assignee else None,
+            parents=tuple(parents), tenant=tenant,
             priority=_opt_int(args.get("priority")),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
             allow_shared=allow_shared, data_class=args.get("data_class"),
@@ -1341,11 +1351,14 @@ def _handle_create(args: dict, **kw) -> str:
             complexity=args.get("complexity"),
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
-            initial_status=str(args.get("initial_status") or "running"),
+            initial_status=initial_status,
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
+        if held and landed["status"] == "blocked":
+            gate["held"] = (f"{held}: the card is blocked and unassigned until MB unblocks it. "
+                            "Do not file it again; leave the tenant and skills out for work that fits the sandbox.")
         return _ok(task_id=new_tid, **landed, **gate,
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
 
