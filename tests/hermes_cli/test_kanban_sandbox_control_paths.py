@@ -61,11 +61,11 @@ def _git(cwd, *args):
                    capture_output=True)
 
 
-def _in_sandbox(host, *batches, workspace=None, between=None):
+def _in_sandbox(host, *batches, workspace=None, between=None, own_records=()):
     """Results of each batch of steps, run by one worker; ``between`` runs on the host after the first."""
     plan = kbs.build_sandbox([sys.executable, "-c", _WORKER], worker_env=host.env, workspace=workspace or host.ws,
                              run_key="t_cp-r1", hermes_root=host.root, home=host.home,
-                             assignee_home=host.root / "profiles" / "mine")
+                             assignee_home=host.root / "profiles" / "mine", own_records=own_records)
     try:
         proc = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, env=plan.outer_env, pass_fds=plan.pass_fds)

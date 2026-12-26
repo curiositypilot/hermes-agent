@@ -91,6 +91,7 @@ def test_another_tenants_folder_is_refused_and_the_own_one_is_passed_on(tmp_path
     app.mkdir(parents=True)
     cfg = {"sandbox": "bwrap", "sandbox_tenants": ["one", "two"], "sandbox_workspaces": {"one": [str(app)]}}
     monkeypatch.setattr(kbs, "_kanban_config", lambda: cfg)
+    monkeypatch.setenv("HERMES_HOME", str(host.root))  # the card's own folders are looked up there too
     real = kbs.build_sandbox
     monkeypatch.setattr(kbs, "build_sandbox", lambda command, **kw: real(
         command, **{**kw, "hermes_root": host.root, "home": host.home, "bwrap": "/usr/bin/bwrap"}))

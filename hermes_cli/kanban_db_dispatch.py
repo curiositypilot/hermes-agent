@@ -2962,7 +2962,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # kanban.sandbox (bwrap) wraps the agent where it runs, the gateway's managed worker. This thin
     # client holds no agent and must reach gateway.sock, so it is never wrapped; a sandbox the host
     # cannot build still defers the spawn here (SandboxUnavailable: infrastructure, not the card).
-    log_prefix = thin_client_preflight(task)
+    log_prefix = thin_client_preflight(task, board)
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.

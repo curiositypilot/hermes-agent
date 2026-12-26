@@ -128,7 +128,7 @@ def test_default_spawn_writes_marker_before_sandbox_prefix(monkeypatch, tmp_path
     monkeypatch.setattr(kb, "worker_logs_dir", lambda board=None: log_dir)
     monkeypatch.setattr(kbd, "_retag_legacy_worker_sessions", lambda _root: None)
 
-    monkeypatch.setattr(kbd, "thin_client_preflight", lambda task: b"[kanban-sandbox] bwrap tenant=x\n")
+    monkeypatch.setattr(kbd, "thin_client_preflight", lambda task, board=None: b"[kanban-sandbox] bwrap tenant=x\n")
 
     class _Proc:
         pid = 4321

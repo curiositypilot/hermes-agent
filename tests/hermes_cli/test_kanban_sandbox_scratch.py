@@ -67,7 +67,7 @@ def test_other_cards_folders_are_read_only_and_the_own_one_is_not(host, own):
 
 @needs_bwrap
 @pytest.mark.parametrize("own", [DEFAULT, NAMED])
-def test_logs_attachments_and_both_board_databases_stay_writable(host, monkeypatch, own):
+def test_logs_own_attachments_and_both_board_databases_stay_writable(host, monkeypatch, own):
     ws = _folder(host.root / own / "t_a")
     for name in (NAMED, *_HERMES_HOME_SUBDIRS):  # the host makes the home folders at boot, a worker only checks them
         (host.root / name).mkdir(parents=True, exist_ok=True)
@@ -80,7 +80,7 @@ def test_logs_attachments_and_both_board_databases_stay_writable(host, monkeypat
         kbc.connect().close()
         steps.append(["run", "env", f"HERMES_KANBAN_DB={board}", f"HERMES_HOME={host.root}", f"PYTHONPATH={_REPO}",
                       sys.executable, "-c", create])
-    (got,) = _in_sandbox(host, steps, workspace=ws)
+    (got,) = _in_sandbox(host, steps, workspace=ws, own_records=[host.root / "kanban" / "attachments" / "t_a"])
     assert got == ["ok"] * len(steps)
     for board in boards:
         monkeypatch.setenv("HERMES_KANBAN_DB", str(board))
