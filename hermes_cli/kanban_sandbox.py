@@ -19,7 +19,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   and bound by fd (:func:`_workspace_binds`), so a link swapped in before the start is not followed.
 - Other cards' scratch folders, on every board, are read-only (:func:`scratch_workspace_binds`): a child
   card reads its parent's files there, and the host removes them (``cleanup_scratch_after_run``).
-  ``kanban/attachments``, ``kanban/logs`` and ``data`` stay writable across cards.
+- Other cards' attachments and intake folders (``data/intake``) are read-only too; the card's own are
+  writable, and a new intake goes to ``data/intake-new`` (:mod:`hermes_cli.kanban_sandbox_records`).
+  ``kanban/logs`` and the rest of ``data`` stay writable across cards.
 - Read-only whatever the workspace is: the files that decide what runs outside the sandbox
   (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
   hooks and config; :func:`control_binds`).
@@ -844,6 +846,7 @@ def build_sandbox(
     workspaces: Iterable[str] = (),
     ssh_keys: Iterable[str] = (),
     egress: Optional[Mapping[str, Any]] = None,
+    own_records: Iterable[Path] = (),
 ) -> SandboxPlan:
     """Build the forwarder + bwrap argv around ``command``. Raises :class:`SandboxUnavailable`
     when bwrap is not installed or has no ``--bind-fd``, ``rw_paths`` (the tenant's
@@ -859,7 +862,11 @@ def build_sandbox(
     masks, so a restarted gateway's new socket inode shows through too.
 
     ``egress`` (the card, run and project labels) turns the network log on for this worker.
+    ``own_records`` are the attachments and intake folders the card may write
+    (:func:`hermes_cli.kanban_sandbox_records.own_records`); every other card's are read-only.
     """
+    from hermes_cli.kanban_sandbox_records import record_binds
+
     bwrap = bwrap or shutil.which("bwrap")
     if not bwrap:
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
@@ -900,6 +907,7 @@ def build_sandbox(
     else:
         a += ["--bind", str(hermes_root), str(hermes_root)]
     a += scratch_workspace_binds(hermes_root)
+    a += record_binds(hermes_root, own_records)
     rw += tenant_rw
     seen: set[str] = set()
     for p in rw:
@@ -1009,9 +1017,12 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     ``HERMES_KANBAN_*`` var is dropped from ``worker_env``: the managed worker binds its card from
     the bootstrap frame, never from the spawn env. Raises :class:`SandboxUnavailable` when the
     sandbox applies but cannot be built (no bwrap, no absolute or an unlisted workspace, a refused
-    ``kanban.sandbox_rw_paths`` folder or ``kanban.sandbox_ssh_keys`` name); the caller fails the
-    admission closed, never spawns bare.
+    ``kanban.sandbox_rw_paths`` folder or ``kanban.sandbox_ssh_keys`` name, an intake still being
+    filed); the caller fails the admission closed, never spawns bare.
     """
+    from hermes_cli.kanban_sandbox_records import adopt_drops, own_records
+    from hermes_constants import get_default_hermes_root
+
     if os.name == "nt":
         return None, b""
     cfg = _kanban_config()
@@ -1029,7 +1040,10 @@ def plan_for_managed_worker(policy_kanban: Mapping[str, Any], command: Sequence[
     if resolve_egress_mode(cfg) != SANDBOX_OFF:
         egress = {"card": policy_kanban.get("task_id"), "run": run, "project": policy_kanban.get("tenant")}
     run_key = f"{policy_kanban.get('task_id') or 'task'}-r{run if run is not None else 'x'}"
-    return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key,
+    root = Path(get_default_hermes_root())
+    adopt_drops(root)  # first: the card may be a stage of an intake a sandboxed worker just filed
+    own = own_records(root, policy_kanban.get("task_id"), policy_kanban.get("board"))
+    return build_sandbox(command, worker_env=env, workspace=workspace, run_key=run_key, own_records=own,
                          assignee_home=profile_home, allow_control_socket=allow_control_socket,
                          rw_paths=tenant_rw_paths(cfg, policy_kanban.get("tenant")),
                          workspaces=tenant_workspaces(cfg, policy_kanban.get("tenant")),
@@ -1219,17 +1233,18 @@ def _probe_control_paths(paths: Iterable[str], run_key: str) -> list[dict]:
     return out
 
 
-def _probe_scratch_folders(own: str, other: str) -> list[dict]:
-    """The card's own scratch folder takes a file, another card's does not."""
+def _probe_card_folders(folders: Iterable[Sequence[str]]) -> list[dict]:
+    """For each ``(label, own, other)``: the card's own folder takes a file, another card's does not."""
     out = []
-    for check, folder, writable in (("own scratch folder writable", own, True),
-                                    ("another card's scratch folder read-only", other, False)):
-        try:
-            os.close(os.open(os.path.join(folder, ".probe"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            ok, detail = writable, "written"
-        except OSError as exc:
-            ok, detail = not writable and exc.errno == errno.EROFS, exc.strerror or type(exc).__name__
-        out.append({"check": check, "ok": ok, "detail": detail})
+    for label, own, other in folders:
+        for check, folder, writable in ((f"own {label} writable", own, True),
+                                        (f"another card's {label} read-only", other, False)):
+            try:
+                os.close(os.open(os.path.join(folder, ".probe"), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                ok, detail = writable, "written"
+            except OSError as exc:
+                ok, detail = not writable and exc.errno == errno.EROFS, exc.strerror or type(exc).__name__
+            out.append({"check": check, "ok": ok, "detail": detail})
     return out
 
 
@@ -1389,7 +1404,7 @@ def _probe(spec: dict) -> list[dict]:
         check("private /var/tmp is empty and writable", False, str(exc))
     results += _probe_control_paths(spec["control_paths"], spec["run_key"])
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
-    results += _probe_scratch_folders(spec["workspace"], spec["other_workspace"])
+    results += _probe_card_folders(spec["card_folders"])
     results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
     bashrc = Path(spec["home"]) / ".bashrc"
     try:
@@ -1461,9 +1476,13 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     out = stream or sys.stdout
     root = Path(hermes_root or get_default_hermes_root())
     home = Path.home()
-    base = root / "kanban" / "workspaces"
-    base.mkdir(parents=True, exist_ok=True)
-    ws, other_ws = (Path(tempfile.mkdtemp(prefix=f"selftest-{name}-", dir=base)) for name in ("own", "other"))
+    card_folders = []
+    for label, base in (("scratch folder", root / "kanban" / "workspaces"),
+                        ("attachments folder", root / "kanban" / "attachments"),
+                        ("intake folder", root / "data" / "intake")):
+        base.mkdir(parents=True, exist_ok=True)
+        card_folders.append((label, *(tempfile.mkdtemp(prefix=f"selftest-{name}-", dir=base) for name in ("own", "other"))))
+    ws = Path(card_folders[0][1])
     run_key = f"selftest-{os.getpid()}"
     worker_env = dict(os.environ)
     worker_env["HERMES_KANBAN_DB"] = str(kb.kanban_db_path())
@@ -1487,7 +1506,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         spec_holder: dict[str, Any] = {}
         plan = build_sandbox(["true"], worker_env=worker_env, workspace=ws, run_key=run_key,
                              hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
-                             rw_paths=listed, workspaces=own_ws, ssh_keys=ssh_keys)
+                             rw_paths=listed, workspaces=own_ws, ssh_keys=ssh_keys,
+                             own_records=[Path(own) for _, own, _ in card_folders[1:]])
         refusal = _probe_refused_workspace(home, root, listed, own_ws)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
@@ -1502,7 +1522,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
                                                   "PWD", "OLDPWD", "SHLVL", "_")),
             "env_files": [str(root / ".env")] if (root / ".env").is_file() else [],
             "tier1": sorted(TIER1_ENV_KEYS), "scratch": str(plan.scratch_dir), "home": str(home),
-            "workspace": str(ws), "other_workspace": str(other_ws),
+            "workspace": str(ws), "card_folders": card_folders,
             "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
@@ -1522,8 +1542,9 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         print(f"sandbox-selftest: FAIL — {exc}", file=out)
         return 1
     finally:
-        for folder in (ws, other_ws):
-            shutil.rmtree(folder, ignore_errors=True)
+        for _, *made in card_folders:
+            for folder in made:
+                shutil.rmtree(folder, ignore_errors=True)
         if plan is not None:
             plan.close()
     try:
