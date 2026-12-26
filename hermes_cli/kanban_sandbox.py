@@ -35,6 +35,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   both resolve to it (``HERMES_SANDBOX_SCRATCH_DIR``). ``/var/tmp`` is private too, bound from the
   run's ``<scratch>/.var-tmp``: disk-backed, because the test runner and ``tests/conftest.py`` keep
   their scratch roots under ``/var/tmp`` and a full run writes gigabytes.
+- ``GRADLE_OPTS`` puts Gradle's daemon registry (port and token) in that per-run scratch: sandboxes share
+  loopback and can read each other's workspaces, so a registry in a workspace would let another tenant
+  run code in this worker's daemon. The host's own ``GRADLE_OPTS`` is not passed on.
 - tmpfs over the account-level credential stores (``MASKED_HOME_DIRS``, ``MASKED_HERMES_DIRS``) and
   ``$XDG_RUNTIME_DIR`` (hides the systemd user bus, which can run commands on the host).
 - Read-only tmpfs over the folders that hold copies of the whole home (``HIDDEN_COPY_DIRS``): the home
@@ -347,6 +350,7 @@ def sandbox_env(worker_env: Mapping[str, str], scratch_dir: str | Path) -> dict[
     for key in ("TMPDIR", "TMP", "TEMP", SCRATCH_ENV):
         env[key] = scratch
     env[SANDBOX_ENV] = SANDBOX_BWRAP
+    env["GRADLE_OPTS"] = f"-Dorg.gradle.daemon.registry.base={scratch}/gradle-daemon"
     return env
 
 

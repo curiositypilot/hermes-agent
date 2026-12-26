@@ -62,7 +62,8 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
     omitted; (2) secret-substring names are blocked; (3) safe prefixes pass,
     as do a local session's client ``toolchain`` names (NVM_DIR, GOPATH...);
     (4) operational HERMES_* pass by exact name; (5) on Windows the
-    OS-essential allowlist passes by exact name.
+    OS-essential allowlist passes by exact name; (6) GRADLE_OPTS passes only in
+    a sandboxed Kanban worker.
     """
     try:
         from tools.env_passthrough import is_env_passthrough, resolve_passthrough_value, scoped_passthrough_additions
@@ -74,6 +75,9 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
         is_passthrough = is_env_passthrough
     if is_windows is None:
         is_windows = _IS_WINDOWS
+    # In a sandboxed Kanban worker, kanban_sandbox.sandbox_env sets GRADLE_OPTS to keep the Gradle
+    # daemon's token from other tenants. Elsewhere it is the user's own value and may hold a proxy password.
+    sandbox_names = {"GRADLE_OPTS"} if source_env.get("HERMES_SANDBOX") == "bwrap" else frozenset()
     scrubbed = {}
     # Non-secret HERMES_* vars no allowlist admits are dropped on purpose; a script importing a
     # repo module that reads one would see it silently unset — log the drop, point at the opt-in.
@@ -87,7 +91,7 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None, toolchain
         if is_secret_env_name(k):
             continue
         if (any(k.startswith(p) for p in _SAFE_ENV_PREFIXES) or k in toolchain
-                or k in _HERMES_CHILD_ALLOWED
+                or k in _HERMES_CHILD_ALLOWED or k in sandbox_names
                 or (is_windows and k.upper() in _WINDOWS_ESSENTIAL_ENV_VARS)):
             scrubbed[k] = v
         elif k.startswith("HERMES_"):
