@@ -1205,8 +1205,9 @@ def _probe_private_paths(paths: Iterable[str], name: str) -> list[dict]:
     """Inside the sandbox: leave a file in each private folder for :func:`_check_private_paths`."""
     out = []
     for path in paths:
+        target = os.path.join(path, name)
         try:
-            with open(os.path.join(path, name), "x", encoding="utf-8"):
+            with open(target, "x", encoding="utf-8"):
                 pass
             ok, detail = True, "written"
         except OSError as exc:
