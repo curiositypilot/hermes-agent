@@ -181,11 +181,13 @@ def _fake_host(tmp_path: Path):
     root = home / ".hermes"
     for d in (".ssh", ".config/gh", ".cache", ".local/share/uv", ".hermes/mcp-tokens",
               ".hermes/cache/scratch", ".hermes/state", ".hermes/profiles/other/state",
-              ".hermes/profiles/mine", "run"):
+              ".hermes/profiles/mine", ".hermes/data/memory-view", "run"):
         (home / d).mkdir(parents=True, exist_ok=True)
     (home / ".ssh" / "id_ed25519").write_text("PRIVATE")
     (home / ".bashrc").write_text("# rc\n")
     (root / ".solana-wallet.json").write_text("WALLET")
+    (root / "data" / "memory-view" / "owner-token").write_text("OWNER")
+    (root / "data" / "memory-view" / "retire-log.jsonl").write_text("{}\n")
     (root / ".env").write_text("OPENROUTER_API_KEY=ok\nBINANCE_SECRET=leak\n")
     (root / ".env.bak-1").write_text("BINANCE_SECRET=leak\n")
     (root / "profiles" / "other" / ".env").write_text("TELEGRAM_BOT_TOKEN=leak\n")
@@ -411,6 +413,7 @@ def test_built_sandbox_hides_what_it_claims(bwrap_host_dir):
         "    except OSError as e: return type(e).__name__\n"
         f"H={str(host.home)!r}; R={str(host.root)!r}; V={'/var/tmp/' + probe!r}\n"  # no-tmp: ok
         "print(repr({'vartmp': wr(V), 'ssh': os.listdir(H+'/.ssh'), 'wallet': rd(R+'/.solana-wallet.json'),"
+        " 'owner': rd(R+'/data/memory-view/owner-token'), 'view_log': rd(R+'/data/memory-view/retire-log.jsonl'),"
         " 'env': rd(R+'/.env'), 'own_env': rd(R+'/profiles/mine/.env'), 'own_auth': rd(R+'/profiles/mine/auth.json'),"
         " 'other_auth': rd(R+'/profiles/other/auth.json'), 'bak': rd(R+'/.env.bak-1'),"
         " 'gw': conn(R+'/gateway.sock'), 'tick': conn(R+'/state/gateway.loop-tick.1.sock'),"
@@ -429,6 +432,8 @@ def test_built_sandbox_hides_what_it_claims(bwrap_host_dir):
     seen = eval(proc.stdout.strip().splitlines()[-1])
     assert seen["ssh"] == []
     assert seen["wallet"] in ("", "PermissionError")
+    # The control panel's owner token is hidden; the rest of its folder stays readable.
+    assert seen["owner"] in ("", "PermissionError") and seen["view_log"] == "{}\n"
     assert seen["env"] == "OPENROUTER_API_KEY=ok\n"
     assert seen["own_env"] == "FEATHERLESS_API_KEY=ok\n"
     assert seen["own_auth"] == "{\"own\": 1}"
