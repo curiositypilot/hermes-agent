@@ -202,6 +202,39 @@ def test_shared_unmanaged_and_worktree_folders_are_kept(conn, tmp_path):
     assert all(d.exists() for d in (shared_dir, outside_dir, whole_dir, tree_dir, listed_dir))
 
 
+@pytest.mark.parametrize("below", ["", "d/precious"])
+def test_a_finished_row_that_names_another_cards_folder_removes_nothing(conn, below):
+    """A worker can edit rows with SQL: the other card's own row names no path, so nothing marks it as in use."""
+    other, other_dir = _card(conn, status="running")
+    seal._sql(conn, "UPDATE tasks SET workspace_path = NULL WHERE id = ?", other)
+    finished, target = _card(conn, other_dir / below)
+    _reap(conn, finished)
+    assert (target / "run.sh").exists() and (other_dir / "run.sh").exists()
+
+
+def test_a_finished_row_that_is_a_link_to_another_folder_removes_nothing(conn, tmp_path):
+    target = _folder(tmp_path / "project")
+    finished, folder = _card(conn)
+    (folder / "run.sh").unlink()
+    folder.rmdir()
+    folder.symlink_to(target)
+    _reap(conn, finished)
+    assert (target / "run.sh").exists()
+
+
+@pytest.mark.parametrize("where", ["named board", "configured root"])
+def test_a_finished_folder_in_every_workspaces_root_is_removed(conn, tmp_path, monkeypatch, where):
+    top = kb.kanban_home() / NAMED
+    if where == "configured root":
+        top = tmp_path / "elsewhere"
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(top))
+    tid = _card(conn)[0]
+    folder = _folder(top / tid)
+    seal._sql(conn, "UPDATE tasks SET workspace_path = ? WHERE id = ?", str(folder), tid)
+    _reap(conn, tid)
+    assert not folder.exists() and top.exists()
+
+
 @pytest.mark.parametrize("value", workspace._NOT_A_PATH)
 def test_a_value_that_is_no_path_does_not_stop_the_cleanup(conn, value):
     bad, _ = _card(conn)

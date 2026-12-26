@@ -569,13 +569,35 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
         pass  # best-effort
 
 
+def _is_cards_own_scratch_folder(resolved: Path, task_id: str) -> bool:
+    """True iff *resolved* is exactly ``<workspaces root>/<task_id>``.
+
+    Compared as plain paths: *resolved* must not be resolved again, or a worker that swaps a folder for a
+    link between two lookups gets a path checked that is not the one deleted.
+    """
+    root = resolved.parent
+    kanban = _kb.kanban_home().resolve() / "kanban"
+    roots = [kanban / "workspaces"]
+    if root.parent.parent == kanban / "boards":
+        roots.append(root.parent / "workspaces")
+    override = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
+    if override:
+        configured = Path(override).expanduser()
+        roots.append(configured.parent.resolve() / configured.name)
+    return resolved.name == task_id and root in roots
+
+
 def _remove_finished_scratch(conn: sqlite3.Connection, task_id: str) -> None:
     row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
     if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
         return
     if not _is_terminal_task(conn, task_id) or _has_active_children(conn, task_id):
         return
-    wp = Path(row["workspace_path"]).expanduser()
+    # A worker can edit card rows and swap folders for links while this runs: resolve once, delete that value,
+    # and only the card's own folder. A finished card that used another folder leaves it to `hermes kanban gc`.
+    wp = Path(row["workspace_path"]).expanduser().resolve()
+    if not _is_cards_own_scratch_folder(wp, task_id):
+        return
     if not wp.is_dir() or not _is_managed_scratch_path(wp) or _workspace_in_use_by_other(conn, task_id, wp):
         return
     release_lsp_clients(str(wp))
