@@ -33,6 +33,7 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
 - Read-only tmpfs over the folders that hold copies of the whole home (``HIDDEN_COPY_DIRS``): the home
   repo's ``.git`` and ``.worktrees``, and ``checkpoints`` and ``backups`` of the root and of every profile.
   Git in ``~/.hermes`` itself therefore does not work for a worker; ``hermes-agent`` is its own repo.
+  The newest good copy of ``config.yaml`` stays readable (:func:`_config_copy_binds`).
 - A card listed in ``kanban.sandbox_ssh_keys`` gets those key files of ``~/.ssh`` back, read-only
   (:func:`resolve_ssh_keys`); per card, because a key is a login on another machine. The rest of
   ``~/.ssh`` stays hidden, and no other card's sandbox changes.
@@ -461,12 +462,33 @@ def _hidden_copy_dirs(hermes_root: Path) -> list[Path]:
             *(prof / d for prof in sorted((hermes_root / "profiles").glob("*/")) for d in PROFILE_HIDDEN_COPY_DIRS)]
 
 
-def _mask_binds(dirs: Iterable[Path], files: Iterable[Path], hermes_root: Path) -> list[str]:
+def _newest_good_config(home: Path) -> Optional[Path]:
+    """The copy of ``home``'s config.yaml that a worker falls back to when the file itself is broken."""
+    from hermes_cli.config_backups import list_config_backups
+    return next((p for p in list_config_backups(home / "config.yaml", "good") if not p.is_symlink()), None)
+
+
+def _config_copy_binds(home: Path) -> list[str]:
+    """A private ``backups/config`` that shows only :func:`_newest_good_config`; older copies may hold removed keys.
+
+    The folder is writable, unlike the rest of ``backups``: after the host edits config.yaml, each config load
+    in the worker saves a new good copy, and warns when it cannot.
+    """
+    from hermes_cli.config_backups import backups_dir
+    binds, good = ["--tmpfs", str(backups_dir(home / "config.yaml"))], _newest_good_config(home)
+    return binds if good is None else [*binds, "--ro-bind", str(good), str(good)]
+
+
+def _mask_binds(dirs: Iterable[Path], files: Iterable[Path], hermes_root: Path,
+                assignee_home: Optional[Path]) -> list[str]:
     copies = set(_hidden_copy_dirs(hermes_root))
+    own = {_resolved(h) for h in (hermes_root, assignee_home) if h is not None}
     binds: list[str] = []
     for d in dirs:
         binds += ["--tmpfs", str(d)]
         if d in copies:
+            if d.name == "backups" and _resolved(d.parent) in own:
+                binds += _config_copy_binds(d.parent)
             binds += ["--remount-ro", str(d)]  # a write fails instead of vanishing with the tmpfs
     for f in files:
         binds += ["--ro-bind", "/dev/null", str(f)]
@@ -850,7 +872,7 @@ def build_sandbox(
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
                                          allow_control_socket=allow_control_socket)
-    a += _mask_binds(mask_dirs, mask_files, hermes_root)
+    a += _mask_binds(mask_dirs, mask_files, hermes_root, own_home)
 
     # Private scratch: hide every other session's entries (kernel RPC sockets), keep this run's.
     if shared_scratch.is_dir():
@@ -1204,6 +1226,32 @@ def _probe_repos(hidden: Optional[str], visible: Optional[str]) -> list[dict]:
     return out
 
 
+def _probe_hidden_dirs(paths: Iterable[str], config_copy: Optional[str]) -> list[dict]:
+    """Each folder is empty, except for ``config_copy`` and the folders around it; that copy is readable."""
+    out = []
+    around = {config_copy, *map(str, Path(config_copy).parents)} if config_copy else set()
+    for path in paths:
+        entries, todo, name = [], [path], path
+        while todo:
+            folder = todo.pop()
+            try:
+                found = [os.path.join(folder, e) for e in os.listdir(folder)]
+            except OSError as exc:
+                name = f"{path} ({type(exc).__name__})"
+                continue
+            entries += [e for e in found if e not in around]
+            todo += [e for e in found if e in around and e != config_copy]
+        out.append({"check": f"hidden dir {name}", "ok": not entries,
+                    "detail": f"{len(entries)} entries" if entries else "empty"})
+    if config_copy:
+        try:
+            ok, detail = bool(Path(config_copy).read_bytes()), "readable"
+        except OSError as exc:
+            ok, detail = False, type(exc).__name__
+        out.append({"check": f"last good config copy {config_copy}", "ok": ok, "detail": detail})
+    return out
+
+
 def _probe(spec: dict) -> list[dict]:
     """Runs INSIDE the sandbox: check each hidden path and each capability a worker needs."""
     results: list[dict] = []
@@ -1228,12 +1276,7 @@ def _probe(spec: dict) -> list[dict]:
             check(f"hidden file {path}", True, "permission denied")
         except OSError as exc:
             check(f"hidden file {path}", True, type(exc).__name__)
-    for path in spec["hidden_dirs"]:
-        try:
-            entries = os.listdir(path)
-        except OSError as exc:
-            entries, path = [], f"{path} ({type(exc).__name__})"
-        check(f"hidden dir {path}", not entries, f"{len(entries)} entries" if entries else "empty")
+    results += _probe_hidden_dirs(spec["hidden_dirs"], spec["config_copy"])
     control = spec.get("control_socket")
     try:
         is_sock = bool(control) and stat.S_ISSOCK(os.stat(control).st_mode)
@@ -1397,6 +1440,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "sockets": [str(f) for f in mask_files if f.is_socket()],
             # With granted keys ~/.ssh is not empty: _probe_ssh_keys checks it instead.
             "hidden_dirs": [str(d) for d in mask_dirs if not (ssh_keys and d == ssh_dir)],
+            "config_copy": str(good) if (good := _newest_good_config(root)) else None,
             "ssh_dir": str(ssh_dir), "ssh_keys": ssh_keys,
             "shared_scratch": str(shared), "shared_scratch_entries": shared_entries,
             "forbidden_env": sorted(k for k in worker_env if not env_key_allowed(k)

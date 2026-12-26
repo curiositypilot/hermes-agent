@@ -1,9 +1,12 @@
 """A sandboxed worker cannot read the copies of the Hermes home: the home repo, its worktrees, checkpoints, backups."""
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban_sandbox as kbs
+from hermes_cli.config import _HERMES_HOME_SUBDIRS
 from tests.hermes_cli import test_kanban_sandbox as base
 from tests.hermes_cli import test_kanban_sandbox_control_paths as control
 from tests.hermes_cli.test_kanban_sandbox import _fake_host, needs_bwrap
@@ -58,6 +61,8 @@ def _show(folder, ref="HEAD:wallet"):
 @needs_bwrap
 def test_every_copy_is_empty_and_refuses_a_write(host):
     root = host.root
+    for home in (root, root / "profiles" / "mine"):  # backups then holds only its private, empty config folder
+        (home / "backups" / "config").mkdir()
     folders = [root / name for name in (".git", ".worktrees", "checkpoints", "backups")]
     folders += [root / "profiles" / "mine" / name for name in ("checkpoints", "backups")]
     foreign = [root / "profiles" / "other" / name for name in ("checkpoints", "backups")]
@@ -65,10 +70,71 @@ def test_every_copy_is_empty_and_refuses_a_write(host):
     got, _warning = _work(host, host.ws, [[verb, str(d / sub)] for ds in (folders, foreign)
                                           for verb, sub in (("list", ""), ("write", "f")) for d in ds], worker=_READER)
     own, other = got[:2 * len(folders)], got[2 * len(folders):]
-    assert own == [[]] * len(folders) + ["Read-only file system"] * len(folders)
+    listed = [["config"] if d.name == "backups" else [] for d in folders]
+    assert own == listed + ["Read-only file system"] * len(folders)
     # Hiding all of another profile is as good as hiding these two folders of it.
     gone = "No such file or directory"
     assert all(r in ([], gone) for r in other[:2]) and all(r in ("Read-only file system", gone) for r in other[2:]), other
+
+
+def _config_host(host, home, text, good="model: good-model\n"):
+    """``home/config.yaml`` = ``text``, with a newest good copy, an older one and other files beside them."""
+    folder = home / "backups" / "config"
+    folder.mkdir()
+    for name in ("config.yaml.good.20260101-000000", "config.yaml.pre-setup.20270101-000000"):
+        (folder / name).write_text(MARKER)
+    (folder / "config.yaml.good.20990101-000000").symlink_to(host.root / "wallet")
+    newest = folder / "config.yaml.good.20260202-000000"
+    newest.write_text(good)
+    (home / "config.yaml").write_text(text)
+    for sub in _HERMES_HOME_SUBDIRS:  # a worker cannot create these in a read-only home
+        (home / sub).mkdir(parents=True, exist_ok=True)
+    return newest
+
+
+def _load(home):
+    """A step that loads ``home``'s config in a fresh process and prints the model, then any warning."""
+    code = (f"import sys; sys.path.insert(0, {str(Path(kbs.__file__).parents[1])!r}); "
+            "from hermes_cli.config import load_config; print(load_config()['model'], flush=True)")
+    return ["run", "env", f"HERMES_HOME={home}", "sh", "-c", 'exec "$0" "$@" 2>&1', sys.executable, "-c", code]
+
+
+@needs_bwrap
+@pytest.mark.parametrize("name", ["", "profiles/mine"])
+def test_a_broken_config_falls_back_to_the_good_copy(host, name):
+    home = host.root / name
+    _config_host(host, home, "model: [broken\n")
+    ((rc, out),), _warning = _work(host, host.ws, [_load(home)], worker=_READER)
+    assert rc == 0 and "good-model" in out.splitlines()[-1], out
+    assert "running on default settings" not in out
+
+
+@needs_bwrap
+@pytest.mark.parametrize("edited_after_spawn", [False, True])
+@pytest.mark.parametrize("name", ["", "profiles/mine"])
+def test_a_valid_config_loads_without_a_backup_warning(host, name, edited_after_spawn):
+    home = host.root / name
+    _config_host(host, home, "model: good-model\n")
+
+    def edit():
+        if edited_after_spawn:
+            (home / "config.yaml").write_text("model: new-model\n")
+
+    ((rc, out),), _warning = _work(host, host.ws, [_load(home)], before_start=edit, worker=_READER)
+    assert rc == 0 and ("new-model" if edited_after_spawn else "good-model") in out, out
+    assert "Could not back up" not in out
+
+
+@needs_bwrap
+def test_only_the_newest_good_config_copy_of_the_own_homes_is_visible(host):
+    own = [host.root, host.root / "profiles" / "mine"]
+    copies = [_config_host(host, home, "model: x\n") for home in own]
+    other = _config_host(host, host.root / "profiles" / "other", "model: x\n")
+    steps = [[verb, str(p)] for copy in copies
+             for verb, p in (("list", copy.parent.parent), ("list", copy.parent), ("read", copy), ("write", copy))]
+    got, _warning = _work(host, host.ws, [*steps, ["read", str(other)]], worker=_READER)
+    assert got == [["config"], [copies[0].name], "model: good-model\n", "Read-only file system"] * 2 \
+        + ["No such file or directory"]
 
 
 @needs_bwrap
@@ -133,3 +199,20 @@ def test_the_selftest_probe_reports_a_readable_home_repo(tmp_path):
 
     assert oks("home", "agent") == [False, True]
     assert oks("none", "none") == [True, False]
+
+
+def test_the_selftest_probe_allows_only_the_config_copy_in_a_hidden_folder(tmp_path):
+    backups, copy = tmp_path / "backups", tmp_path / "backups" / "config" / "config.yaml.good.1"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("model: x")
+    (tmp_path / "vault").mkdir()
+
+    def oks(config_copy=str(copy)):
+        return [r["ok"] for r in kbs._probe_hidden_dirs([str(backups), str(tmp_path / "vault")], config_copy)]
+
+    assert oks() == [True, True, True]
+    assert oks(None) == [False, True]
+    (copy.parent / "config.yaml.good.0").write_text("old")
+    assert oks() == [False, True, True]
+    copy.unlink()
+    assert oks() == [False, True, False]
