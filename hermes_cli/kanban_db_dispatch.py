@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 from hermes_cli.kanban_db_run_scopes import _restart_safe_worker_argv, reap_ended_run_scopes
 from hermes_cli.kanban_db_respawn_pr import _clean_park_resume, _is_handoff_event, _never_ran
+from hermes_cli.kanban_crash_storm import _error_fingerprint, systemic_fingerprints
 from hermes_cli.kanban_sandbox import SandboxUnavailable, thin_client_preflight
 from hermes_cli.kanban_worker_log import current_run_section, spawn_marker_line
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -948,13 +949,6 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
-def _error_fingerprint(error_text: str) -> str:
-    """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
-    fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
-    fp = re.sub(r'\b\d{10,}\b', '<TS>', fp)
-    return fp.lower().strip()
-
-
 # ~96% of "clean exit without a terminal tool call" tasks complete on a later
 # run, so a protocol violation gets a bounded retry before the breaker trips.
 # The budget is a violation-only STREAK (``_protocol_violation_streak``),
@@ -964,6 +958,9 @@ _PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
 
 # Closed runs to walk when counting the streak; it trips at a handful anyway.
 _PROTOCOL_VIOLATION_SCAN_LIMIT = 50
+
+# Same-error crashes this close together are one storm, whatever the dispatch interval.
+_SYSTEMIC_CRASH_WINDOW_SECONDS = 60
 
 
 def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -1271,7 +1268,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
 
     Protocol violations get a BOUNDED violation-only budget independent of
     ``consecutive_failures`` (per-task ``max_retries`` takes precedence);
-    systemic same-error crashes (>= 3 identical fingerprints this tick) and
+    systemic same-error crashes (>= 3 cards with one fingerprint within 60 s) and
     terminal provider errors (credential revoked, model gone — a retry cannot
     heal them) trip immediately, unless the provider is refusing the whole board
     (``kanban_provider_outage``): then no card is charged and earlier trips are undone.
@@ -1279,10 +1276,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     refused = any(dead.terminal_provider for _, _, _, dead in crash_details)
     outages = provider_outages(conn, time.time()) if refused else {}
     auto_blocked: list[str] = []
-    fp_counts: dict[str, int] = {}
-    for _, _, _, dead in crash_details:
-        fp = _error_fingerprint(dead.error_text)
-        fp_counts[fp] = fp_counts.get(fp, 0) + 1
+    systemic = systemic_fingerprints(conn, crash_details, time.time() - _SYSTEMIC_CRASH_WINDOW_SECONDS)
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
         if dead.protocol_violation:
@@ -1329,7 +1323,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            is_systemic = _error_fingerprint(error_text) in systemic
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
