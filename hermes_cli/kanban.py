@@ -29,6 +29,7 @@ from hermes_cli.kanban_output import (
     _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
+from hermes_cli.kanban_host_seal import approve_and_unblock, seal_existing
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
@@ -218,7 +219,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
-    "gc",
+    "gc", "seal-existing",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -1358,9 +1359,27 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+        unblock = approve_and_unblock if getattr(args, "approve_host_run", False) else kb.unblock_task
+        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: unblock(conn, tid))
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
                            lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+
+
+def _cmd_seal_existing(args: argparse.Namespace) -> int:
+    """Approve every open host-side card of one board (``--board``) or of all boards."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _err("kanban seal-existing is orchestrator-only; workers cannot approve host runs")
+    dry_run = bool(getattr(args, "dry_run", False))
+    board = getattr(args, "board", None)
+    boards = [board] if board else [b["slug"] for b in kb.list_boards(include_archived=False)]
+    for slug in boards:
+        with kbc.connect_closing(board=slug) as conn:
+            sealed, held = seal_existing(conn, dry_run=dry_run)
+        print(f"{slug}: {'would seal' if dry_run else 'sealed'} {len(sealed)}, skipped {len(held)} held for approval")
+        for verb, ids in (("seal", sealed), ("held", held)):
+            for tid in ids:
+                print(f"  {verb} {tid}")
+    return 0
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1682,7 +1701,7 @@ _HANDLERS = {
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
-    "gc": _cmd_gc,
+    "gc": _cmd_gc, "seal-existing": _cmd_seal_existing,
 }
 
 

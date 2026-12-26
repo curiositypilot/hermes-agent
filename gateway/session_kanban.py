@@ -13,6 +13,7 @@ from hermes_state_runtime import RuntimeStoreError
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_host_seal
     from hermes_cli.profiles import resolve_profile_env
     from gateway.session_policy import build_policy
     authority, actor = connection.authority, connection.actor
@@ -29,6 +30,7 @@ def build_kanban_policy(connection, params, config):
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute('BEGIN')  # one snapshot: the text the seal check reads is the text the worker gets
             task = kb.get_task(conn, params['task_id'])
             run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
             if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
@@ -41,6 +43,8 @@ def build_kanban_policy(connection, params, config):
                                  (task.id, task.current_run_id)).fetchone()
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise RuntimeStoreError('stale_kanban_claim')
+            # Fork: a sandboxed worker can change the row with SQL after the dispatcher's own check.
+            unsealed = kanban_host_seal.check_mode() == kanban_host_seal.CHECK_ENFORCE and kanban_host_seal.refusal(conn, task)
             context = kb.build_worker_context(conn, task.id)
             # Fork: the dispatcher's tier/review route lives on the run's `routed` event only.
             from hermes_cli.kanban_routing import replay_recorded_route
@@ -51,6 +55,8 @@ def build_kanban_policy(connection, params, config):
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
+    if unsealed:  # raised here: the except above would relabel it (RuntimeStoreError is a ValueError)
+        raise RuntimeStoreError('host_seal_missing')
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):

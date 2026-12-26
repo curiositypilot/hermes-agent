@@ -130,6 +130,8 @@ RW_HOME_DIRS = (".cache", ".local/share/uv")
 CONTROL_FILES = ("config.yaml", "SOUL.md")
 CONTROL_DIRS = ("cron", "scripts", "hooks", "plugins", "bin")
 CONTROL_PATHS = (*CONTROL_FILES, *CONTROL_DIRS)
+# Root only: the host's approvals of cards that run unsandboxed (kanban_host_seal.APPROVALS_DIR).
+APPROVALS_DIR = "kanban-approvals"
 SSH_CONFIG_DROPINS = Path("/etc/ssh/ssh_config.d")
 
 
@@ -439,7 +441,7 @@ def control_paths(hermes_root: Path) -> list[Path]:
     """Every path a sandboxed worker must not write, whether or not it exists right now."""
     git = hermes_root / ".git"
     return [*(home / name for home in (hermes_root, *_profile_dirs(hermes_root)) for name in CONTROL_PATHS),
-            hermes_root / "hermes-agent", git / "hooks", git / "config"]
+            hermes_root / APPROVALS_DIR, hermes_root / "hermes-agent", git / "hooks", git / "config"]
 
 
 def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]) -> list[str]:
@@ -456,7 +458,8 @@ def control_binds(hermes_root: Path, workspace: Path, common_dir: Optional[Path]
     that is its common dir (a commit writes there).
     """
     profiles, git, agent = hermes_root / "profiles", hermes_root / ".git", hermes_root / "hermes-agent"
-    needed = [profiles, *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
+    needed = [profiles, hermes_root / APPROVALS_DIR,
+              *(h / d for h in (hermes_root, *_profile_dirs(hermes_root)) for d in CONTROL_DIRS)]
     if git.is_dir():
         needed.append(git / "hooks")
     for folder in needed:
