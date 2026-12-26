@@ -55,8 +55,7 @@ def test_only_the_cards_own_records_are_writable(host, own_attachments):
     lock = root / INTAKE / records.INTAKE_LOCK
     allowed = [*(["write", f"{folder}/sub/f"] for folder in own), *(_sh(f"echo changed > {f}/spec.md") for f in own),
                *(_sh(f"grep -q original {other}/spec.md") for other in others),
-               _sh(f"flock -n {lock} true"), ["write", str(root / "data" / "intake-new" / "t_9" / "intake.json")],
-               ["write", str(root / "data" / "other" / "f")]]
+               _sh(f"flock -n {lock} true"), ["write", str(root / "data" / "intake-new" / "t_9" / "intake.json")]]
     late = [root / d / "t_late" for d in (DEFAULT, NAMED, INTAKE)]
 
     got_refused, got_allowed, got_late = _in_sandbox(

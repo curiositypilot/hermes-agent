@@ -61,11 +61,12 @@ def _git(cwd, *args):
                    capture_output=True)
 
 
-def _in_sandbox(host, *batches, workspace=None, between=None, own_records=()):
+def _in_sandbox(host, *batches, workspace=None, between=None, own_records=(), rw_paths=()):
     """Results of each batch of steps, run by one worker; ``between`` runs on the host after the first."""
     plan = kbs.build_sandbox([sys.executable, "-c", _WORKER], worker_env=host.env, workspace=workspace or host.ws,
                              run_key="t_cp-r1", hermes_root=host.root, home=host.home,
-                             assignee_home=host.root / "profiles" / "mine", own_records=own_records)
+                             assignee_home=host.root / "profiles" / "mine", own_records=own_records,
+                             rw_paths=rw_paths)
     try:
         proc = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, env=plan.outer_env, pass_fds=plan.pass_fds)
@@ -96,7 +97,7 @@ def test_control_paths_refuse_a_write_and_the_rest_stays_writable(host):
     closed += [str(home / name) for home in (root, mine) for name in kbs.CONTROL_FILES]
     closed += [str(root / p) for p in ("hermes-agent/run_agent.py", ".git/hooks/post-commit", ".git/config",
                                        ".git/index", ".git/commondir", "cron/jobs.json", "profiles/new/cron/jobs.json")]
-    opened = [str(root / p) for p in ("kanban.db", "data/f", "profiles/mine/logs/f")]
+    opened = [str(root / p) for p in ("kanban.db", "data/postflight/f", "profiles/mine/logs/f")]
     rest = [str(root / p) for p in ("skills/f", "profiles/mine/state.db")]
     closed, opened = (closed + rest, opened) if host.moved else (closed, opened + rest)
     got_closed, got_open = _in_sandbox(host, [["write", p] for p in closed], [["write", p] for p in opened])
