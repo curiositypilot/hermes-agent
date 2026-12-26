@@ -65,6 +65,7 @@ Only stdlib imports at module level: the forwarder and the in-sandbox probe run 
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import glob
 import json
@@ -79,9 +80,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -1580,6 +1583,47 @@ def _probe_refused_workspace(home: Path, hermes_root: Path, rw_paths: Sequence[s
     return {"check": check, "ok": False, "detail": f"{home} was accepted as a workspace"}
 
 
+# A self-test ends within minutes (its probe is capped at 600 s), so a folder this old has no owner.
+SELFTEST_LEFTOVER_SECONDS = 24 * 3600
+
+
+def _remove_selftest_leftovers(base: Path) -> None:
+    """Remove the empty probe folders a killed self-test left in ``base``; a recent one may be in use."""
+    for folder in (*base.glob("selftest-own-*"), *base.glob("selftest-other-*")):
+        try:
+            if time.time() - folder.lstat().st_mtime > SELFTEST_LEFTOVER_SECONDS:
+                folder.rmdir()
+        except OSError:  # not empty, or a parallel self-test removed it first
+            continue
+
+
+@contextlib.contextmanager
+def _selftest_folders(root: Path) -> Iterator[list[tuple[str, str, str]]]:
+    """``(label, own, other)`` probe folders, removed on the way out. Python's default SIGTERM ends
+    the process without running ``finally``, so for the duration it raises ``SystemExit`` instead."""
+    def _terminate(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)  # a second one must not cut the cleanup short
+        raise SystemExit(128 + signum)
+
+    made: list[str] = []
+    card_folders = []
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        for label, base in (("scratch folder", root / "kanban" / "workspaces"),
+                            ("attachments folder", root / "kanban" / "attachments"),
+                            ("intake folder", root / "data" / "intake")):
+            base.mkdir(parents=True, exist_ok=True)
+            _remove_selftest_leftovers(base)
+            for name in ("own", "other"):
+                made.append(tempfile.mkdtemp(prefix=f"selftest-{name}-", dir=base))
+            card_folders.append((label, *made[-2:]))
+        yield card_folders
+    finally:
+        for folder in made:
+            shutil.rmtree(folder, ignore_errors=True)
+        signal.signal(signal.SIGTERM, previous)
+
+
 def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
                  stream=None, tenant: Optional[str] = None, card: Optional[str] = None) -> int:
     """``hermes kanban sandbox-selftest``: build the worker sandbox exactly as the gateway's
@@ -1589,22 +1633,20 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     and ``kanban.sandbox_private_paths`` (whether or not the tenant is switched on yet); a file written to
     a private folder must arrive in the tenant's copy and not in the host's folder. With ``card`` it gets that card's
     ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those."""
-    import tempfile
+    from hermes_constants import get_default_hermes_root
 
+    root = Path(hermes_root or get_default_hermes_root())
+    with _selftest_folders(root) as card_folders:
+        return _run_selftest(root, card_folders, as_json=as_json, out=stream or sys.stdout, tenant=tenant, card=card)
+
+
+def _run_selftest(root: Path, card_folders: Sequence[tuple[str, str, str]], *, as_json: bool, out,
+                  tenant: Optional[str], card: Optional[str]) -> int:
     from gateway.control_socket import resolve_client_socket_path
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _resolve_hermes_argv
-    from hermes_constants import get_default_hermes_root
 
-    out = stream or sys.stdout
-    root = Path(hermes_root or get_default_hermes_root())
     home = Path.home()
-    card_folders = []
-    for label, base in (("scratch folder", root / "kanban" / "workspaces"),
-                        ("attachments folder", root / "kanban" / "attachments"),
-                        ("intake folder", root / "data" / "intake")):
-        base.mkdir(parents=True, exist_ok=True)
-        card_folders.append((label, *(tempfile.mkdtemp(prefix=f"selftest-{name}-", dir=base) for name in ("own", "other"))))
     ws = Path(card_folders[0][1])
     run_key = f"selftest-{os.getpid()}"
     worker_env = dict(os.environ)
@@ -1670,20 +1712,15 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         print(f"sandbox-selftest: FAIL — {exc}", file=out)
         return 1
     finally:
-        for _, *made in card_folders:
-            for folder in made:
-                shutil.rmtree(folder, ignore_errors=True)
         if plan is not None:
             plan.close()
+            shutil.rmtree(plan.scratch_dir, ignore_errors=True)
     try:
         results = json.loads(proc.stdout.strip().splitlines()[-1])
     except (IndexError, ValueError):
         print(f"sandbox-selftest: FAIL — probe produced no result (rc={proc.returncode})\n"
               f"{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}", file=out)
         return 1
-    finally:
-        if plan is not None:
-            shutil.rmtree(plan.scratch_dir, ignore_errors=True)
     results += [refusal, *private_rows]
     failed = [r for r in results if not r["ok"]]
     if as_json:
