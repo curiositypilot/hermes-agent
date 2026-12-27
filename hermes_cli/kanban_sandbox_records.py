@@ -4,7 +4,7 @@ Attachments (``kanban/attachments/<card>``, ``kanban/boards/<board>/attachments/
 folders (``data/intake/<intake>``: the spec a later card follows) are read by other cards, some of which
 run outside the sandbox. A sandboxed worker reads all of them and writes its own (:func:`own_records`,
 bound by :func:`record_binds`). A new intake has no folder to write yet, so a sandboxed worker leaves it in
-``data/intake-new/<intake>`` and the host moves it over (:func:`adopt_drops`).
+``data/intake-new/<intake>`` and the host moves it over (:func:`adopt_drops`) before it starts any card.
 
 ``~/.hermes/scripts/intake_pipeline.py`` writes and reads the intake folders. The rest of ``data`` is
 read-only, except what a worker's plugins write (``kanban_sandbox.data_binds``).
@@ -136,6 +136,22 @@ def _own_intake(hermes_root: Path, db: Path, task_id: str) -> Optional[Path]:
     return folder
 
 
+def require_filed(hermes_root: Path, task: Any) -> None:
+    """For a card that runs on the host: raise ``SandboxUnavailable`` while its intake is still being filed.
+    A file the card writes to the intake's folder first would keep the drop out for good (:func:`_adopt`).
+
+    ``file`` creates the stage card just before the record, so the card's own age is the limit.
+    """
+    from hermes_cli.kanban_sandbox import SandboxUnavailable
+
+    key = _STAGE_KEY.fullmatch(str(getattr(task, "idempotency_key", None) or ""))
+    if key is None or time.time() - (task.created_at or 0) >= FILING_GRACE_SECONDS:
+        return
+    folder = hermes_root / "data" / "intake" / key.group(1)
+    if _read_record(folder, "intake.json") is None:
+        raise SandboxUnavailable(f"intake {folder.name} is still being filed: {folder / 'intake.json'} is missing")
+
+
 def _read_regular(name: str, folder_fd: int) -> Optional[bytes]:
     """The bytes of a regular file in ``folder_fd``; None when it is missing, ValueError for anything else."""
     try:
@@ -210,6 +226,8 @@ def adopt_drops(hermes_root: Path, *, intake: Optional[Path] = None) -> list[str
                 logger.warning("kanban sandbox: new intake %s not adopted: %s", drops / name, exc)
                 continue
             shutil.rmtree(name, ignore_errors=True, dir_fd=drops_fd)
+    except OSError as exc:  # the folder cannot be listed; every card start comes through here
+        logger.warning("kanban sandbox: new intakes not adopted, %s: %s", drops, exc)
     finally:
         os.close(drops_fd)
     return adopted

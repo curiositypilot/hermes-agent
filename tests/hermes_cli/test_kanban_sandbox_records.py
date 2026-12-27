@@ -221,6 +221,44 @@ def test_an_intake_still_being_filed_costs_its_card_no_retry(root, conn, monkeyp
     assert started == [card] and (root / INTAKE / intake / "intake.json").is_file()
 
 
+@pytest.mark.parametrize("card_is", [{"tenant": "open"}, {"tenant": "boxed", "skills": ["host-skill"]}])
+def test_a_host_card_starts_after_its_intake_has_moved(root, conn, card_is):
+    """What it writes to the intake's folder first would keep the drop out for good."""
+    intake, card = _filed(root, conn, stage="lreview")
+    seal._sql(conn, "UPDATE tasks SET tenant=?, skills=? WHERE id=?", card_is["tenant"],
+              json.dumps(card_is.get("skills")), card)
+    task = kb.get_task(conn, card)
+    with pytest.raises(kbs.SandboxUnavailable, match="still being filed"):
+        kbs.thin_client_preflight(task, None)
+    drop = _drop(root, intake, lreview=card)
+    kbs.thin_client_preflight(task, None)
+    _folder(root / INTAKE / intake)  # the card writes its spec.md
+    assert {p.name for p in (root / INTAKE / intake).iterdir()} == {"intake.json", "spec.md"} and not drop.exists()
+
+
+def test_a_host_card_waits_for_no_record_when_it_has_no_new_intake(root, conn):
+    _intake, old = _filed(root, conn, stage="lreview")
+    seal._sql(conn, "UPDATE tasks SET tenant='open', created_at=created_at-? WHERE id=?",
+              records.FILING_GRACE_SECONDS + 60, old)
+    for card in (old, seal._create(conn)):
+        assert kbs.thin_client_preflight(kb.get_task(conn, card), None) == b""
+
+
+def test_a_drop_folder_that_cannot_be_listed_stops_no_card(root, conn, monkeypatch):
+    drop = _drop(root)
+    card = kb.get_task(conn, seal._create(conn))
+    listdir = os.listdir
+
+    def broken(path="."):
+        if isinstance(path, int):  # adopt_drops lists the open folder
+            raise OSError(5, "Input/output error")
+        return listdir(path)
+
+    monkeypatch.setattr(records.os, "listdir", broken)
+    assert kbs.thin_client_preflight(card, None) == b""
+    assert drop.is_dir()
+
+
 def test_a_named_boards_card_owns_that_boards_attachments(root):
     (root / "kanban" / "boards" / "x").mkdir(parents=True)
     assert records.own_records(root, "t_a", "x") == [root / NAMED / "t_a"]
