@@ -6,6 +6,9 @@ not block, and nothing must leave the machine unless the user opted in.
 
 from __future__ import annotations
 
+import errno
+import logging
+import os
 import threading
 import time
 
@@ -287,6 +290,38 @@ class TestConsentWindows:
         assert second[0] >= first[2], (
             f"new window may not overlap the refused gap: {windows}"
         )
+
+    @pytest.mark.parametrize("code", [errno.EROFS, errno.EACCES])
+    def test_reconcile_on_a_read_only_store_is_one_info_line(
+        self, monkeypatch, tmp_path, caplog, code
+    ):
+        """A read-only mount (sandboxed worker) is routine; wrong ownership still warns."""
+        database = tmp_path / "telemetry" / "shared_metrics" / "metrics.sqlite3"
+        database.parent.mkdir(parents=True)
+        database.touch()
+        monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+
+        def refuse(*args, **kwargs):
+            raise OSError(code, os.strerror(code), str(database))
+
+        monkeypatch.setattr(
+            "hermes_cli.observability.shared_metrics.SharedMetricsStore", refuse
+        )
+        _set_config(monkeypatch, _config(enabled=False, send=False))
+        monkeypatch.setattr(mod, "_consent_reconcile_done", False)
+
+        with caplog.at_level(logging.INFO, logger=mod.logger.name):
+            mod.observe_lifecycle("finish_task")
+
+        records = [r for r in caplog.records if r.name == mod.logger.name]
+        assert len(records) == 1, records
+        if code == errno.EROFS:
+            assert records[0].levelno == logging.INFO
+            assert "read-only" in records[0].getMessage()
+            assert not records[0].exc_info
+        else:
+            assert records[0].levelno == logging.WARNING
+            assert records[0].exc_info
 
     def test_reconcile_runs_even_when_collection_is_disabled(
         self, monkeypatch, tmp_path
