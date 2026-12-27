@@ -14,9 +14,12 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   in it (:func:`hermes_root_binds`), the task workspace, for a git worktree the repo's common git
   dir, and the tenant's own folders from ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths`
   refuses one that touches a mask).
-- ``~/.cache`` and ``~/.hermes/cache/uv`` are writable but always the tenant's own persistent copies
-  (:func:`resolve_private_caches`): the host imports bytecode from the first, and uv hardlinks the
-  files of both into host venvs. ``~/.local/share/uv`` (Pythons and tools the host runs) is read-only.
+- ``~/.cache``, ``~/.hermes/cache/uv`` and ``~/.hermes/cache/tool-stores`` are writable but always the
+  tenant's own persistent copies (:func:`resolve_private_caches`): the host imports bytecode from the first,
+  uv hardlinks the files of the first two into host venvs, and host test runs execute the toolchains in the
+  third. ``~/.local/share/uv`` (Pythons and tools the host runs) is read-only.
+- A file in a writable folder can still be a host file too, through a hardlink made on the host; the
+  self-test looks for those (:mod:`hermes_cli.kanban_sandbox_links`).
 - A tool folder that holds code the host runs too (``~/.gradle``) goes in ``kanban.sandbox_private_paths``
   instead: at that path the worker gets its tenant's own persistent copy (:func:`resolve_private_paths`).
 - The workspace comes from the card, which workers can write, so it must sit in Hermes' own workspace
@@ -808,7 +811,7 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
                                      *([assignee_home / ".env"] if assignee_home else []))]
     control = [_resolved(c) for c in (hermes_root / "profiles", *control_paths(hermes_root))]
     real_home, stores = _resolved(home), _private_store_root(home)
-    host_code = [_resolved(p) for p in (*_private_cache_targets(hermes_root, home), home / UV_DATA_DIR)]
+    host_code = [_resolved(p) for p in (*_private_cache_targets(hermes_root, home).values(), home / UV_DATA_DIR)]
     out: list[Path] = []
     for item in listed:
         path = home / item[2:] if item.startswith("~/") else home if item == "~" else Path(item)
@@ -858,26 +861,28 @@ def _check_store(store: Path, stores: Path, what: str) -> None:
             raise SandboxUnavailable(f"{what}: {part} is not a plain folder")
 
 
-def _private_cache_targets(hermes_root: Path, home: Path) -> tuple[Path, Path]:
-    """The two folders every sandboxed tenant gets as its own copy, without a config key."""
-    return home / ".cache", hermes_root / "cache" / "uv"
+def _private_cache_targets(hermes_root: Path, home: Path) -> dict[str, Path]:
+    """``{store name: folder}`` of what every sandboxed tenant gets as its own copy, without a config key."""
+    return {".cache": home / ".cache", "hermes-cache-uv": hermes_root / "cache" / "uv",
+            "hermes-cache-tool-stores": hermes_root / "cache" / "tool-stores"}
 
 
 def resolve_private_caches(*, tenant: Optional[str], hermes_root: Path, home: Path) -> list[tuple[Path, Path]]:
-    """``(store, target)`` for ``~/.cache`` and Hermes's own uv cache, as :func:`resolve_private_paths`
+    """``(store, target)`` for the :func:`_private_cache_targets`, as :func:`resolve_private_paths`
     returns them. Raises :class:`SandboxUnavailable` for a missing or refused tenant name: there is no
     fallback to the host's folders. Creates nothing.
 
-    A link at ``cache`` or ``cache/uv`` is refused, because a worker can write around them; ``~`` is
+    A link at ``cache`` or at a target in it is refused, because a worker can write around them; ``~`` is
     read-only, so a link at ``~/.cache`` is the host's own and is followed.
     """
     what = "kanban.sandbox private cache"
     base = _tenant_store(tenant, home, what)
-    home_cache, uv_cache = _private_cache_targets(hermes_root, home)
-    for folder in (uv_cache.parent, uv_cache):
+    targets = _private_cache_targets(hermes_root, home)
+    targets[".cache"] = _resolved(targets[".cache"])
+    for folder in (hermes_root / "cache", *targets.values()):
         if folder.is_symlink():
             raise SandboxUnavailable(f"{what}: {folder} is a symlink")
-    pairs = [(base / ".cache", _resolved(home_cache)), (base / "hermes-cache-uv", uv_cache)]
+    pairs = [(base / name, target) for name, target in targets.items()]
     for store, _target in pairs:
         _check_store(store, base.parent, what)
     return pairs
@@ -933,8 +938,8 @@ def _private_cache_binds(pairs: Iterable[tuple[Path, Path]], hermes_root: Path, 
     """Binds for :func:`resolve_private_caches`; stores start empty. They go after every read-write grant.
 
     A missing host folder is created, or the worker could create it. ``cache`` must be a mount point, or a
-    worker renames it and makes a new ``cache/uv`` for the host; :func:`hermes_root_binds` did that already
-    for a read-only root.
+    worker renames it and makes a new ``cache/uv`` or ``cache/tool-stores`` for the host;
+    :func:`hermes_root_binds` did that already for a read-only root.
     """
     cache = hermes_root / "cache"
     binds = [] if root_readonly else ["--bind", str(cache), str(cache)]
@@ -1724,12 +1729,16 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     and ``kanban.sandbox_private_paths`` (whether or not the tenant is switched on yet); a file written to
     a private folder or one of the private caches must arrive in the tenant's copy (without ``tenant``: in
     the ``SELFTEST_TENANT`` store) and not in the host's folder. With ``card`` it gets that card's
-    ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those."""
+    ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those. On the host it
+    also looks for shared files in what a worker may write, the tenant's ``kanban.sandbox_workspaces``
+    folders and all of ``data`` included, but not in ``kanban/``: host cards of other tenants make venvs
+    there."""
     import tempfile
 
     from gateway.control_socket import resolve_client_socket_path
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _resolve_hermes_argv
+    from hermes_cli.kanban_sandbox_links import check_shared_files
     from hermes_constants import get_default_hermes_root
 
     out = stream or sys.stdout
@@ -1825,7 +1834,11 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     finally:
         if plan is not None:
             shutil.rmtree(plan.scratch_dir, ignore_errors=True)
-    results += [refusal, *private_rows]
+    shared_row = check_shared_files(
+        [*(root / d for d in ("data", "cache", "logs", "worker-outboxes")),
+         *(Path(p).expanduser() for p in [*listed, *own_ws])],
+        [shared, *(target for _, target in caches)])
+    results += [refusal, *private_rows, shared_row]
     failed = [r for r in results if not r["ok"]]
     if as_json:
         print(json.dumps({"ok": not failed, "checks": results}, indent=2), file=out)

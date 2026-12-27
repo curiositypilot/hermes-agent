@@ -1,5 +1,5 @@
-"""``~/.cache`` and Hermes's uv cache are each tenant's own copy in the sandbox, and uv's Pythons and tools
-are read-only: the host runs code from all three."""
+"""``~/.cache``, Hermes's uv cache and its tool stores are each tenant's own copy in the sandbox, and uv's
+Pythons and tools are read-only: the host runs code from all of them."""
 import io
 import json
 import marshal
@@ -131,6 +131,15 @@ def test_a_worker_cannot_reach_a_venv_file_through_its_hardlink_in_the_uv_cache(
 
 
 @needs_bwrap
+def test_a_worker_cannot_change_a_host_tool_store(host):
+    tool = _put(host.root / "cache/tool-stores/abc/python/bin/python3")
+    stores = tool.parents[3]
+    got = _work(host, ["read", tool], ["overwrite", tool], ["rename", stores, f"{stores}2"], ["write", tool])
+    assert "ok" not in got[1:3] and (got[0], got[3]) == ("FileNotFoundError", "ok")
+    assert tool.read_text() == "host" and not Path(f"{stores}2").exists()
+
+
+@needs_bwrap
 def test_renaming_a_folder_around_a_private_cache_fails(host):
     cache = host.root / "cache"
     _put(cache / "uv/f")
@@ -143,10 +152,10 @@ def test_renaming_a_folder_around_a_private_cache_fails(host):
 
 @needs_bwrap
 def test_a_tenant_keeps_its_caches_and_no_other_tenant_sees_them(host):
-    files = [host.home / ".cache/tool/f", host.root / "cache/uv/f"]
-    assert _work(host, *(["write", f] for f in files)) == ["ok", "ok"]
-    assert _work(host, *(["read", f] for f in files)) == ["worker", "worker"]
-    assert _work(host, *(["read", f] for f in files), tenant="other") == ["FileNotFoundError"] * 2
+    files = [host.home / ".cache/tool/f", host.root / "cache/uv/f", host.root / "cache/tool-stores/abc/bin/f"]
+    assert _work(host, *(["write", f] for f in files)) == ["ok"] * 3
+    assert _work(host, *(["read", f] for f in files)) == ["worker"] * 3
+    assert _work(host, *(["read", f] for f in files), tenant="other") == ["FileNotFoundError"] * 3
     assert not any(f.exists() for f in files)
     # The copies themselves are writable only at the place they are mounted.
     assert "ok" not in _work(host, ["write", _store(host) / ".cache/tool/f"], tenant="other")
@@ -155,10 +164,10 @@ def test_a_tenant_keeps_its_caches_and_no_other_tenant_sees_them(host):
 @needs_bwrap
 def test_a_missing_host_cache_does_not_let_the_worker_make_it(host):
     shutil.rmtree(host.home / ".cache")
-    assert not (host.root / "cache/uv").exists()
-    folders = [host.home / ".cache", host.root / "cache/uv"]
-    assert _work(host, *(["write", f / "planted"] for f in folders)) == ["ok", "ok"]
-    assert [list(f.iterdir()) for f in folders] == [[], []]
+    folders = [host.home / ".cache", host.root / "cache/uv", host.root / "cache/tool-stores"]
+    assert not any(f.exists() for f in folders)
+    assert _work(host, *(["write", f / "planted"] for f in folders)) == ["ok"] * 3
+    assert [list(f.iterdir()) for f in folders] == [[], [], []]
 
 
 # --- the arguments --------------------------------------------------------------------------
@@ -169,7 +178,8 @@ def test_the_caches_come_after_the_grants_and_nothing_makes_uv_data_writable(tmp
     plan = _build(host, rw_paths=["~/src"])
     plan.close()
     argv, binds = plan.bwrap_argv, _pairs(plan.bwrap_argv, "--bind")
-    pairs = [(_store(host) / ".cache", host.home / ".cache"), (_store(host) / "hermes-cache-uv", host.root / "cache/uv")]
+    pairs = [(_store(host) / ".cache", host.home / ".cache"), (_store(host) / "hermes-cache-uv", host.root / "cache/uv"),
+             (_store(host) / "hermes-cache-tool-stores", host.root / "cache/tool-stores")]
     for store, target in pairs:
         assert (str(store), str(target)) in binds and (str(target), str(target)) not in binds
         assert argv.index(str(host.home / "src")) < argv.index(str(store)) < argv.index("/dev/null")
@@ -187,8 +197,10 @@ def test_no_usable_tenant_name_fails_the_build(tmp_path, tenant):
     assert not _store(host).parent.exists()
 
 
-@pytest.mark.parametrize("link", [".hermes/cache/uv", ".local/share/hermes-sandbox/app/.cache",
-                                  ".local/share/hermes-sandbox/app/hermes-cache-uv"])
+@pytest.mark.parametrize("link", [".hermes/cache/uv", ".hermes/cache/tool-stores",
+                                  ".local/share/hermes-sandbox/app/.cache",
+                                  ".local/share/hermes-sandbox/app/hermes-cache-uv",
+                                  ".local/share/hermes-sandbox/app/hermes-cache-tool-stores"])
 def test_a_planted_link_is_refused(tmp_path, link):
     host = _fake_host(tmp_path)
     path = host.home / link
@@ -200,10 +212,11 @@ def test_a_planted_link_is_refused(tmp_path, link):
 
 @pytest.mark.parametrize("key", ["rw_paths", "private_paths"])
 @pytest.mark.parametrize("listed", ["~/.cache", "~/.cache/uv", "~/.local/share/uv", "~/.local/share/uv/tools",
-                                    "~/.local/share", "~/.hermes/cache/uv"])
+                                    "~/.local/share", "~/.hermes/cache/uv", "~/.hermes/cache/tool-stores",
+                                    "~/.hermes/cache/tool-stores/abc"])
 def test_a_folder_the_host_runs_code_from_cannot_be_listed(tmp_path, key, listed):
     host = _fake_host(tmp_path)
-    for folder in (".cache/uv", ".local/share/uv/tools", ".hermes/cache/uv"):
+    for folder in (".cache/uv", ".local/share/uv/tools", ".hermes/cache/uv", ".hermes/cache/tool-stores/abc"):
         (host.home / folder).mkdir(parents=True)
     with pytest.raises(kbs.SandboxUnavailable, match=f"sandbox_{key}"):
         _build(host, **{key: [listed]})
@@ -217,6 +230,16 @@ def test_a_folder_with_a_similar_name_can_be_listed(tmp_path, key, listed):
     plan = _build(host, **{key: [f"~/{listed}"]})
     plan.close()
     assert str(host.home / listed) in [target for _, target in _pairs(plan.bwrap_argv, "--bind")]
+
+
+def test_a_folder_named_like_the_tool_stores_can_be_listed(tmp_path):
+    """Only as a read-write folder: every private folder below the hermes root is refused."""
+    host = _fake_host(tmp_path)
+    folder = host.root / "cache/tool-stores-x"
+    folder.mkdir()
+    plan = _build(host, rw_paths=[str(folder)])
+    plan.close()
+    assert (str(folder), str(folder)) in _pairs(plan.bwrap_argv, "--bind")
 
 
 @needs_bwrap
@@ -236,8 +259,10 @@ def test_preflight_defers_a_card_without_a_usable_tenant_name(tmp_path, monkeypa
 @pytest.mark.parametrize("tenant", [None, "app"])
 @pytest.mark.parametrize("bound_to", ["copy", "host"])
 def test_selftest_fails_when_the_caches_are_the_hosts(host, monkeypatch, bound_to, tenant):
-    uv, caches = host.home / ".local/share/uv", [host.home / ".cache", host.root / "cache/uv"]
-    caches[1].mkdir()
+    uv, caches = host.home / ".local/share/uv", [host.home / ".cache", host.root / "cache/uv",
+                                                  host.root / "cache/tool-stores"]
+    for folder in caches[1:]:
+        folder.mkdir()
     monkeypatch.setattr(Path, "home", lambda: host.home)
     for key, value in host.env.items():
         monkeypatch.setenv(key, value)
