@@ -23,7 +23,9 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   card reads its parent's files there, and the host removes them (``cleanup_scratch_after_run``).
 - Other cards' attachments and intake folders (``data/intake``) are read-only too; the card's own are
   writable, and a new intake goes to ``data/intake-new`` (:mod:`hermes_cli.kanban_sandbox_records`).
-  ``kanban/logs`` and the rest of ``data`` stay writable across cards.
+  ``kanban/logs`` stays writable across cards.
+- The rest of ``data`` is read-only, because host jobs read their settings and unsent texts from it; only
+  ``DATA_RW_DIRS`` and ``DATA_RW_FILES``, which a worker's own plugins write, are writable (:func:`data_binds`).
 - Read-only whatever the workspace is: the files that decide what runs outside the sandbox
   (``CONTROL_PATHS`` of the root and of every profile, the live ``hermes-agent`` checkout, the git
   hooks and config; :func:`control_binds`).
@@ -154,8 +156,21 @@ CONTROL_FILES = ("config.yaml", "SOUL.md")
 CONTROL_DIRS = ("cron", "scripts", "hooks", "plugins", "bin")
 CONTROL_PATHS = (*CONTROL_FILES, *CONTROL_DIRS)
 # The writable part of a read-only hermes root, and of the assignee's profile folder.
-HERMES_RW_DIRS = ("data", "cache", "kanban", "logs", "worker-outboxes")
+HERMES_RW_DIRS = ("cache", "kanban", "logs", "worker-outboxes")
 PROFILE_RW_DIRS = ("data", "cache", "logs", "worker-outboxes")
+# The writable part of a read-only ``data``: what plugins and scripts inside the sandbox write.
+DATA_RW_DIRS = (
+    "postflight",  # plugins/postflight_gate: receipts
+    "policy_gate",  # plugins/policy_gate: audit.jsonl
+    "kanban_preflight",  # scripts/kanban_preflight.py: stamps/; plugins/kanban_create_gate: gate.jsonl
+    "context_ledger",  # plugins/context_ledger: one file per day
+)
+DATA_RW_FILES = (
+    "ask_contract_gate.jsonl",  # plugins/ask_contract_gate: audit rows
+    "memory-system/recalled.jsonl",  # plugins/memory/hindsight/recall_log.py: ids of recalled memories
+)
+# Host state in ``data`` the self-test checks by name, besides ``data`` itself.
+READONLY_DATA_PROBE_DIRS = ("model-routing", "quota", "kanban-orchestrator")
 # Locks and leases a worker's own `hermes` takes in the installs it runs from; the code stays read-only.
 INSTALL_RW_GLOBS = ("*/.install.lock", "*/pm-runtime/.prepare.lock", "*/environments/*/.leases",
                     "*/pm-runtime/generations/*/.leases")
@@ -699,6 +714,31 @@ def scratch_workspace_binds(hermes_root: Path) -> list[str]:
         _plain_folder(named)
         binds += ["--bind", str(board), str(board), "--ro-bind", str(named), str(named)]
     return [*binds, "--ro-bind", str(workspaces), str(workspaces)]
+
+
+def data_binds(hermes_root: Path) -> list[str]:
+    """``data`` read-only, then ``DATA_RW_DIRS`` and ``DATA_RW_FILES`` back. Used by ``record_binds``.
+
+    A missing entry is created here, because a worker cannot create it. A link in place of ``data``, an entry
+    or its parent is refused: a worker may have planted it while ``data`` was still writable. A file bind
+    lasts until the host replaces that file by rename; these are only appended to.
+    """
+    data = hermes_root / "data"
+    folders, files = [data / d for d in DATA_RW_DIRS], [data / f for f in DATA_RW_FILES]
+    for folder in (data, *folders, *(f.parent for f in files)):
+        _plain_folder(folder)
+    for file in files:
+        if file.is_symlink() or (file.exists() and not file.is_file()):
+            raise SandboxUnavailable(f"{file} is not a regular file")
+        if not file.exists():
+            try:
+                file.touch(mode=0o600)
+            except OSError as exc:
+                raise SandboxUnavailable(f"{file} cannot be created: {exc}") from exc
+    binds = ["--ro-bind", str(data), str(data)]
+    for path in (*folders, *files):
+        binds += ["--bind", str(path), str(path)]
+    return binds
 
 
 def control_binds(hermes_root: Path, *, root_readonly: bool = False) -> list[str]:
@@ -1306,6 +1346,21 @@ def _probe_rw_paths(paths: Iterable[str], run_key: str) -> list[dict]:
     return out
 
 
+def _probe_data_paths(folders: Iterable[str], files: Iterable[str], run_key: str) -> list[dict]:
+    """The plugins' folders in ``data`` take a file, their logs open for append. Adds no row to a log."""
+    out = [{**row, "check": f"data folder {path} writable"}
+           for path in folders for row in _probe_rw_paths([path], run_key)]
+    for path in files:
+        try:
+            with open(path, "ab"):
+                pass
+            ok, detail = True, "opened for append"
+        except OSError as exc:
+            ok, detail = False, type(exc).__name__
+        out.append({"check": f"data file {path} writable", "ok": ok, "detail": detail})
+    return out
+
+
 def _probe_private_paths(paths: Iterable[str], name: str) -> list[dict]:
     """Inside the sandbox: leave a file in each private folder for :func:`_check_private_paths`."""
     out = []
@@ -1525,6 +1580,7 @@ def _probe(spec: dict) -> list[dict]:
         check("private /var/tmp is empty and writable", False, str(exc))
     results += _probe_control_paths(spec["control_paths"], spec["run_key"])
     results += _probe_rw_paths(spec["rw_paths"], spec["run_key"])
+    results += _probe_data_paths(spec["data_dirs"], spec["data_files"], spec["run_key"])
     results += _probe_card_folders(spec["card_folders"])
     results += _probe_private_paths(spec["private_paths"], spec["private_probe"])
     results += _probe_ssh_keys(spec["ssh_dir"], spec["ssh_keys"])
@@ -1654,7 +1710,10 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
             "private_paths": [os.path.expanduser(p) for p in private], "private_probe": private_probe,
             "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
+                                               root / "data", *(root / "data" / d for d in READONLY_DATA_PROBE_DIRS),
                                                *control_paths(root)) if p.exists()],
+            "data_dirs": [str(root / "data" / d) for d in DATA_RW_DIRS],
+            "data_files": [str(root / "data" / f) for f in DATA_RW_FILES],
             "board_moved": board_moved(root),
             "hidden_repo": str(root) if (root / ".git").exists() else None,
             "visible_repo": str(root / "hermes-agent") if (root / "hermes-agent" / ".git").exists() else None,

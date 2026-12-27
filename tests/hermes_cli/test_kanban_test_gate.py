@@ -324,7 +324,8 @@ def test_bare_pytest_without_launcher_does_not_run_interpreter(tmp_path, monkeyp
         "exit 1\n",
     )
     monkeypatch.setenv("PATH", str(bin_dir))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("pm.uv_launcher", lambda name: None)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     from hermes_cli import kanban_test_gate
@@ -337,6 +338,22 @@ def test_bare_pytest_without_launcher_does_not_run_interpreter(tmp_path, monkeyp
     assert "uv" in receipt["tail"] and "launcher" in receipt["tail"]
     assert "No module named pytest" not in receipt["tail"]
     assert not py_marker.exists()
+
+
+@pytest.mark.platforms("linux")
+def test_bare_pytest_uses_the_managed_uv_when_the_user_has_none(tmp_path, monkeypatch):
+    # PM's uv is on no ambient PATH; looking only there refused a machine that had one.
+    argv_out = tmp_path / "argv"
+    managed = _argv_recorder(tmp_path / "store" / "uv", argv_out)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("pm.uv_launcher", lambda name: managed)
+    from hermes_cli import kanban_test_gate
+
+    receipt = kanban_test_gate.run_test_contract("test:python3 -m pytest tests -q", str(tmp_path))
+    assert receipt["ok"] is True, receipt["tail"]
+    assert receipt["command"].startswith(f"{managed} run ")
+    assert argv_out.read_text().splitlines()[-4:] == ["-m", "pytest", "tests", "-q"]
 
 
 def test_non_pytest_python_is_not_rewritten(tmp_path):
