@@ -19,7 +19,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -59,13 +58,21 @@ def _workspace_venv_python(root: Path) -> Optional[str]:
 
 
 def _resolve_uv() -> Optional[str]:
-    found = shutil.which("uv")
+    """The user's uv (PATH, then ``~/.local/bin``), else the one PM installed.
+
+    PM's uv is on no ambient PATH, so without the last step a machine whose only
+    uv is the managed one is refused as having no launcher.
+    """
+    from hermes_platform.resolver import locate_command
+    from hermes_platform.resolver.known_dirs import user_local_bin
+
+    found = locate_command("uv", known_dirs=user_local_bin()).command
     if found:
-        return str(Path(found).resolve())
-    local = Path.home() / ".local" / "bin" / "uv"
-    if local.is_file() and os.access(local, os.X_OK):
-        return str(local)
-    return None
+        return str(Path(found[0]).resolve())
+    import pm
+
+    managed = pm.uv_launcher("uv")
+    return str(managed) if managed else None
 
 
 def _rewrite_bare_pytest(command: str, workspace: Path) -> tuple[str, Optional[str]]:

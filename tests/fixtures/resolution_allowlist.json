@@ -229,6 +229,12 @@
     "reason": "asks the OS's own systemctl (user manager) for run scopes; absent systemctl means no scopes to reap (same as update_restart_recovery._systemctl_scopes)"
   },
   {
+    "path": "hermes_cli/kanban_db_schedule.py",
+    "symbol": "unit_states",
+    "kind": "bare_which",
+    "reason": "asks the OS's own systemctl (user manager) for unit states, never Hermes-managed; absent systemctl reads as no state, so a unit park is refused (same as kanban_db_run_scopes._active_run_scope_units)"
+  },
+  {
     "path": "hermes_cli/kanban_sandbox.py",
     "symbol": "_worker_terminal_uv",
     "kind": "bare_which",
