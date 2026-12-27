@@ -12,8 +12,9 @@ code has two failure modes:
   keep resolving it across reboots.
 
 The fix per call site is one of ``find_node_executable()``,
-``iter_hermes_node_dirs()``, ``resolve_uv()``, or ``ensure_uv()``. This test is
-the ratchet that stops a new bare lookup from being added back.
+``iter_hermes_node_dirs()``, ``pm.uv_launcher("uv")`` (lookup), or
+``pm.ensure("uv")`` (may install). This test is the ratchet that stops a new
+bare lookup from being added back.
 
 Reading source is normally banned (see AGENTS.md). It is the right tool here and
 only here: the property under test is "no call site anywhere in the tree spells
@@ -336,7 +337,7 @@ def test_no_unreviewed_bare_managed_runtime_lookups():
         "arbitrary process's PATH, so this resolves a system copy — or nothing "
         "— on an install that has a managed one.\n"
         "Use instead:\n"
-        "  uv       -> managed_uv.resolve_uv() (lookup) or ensure_uv() (may install)\n"
+        "  uv       -> pm.uv_launcher('uv') (lookup) or pm.ensure('uv') (may install)\n"
         "  node/npm -> hermes_constants.find_node_executable()\n"
         "  PATH env -> hermes_constants.iter_hermes_node_dirs()\n"
         "If PATH really is the right question, add the site to _ALLOWED with a "
