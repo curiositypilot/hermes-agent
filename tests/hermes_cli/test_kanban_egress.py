@@ -307,7 +307,7 @@ def test_real_sandbox_is_logged_and_cannot_see_the_log(sandbox_base_dir, server)
     code = CLIENT + f"ask(True); print(os.listdir({str(log_dir)!r}))"
     plan = kbs.build_sandbox([sys.executable, "-c", code, f"127.0.0.1:{server}"], worker_env=host.env,
                              workspace=host.ws, run_key="t_1-r7", hermes_root=host.root, home=host.home,
-                             bwrap=shutil.which("bwrap"), egress=LABELS)
+                             bwrap=shutil.which("bwrap"), egress=LABELS, tenant="app")
     with contextlib.closing(plan):
         done = subprocess.run(plan.argv, env=plan.outer_env, pass_fds=plan.pass_fds, capture_output=True, text=True,
                               timeout=60, start_new_session=True, check=False)

@@ -30,7 +30,8 @@ def _host(tmp_path, make=_fake_host):
 def _build(host, names, command=("true",), **kw):
     return kbs.build_sandbox(list(command), worker_env=host.env, workspace=host.ws, run_key="t_ssh-r1",
                              hermes_root=host.root, home=host.home, assignee_home=host.root / "profiles" / "mine",
-                             bwrap=shutil.which("bwrap") or "/usr/bin/bwrap", **({"ssh_keys": names} | kw))
+                             bwrap=shutil.which("bwrap") or "/usr/bin/bwrap", tenant="app",
+                             **({"ssh_keys": names} | kw))
 
 
 def _argv(host, names):

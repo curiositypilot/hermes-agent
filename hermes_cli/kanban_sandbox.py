@@ -11,9 +11,12 @@ default. A card with a skill in ``kanban.sandbox_exempt_skills`` runs unsandboxe
 Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decision card t_60716020):
 
 - ``/`` read-only, ``~/.hermes`` included; read-write for ``HERMES_RW_DIRS`` and the install locks
-  in it (:func:`hermes_root_binds`), ``~/.cache``, ``~/.local/share/uv``, the task workspace, for a
-  git worktree the repo's common git dir, and the tenant's own folders from
-  ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths` refuses one that touches a mask).
+  in it (:func:`hermes_root_binds`), the task workspace, for a git worktree the repo's common git
+  dir, and the tenant's own folders from ``kanban.sandbox_rw_paths`` (:func:`resolve_rw_paths`
+  refuses one that touches a mask).
+- ``~/.cache`` and ``~/.hermes/cache/uv`` are writable but always the tenant's own persistent copies
+  (:func:`resolve_private_caches`): the host imports bytecode from the first, and uv hardlinks the
+  files of both into host venvs. ``~/.local/share/uv`` (Pythons and tools the host runs) is read-only.
 - A tool folder that holds code the host runs too (``~/.gradle``) goes in ``kanban.sandbox_private_paths``
   instead: at that path the worker gets its tenant's own persistent copy (:func:`resolve_private_paths`).
 - The workspace comes from the card, which workers can write, so it must sit in Hermes' own workspace
@@ -145,10 +148,13 @@ MASKED_HERMES_FILES = (
 )
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
-RW_HOME_DIRS = (".cache", ".local/share/uv")
+# uv's Pythons and tools, home-relative. The host runs them, so no bind makes them writable.
+UV_DATA_DIR = ".local/share/uv"
 # Home-relative: <tenant>/<folder> below it is what a kanban.sandbox_private_paths folder really is in the
 # sandbox. No worker may get a folder around or in it, only the one mounted over its target.
 PRIVATE_STORE_DIR = ".local/share/hermes-sandbox"
+# The store of a self-test without --tenant.
+SELFTEST_TENANT = "_selftest"
 
 # What the host runs, or reads to decide what runs outside the sandbox: read-only for a worker, in
 # the hermes root and in every profile.
@@ -355,13 +361,17 @@ def env_key_allowed(key: str) -> bool:
     return key in _ENV_ALLOW_EXACT or key.startswith(_ENV_ALLOW_PREFIXES)
 
 
-def sandbox_env(worker_env: Mapping[str, str], scratch_dir: str | Path) -> dict[str, str]:
-    """The env the sandboxed worker sees: the allow-listed subset plus the per-run scratch."""
+def sandbox_env(worker_env: Mapping[str, str], scratch_dir: str | Path, home: str | Path) -> dict[str, str]:
+    """The env the sandboxed worker sees: the allow-listed subset plus the per-run scratch.
+
+    ``UV_TOOL_DIR`` moves to the private ``~/.cache``: ``uvx`` writes a temp file in its tool folder,
+    and the default one is read-only (``UV_DATA_DIR``)."""
     env = {k: v for k, v in worker_env.items() if env_key_allowed(k) and v is not None}
     scratch = str(scratch_dir)
     for key in ("TMPDIR", "TMP", "TEMP", SCRATCH_ENV):
         env[key] = scratch
     env[SANDBOX_ENV] = SANDBOX_BWRAP
+    env["UV_TOOL_DIR"] = str(Path(home) / ".cache" / "uv-tools")
     return env
 
 
@@ -407,7 +417,7 @@ class SandboxPlan:
     scratch_dir: Path
     bwrap_argv: list[str] = field(default_factory=list)
     warning: str = ""
-    private_paths: list[tuple[Path, Path]] = field(default_factory=list)  # (store, target), see resolve_private_paths
+    private_paths: list[tuple[Path, Path]] = field(default_factory=list)  # (store, target), the caches included
 
     def close(self) -> None:
         """Close the fds in this process once the child holds them."""
@@ -789,14 +799,16 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
 
     Raises :class:`SandboxUnavailable` for a path that is not absolute (or ``~/``), is not a folder,
     contains the home folder, or is, contains or sits inside a masked path, a control path
-    (:func:`control_paths`) or ``PRIVATE_STORE_DIR``. Symlinks are resolved first, and masks count even while absent, so neither can smuggle a mask into a grant. A folder
-    that does not exist is skipped with a warning (the self-test fails on it).
+    (:func:`control_paths`), ``PRIVATE_STORE_DIR``, a private cache or ``UV_DATA_DIR``. Symlinks
+    are resolved first, and masks count even while absent, so neither can smuggle a mask into a grant.
+    A folder that does not exist is skipped with a warning (the self-test fails on it).
     """
     dirs, files = _mask_candidates(hermes_root, home, runtime_dir=runtime_dir, assignee_home=assignee_home)
     masked = [_resolved(m) for m in (*dirs, *files, hermes_root / "cache" / "scratch", hermes_root / ".env",
                                      *([assignee_home / ".env"] if assignee_home else []))]
     control = [_resolved(c) for c in (hermes_root / "profiles", *control_paths(hermes_root))]
     real_home, stores = _resolved(home), _private_store_root(home)
+    host_code = [_resolved(p) for p in (*_private_cache_targets(hermes_root, home), home / UV_DATA_DIR)]
     out: list[Path] = []
     for item in listed:
         path = home / item[2:] if item.startswith("~/") else home if item == "~" else Path(item)
@@ -813,6 +825,9 @@ def resolve_rw_paths(listed: Iterable[str], *, hermes_root: Path, home: Path,
             raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps the control path {hit}")
         if real.is_relative_to(stores) or stores.is_relative_to(real):
             raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps {stores}, the tenants' private copies")
+        hit = next((c for c in host_code if real.is_relative_to(c) or c.is_relative_to(real)), None)
+        if hit is not None:
+            raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps {hit}, which holds code the host runs")
         if not real.exists():
             logger.warning("kanban.%s: %s does not exist, skipped", key, real)
         elif not real.is_dir():
@@ -826,6 +841,46 @@ def _private_store_root(home: Path) -> Path:
     """``PRIVATE_STORE_DIR`` with links followed above it only: one at the folder itself is refused."""
     root = home / PRIVATE_STORE_DIR
     return _resolved(root.parent) / root.name
+
+
+def _tenant_store(tenant: Optional[str], home: Path, what: str) -> Path:
+    """The folder of ``tenant``'s private copies; raises when the name cannot be a folder name."""
+    name = (tenant or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
+        raise SandboxUnavailable(f"{what}: tenant {name!r} cannot be a folder name")
+    return _private_store_root(home) / name
+
+
+def _check_store(store: Path, stores: Path, what: str) -> None:
+    """Raise when a part of ``store`` is a link or a file: a link could lead back to a folder the host uses."""
+    for part in (store, *store.parents):
+        if part.is_relative_to(stores) and (part.is_symlink() or (part.exists() and not part.is_dir())):
+            raise SandboxUnavailable(f"{what}: {part} is not a plain folder")
+
+
+def _private_cache_targets(hermes_root: Path, home: Path) -> tuple[Path, Path]:
+    """The two folders every sandboxed tenant gets as its own copy, without a config key."""
+    return home / ".cache", hermes_root / "cache" / "uv"
+
+
+def resolve_private_caches(*, tenant: Optional[str], hermes_root: Path, home: Path) -> list[tuple[Path, Path]]:
+    """``(store, target)`` for ``~/.cache`` and Hermes's own uv cache, as :func:`resolve_private_paths`
+    returns them. Raises :class:`SandboxUnavailable` for a missing or refused tenant name: there is no
+    fallback to the host's folders. Creates nothing.
+
+    A link at ``cache`` or ``cache/uv`` is refused, because a worker can write around them; ``~`` is
+    read-only, so a link at ``~/.cache`` is the host's own and is followed.
+    """
+    what = "kanban.sandbox private cache"
+    base = _tenant_store(tenant, home, what)
+    home_cache, uv_cache = _private_cache_targets(hermes_root, home)
+    for folder in (uv_cache.parent, uv_cache):
+        if folder.is_symlink():
+            raise SandboxUnavailable(f"{what}: {folder} is a symlink")
+    pairs = [(base / ".cache", _resolved(home_cache)), (base / "hermes-cache-uv", uv_cache)]
+    for store, _target in pairs:
+        _check_store(store, base.parent, what)
+    return pairs
 
 
 def resolve_private_paths(listed: Iterable[str], *, tenant: Optional[str], hermes_root: Path, home: Path,
@@ -842,11 +897,7 @@ def resolve_private_paths(listed: Iterable[str], *, tenant: Optional[str], herme
     key, listed = "sandbox_private_paths", list(listed)
     if not listed:
         return []
-    name = (tenant or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
-        raise SandboxUnavailable(f"kanban.{key}: tenant {name!r} cannot be a folder name")
-    real_home, stores = _resolved(home), _private_store_root(home)
-    writable = [_resolved(p) for p in (hermes_root, *(home / d for d in RW_HOME_DIRS))]
+    base, real_home, real_root = _tenant_store(tenant, home, f"kanban.{key}"), _resolved(home), _resolved(hermes_root)
     taken = list(granted)
     out: list[tuple[Path, Path]] = []
     for item in listed:
@@ -855,29 +906,53 @@ def resolve_private_paths(listed: Iterable[str], *, tenant: Optional[str], herme
             if not target.is_relative_to(real_home):
                 raise SandboxUnavailable(f"kanban.{key}: {item!r} is outside the home folder")
             hit = next((t for t in taken if target.is_relative_to(t) or t.is_relative_to(target)), None)
-            hit = hit or next((w for w in writable if w in target.parents), None)
+            hit = hit or (real_root if real_root in target.parents else None)
             if hit is not None:
                 raise SandboxUnavailable(f"kanban.{key}: {item!r} overlaps {hit}, which the worker gets otherwise")
-            store = stores / name / target.relative_to(real_home)
-            for part in (store, *store.parents):
-                if part.is_relative_to(stores) and (part.is_symlink() or (part.exists() and not part.is_dir())):
-                    raise SandboxUnavailable(f"kanban.{key}: {part} is not a plain folder")
+            store = base / target.relative_to(real_home)
+            _check_store(store, base.parent, f"kanban.{key}")
             taken.append(target)
             out.append((store, target))
     return out
+
+
+def _make_store(store: Path) -> bool:
+    """Create a missing store, private to the user; whether it was missing."""
+    if store.exists():
+        return False
+    try:
+        for part in (*reversed(store.parents), store):
+            if not part.exists():
+                part.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise SandboxUnavailable(f"private folder {store} cannot be created: {exc}") from exc
+    return True
+
+
+def _private_cache_binds(pairs: Iterable[tuple[Path, Path]], hermes_root: Path, *, root_readonly: bool) -> list[str]:
+    """Binds for :func:`resolve_private_caches`; stores start empty. They go after every read-write grant.
+
+    A missing host folder is created, or the worker could create it. ``cache`` must be a mount point, or a
+    worker renames it and makes a new ``cache/uv`` for the host; :func:`hermes_root_binds` did that already
+    for a read-only root.
+    """
+    cache = hermes_root / "cache"
+    binds = [] if root_readonly else ["--bind", str(cache), str(cache)]
+    for store, target in pairs:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SandboxUnavailable(f"cache folder {target} cannot be created: {exc}") from exc
+        _make_store(store)
+        binds += ["--bind", str(store), str(target)]
+    return binds
 
 
 def _private_binds(pairs: Iterable[tuple[Path, Path]]) -> tuple[list[str], str]:
     """``(binds, warning)`` for :func:`resolve_private_paths`; a missing store is created empty."""
     binds, warning = [], ""
     for store, target in pairs:
-        if not store.exists():
-            try:
-                for part in (*reversed(store.parents), store):
-                    if not part.exists():
-                        part.mkdir(mode=0o700, exist_ok=True)
-            except OSError as exc:
-                raise SandboxUnavailable(f"private folder {store} cannot be created: {exc}") from exc
+        if _make_store(store):
             warning += f"[kanban sandbox] warning: {store} was missing; it starts empty, not as a copy of {target}\n"
         binds += ["--bind", str(store), str(target)]
     return binds, warning
@@ -982,7 +1057,8 @@ def build_sandbox(
     (:func:`hermes_cli.kanban_sandbox_records.own_records`); every other card's are read-only.
 
     ``private_paths`` (:func:`tenant_private_paths`) are shown as ``tenant``'s own copies; a refused one
-    raises :class:`SandboxUnavailable` (:func:`resolve_private_paths`).
+    raises :class:`SandboxUnavailable` (:func:`resolve_private_paths`), and so does a missing ``tenant``,
+    because the caches are always private (:func:`resolve_private_caches`).
     """
     from hermes_cli.kanban_sandbox_records import record_binds
 
@@ -1005,6 +1081,7 @@ def build_sandbox(
     allowed_workspace_root(ws, hermes_root=hermes_root, listed=ws_listed)
     private = resolve_private_paths(private_paths, tenant=tenant, hermes_root=hermes_root, home=home,
                                     runtime_dir=runtime_dir, assignee_home=own_home, granted=ws_listed)
+    caches = resolve_private_caches(tenant=tenant, hermes_root=hermes_root, home=home)
     granted_keys = resolve_ssh_keys(ssh_keys, home)
 
     shared_scratch = hermes_root / "cache" / "scratch"
@@ -1022,21 +1099,20 @@ def build_sandbox(
     a += _private_var_tmp_binds(scratch, home)
     # Read-write grants first: a later mask must win over any grant that contains it.
     root_readonly = board_moved(hermes_root)
-    rw = [home / d for d in RW_HOME_DIRS]
     if root_readonly:
         a += hermes_root_binds(hermes_root, own_home)
     else:
         a += ["--bind", str(hermes_root), str(hermes_root)]
     a += scratch_workspace_binds(hermes_root)
     a += record_binds(hermes_root, own_records)
-    rw += tenant_rw
     seen: set[str] = set()
-    for p in rw:
+    for p in tenant_rw:
         if p.is_dir() and str(p) not in seen:
             seen.add(str(p))
             a += ["--bind", str(p), str(p)]
     private_binds, private_warning = _private_binds(private)
     a += private_binds
+    a += _private_cache_binds(caches, hermes_root, root_readonly=root_readonly)
     a += control_binds(hermes_root, root_readonly=root_readonly)
     ws_at, has_ws = len(a), ws.is_dir()  # the workspace binds go here; built below, where a failure closes their fds
 
@@ -1077,7 +1153,7 @@ def build_sandbox(
         raise
 
     a.append("--clearenv")
-    inner_env = sandbox_env(worker_env, scratch)
+    inner_env = sandbox_env(worker_env, scratch, home)
     worker_vars = {**inner_env, **proxy_env}
     for key in sorted(worker_vars):
         a += ["--setenv", key, worker_vars[key]]
@@ -1091,7 +1167,7 @@ def build_sandbox(
         if worker_env.get(key):
             outer[key] = worker_env[key]
     return SandboxPlan(argv=argv, outer_env=outer, pass_fds=tuple(fds), scratch_dir=scratch,
-                       bwrap_argv=bwrap_argv, private_paths=private,
+                       bwrap_argv=bwrap_argv, private_paths=[*private, *caches],
                        warning=warning + ws_warning + private_warning + ("" if root_readonly else _UNMOVED_BOARD_WARNING))
 
 
@@ -1214,7 +1290,8 @@ def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
 
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
     sandbox applies to the task and ``bwrap`` is missing or too old, a listed folder or SSH key is refused,
-    the card's intake is still being filed, or ``kanban.egress.mode`` is ``enforce`` (not implemented),
+    the tenant has no usable name for its private caches, the card's intake is still being filed, or
+    ``kanban.egress.mode`` is ``enforce`` (not implemented),
     raise :class:`SandboxUnavailable` here,
     so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
     budget) instead of the gateway losing the attempt. A skill exemption returns the exempt note
@@ -1239,6 +1316,7 @@ def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
     resolve_private_paths(tenant_private_paths(cfg, task.tenant), tenant=task.tenant, hermes_root=root,
                           home=Path.home(), runtime_dir=os.environ.get("XDG_RUNTIME_DIR"),
                           granted=_listed_folders(cfg, task.tenant, root))
+    resolve_private_caches(tenant=task.tenant, hermes_root=root, home=Path.home())
     resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
     adopt_drops(root)
     own_records(root, task.id, board)
@@ -1625,12 +1703,13 @@ def _probe(spec: dict) -> list[dict]:
     return results
 
 
-def _probe_refused_workspace(home: Path, hermes_root: Path, rw_paths: Sequence[str], workspaces: Sequence[str]) -> dict:
+def _probe_refused_workspace(home: Path, hermes_root: Path, rw_paths: Sequence[str], workspaces: Sequence[str],
+                             tenant: str) -> dict:
     """Host side: the builder refuses a card whose workspace is the home folder."""
     check = "workspace outside the allowed folders refused"
     try:
         build_sandbox(["true"], worker_env={}, workspace=home, run_key=f"selftest-{os.getpid()}", home=home,
-                      hermes_root=hermes_root, rw_paths=rw_paths, workspaces=workspaces).close()
+                      hermes_root=hermes_root, rw_paths=rw_paths, workspaces=workspaces, tenant=tenant).close()
     except WorkspaceRefused as exc:
         return {"check": check, "ok": True, "detail": str(exc)}
     return {"check": check, "ok": False, "detail": f"{home} was accepted as a workspace"}
@@ -1643,7 +1722,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     probe inside it, print the checks, return 0 only when every check passes. With ``tenant`` the
     sandbox also gets, and the probe also writes to, that tenant's ``kanban.sandbox_rw_paths``
     and ``kanban.sandbox_private_paths`` (whether or not the tenant is switched on yet); a file written to
-    a private folder must arrive in the tenant's copy and not in the host's folder. With ``card`` it gets that card's
+    a private folder or one of the private caches must arrive in the tenant's copy (without ``tenant``: in
+    the ``SELFTEST_TENANT`` store) and not in the host's folder. With ``card`` it gets that card's
     ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those."""
     import tempfile
 
@@ -1689,8 +1769,9 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
                              hermes_root=root, home=home, assignee_home=root, allow_control_socket=control,
                              rw_paths=listed, workspaces=own_ws, ssh_keys=ssh_keys,
                              own_records=[Path(own) for _, own, _ in card_folders[1:]],
-                             private_paths=private, tenant=tenant)
-        refusal = _probe_refused_workspace(home, root, listed, own_ws)
+                             private_paths=private, tenant=tenant or SELFTEST_TENANT)
+        refusal = _probe_refused_workspace(home, root, listed, own_ws, tenant or SELFTEST_TENANT)
+        caches = resolve_private_caches(tenant=tenant or SELFTEST_TENANT, hermes_root=root, home=home)
         spec_holder.update({
             "hidden_files": [str(f) for f in mask_files if not f.is_socket()],
             "sockets": [str(f) for f in mask_files if f.is_socket()],
@@ -1700,7 +1781,7 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "ssh_dir": str(ssh_dir), "ssh_keys": ssh_keys,
             "shared_scratch": str(shared), "shared_scratch_entries": shared_entries,
             "forbidden_env": sorted(k for k in worker_env if not env_key_allowed(k)
-                                    and k not in ("TMPDIR", "TMP", "TEMP", "HERMES_SCRATCH_DIR",
+                                    and k not in ("TMPDIR", "TMP", "TEMP", "HERMES_SCRATCH_DIR", "UV_TOOL_DIR",
                                                   "PWD", "OLDPWD", "SHLVL", "_")),
             "env_files": [str(root / ".env")] if (root / ".env").is_file() else [],
             "tier1": sorted(TIER1_ENV_KEYS), "scratch": str(plan.scratch_dir), "home": str(home),
@@ -1708,10 +1789,11 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
             "hermes_argv": hermes_argv, "kanban_db": worker_env["HERMES_KANBAN_DB"],
             "control_socket": str(control) if control is not None else None,
             "rw_paths": [os.path.expanduser(p) for p in listed], "run_key": run_key,
-            "private_paths": [os.path.expanduser(p) for p in private], "private_probe": private_probe,
+            "private_paths": [*(os.path.expanduser(p) for p in private), *(str(target) for _, target in caches)],
+            "private_probe": private_probe,
             "control_paths": [str(p) for p in (root, *(root / d for d in READONLY_PROBE_DIRS), root / "profiles",
                                                root / "data", *(root / "data" / d for d in READONLY_DATA_PROBE_DIRS),
-                                               *control_paths(root)) if p.exists()],
+                                               home / UV_DATA_DIR, *control_paths(root)) if p.exists()],
             "data_dirs": [str(root / "data" / d) for d in DATA_RW_DIRS],
             "data_files": [str(root / "data" / f) for f in DATA_RW_FILES],
             "board_moved": board_moved(root),
