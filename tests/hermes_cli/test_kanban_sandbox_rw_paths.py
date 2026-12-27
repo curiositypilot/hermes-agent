@@ -19,7 +19,7 @@ sandbox_base_dir = base.bwrap_host_dir  # the shared fixture: a base dir outside
 def _build(host, listed, command=("true",), run_key="t_rw-r1"):
     return kbs.build_sandbox(list(command), worker_env=host.env, workspace=host.ws, run_key=run_key,
                              hermes_root=host.root, home=host.home, assignee_home=host.root / "profiles" / "mine",
-                             bwrap=shutil.which("bwrap") or "/usr/bin/bwrap", rw_paths=listed)
+                             bwrap=shutil.which("bwrap") or "/usr/bin/bwrap", rw_paths=listed, tenant="app")
 
 
 def _argv(host, listed):

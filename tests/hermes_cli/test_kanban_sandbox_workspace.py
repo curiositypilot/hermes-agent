@@ -26,7 +26,7 @@ root, conn = seal.root, seal.conn       # and a temporary board with tenant `box
 def _build(host, workspace, listed=(), command=("true",), **kw):
     return kbs.build_sandbox(list(command), worker_env=host.env, workspace=workspace, run_key="t_ws-r1",
                              hermes_root=host.root, home=host.home, assignee_home=host.root / "profiles" / "mine",
-                             workspaces=[str(p) for p in listed], **kw)
+                             workspaces=[str(p) for p in listed], tenant="app", **kw)
 
 
 def _work(host, workspace, steps, listed=(), before_start=None, worker=_WORKER):

@@ -50,7 +50,7 @@ def host(sandbox_base_dir):
 def _build(host, **kw):
     kw = {"workspace": host.ws, "assignee_home": host.root / "profiles" / "mine", **kw}
     return kbs.build_sandbox([sys.executable, "-c", _WORKER], worker_env=host.env, run_key="t_ro-r1",
-                             hermes_root=host.root, home=host.home, **kw)
+                             hermes_root=host.root, home=host.home, tenant="app", **kw)
 
 
 @needs_bwrap
@@ -148,7 +148,8 @@ def test_a_planted_symlink_is_not_granted(tmp_path, planted):
     link.symlink_to(host.home)
     with pytest.raises(kbs.SandboxUnavailable, match="is a symlink"):
         kbs.build_sandbox(["true"], worker_env=host.env, workspace=host.ws, run_key="r", hermes_root=host.root,
-                          home=host.home, assignee_home=host.root / "profiles" / "mine", bwrap="/usr/bin/bwrap")
+                          home=host.home, assignee_home=host.root / "profiles" / "mine", bwrap="/usr/bin/bwrap",
+                          tenant="app")
 
 
 @needs_bwrap

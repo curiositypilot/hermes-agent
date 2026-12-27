@@ -137,7 +137,7 @@ def spawn(tmp_path, monkeypatch):
     real_build = kbs.build_sandbox
 
     def build(command, **kw):
-        kw.update(hermes_root=host.root, home=host.home)
+        kw.update(hermes_root=host.root, home=host.home, tenant='app')
         kw.setdefault('bwrap', state.bwrap)
         return real_build(command, **kw)
 
@@ -260,7 +260,7 @@ def test_unbuildable_sandbox_fails_the_admission_closed(spawn, breakage, monkeyp
 def test_only_the_owner_control_socket_is_unmasked(tmp_path):
     host = _fake_host(tmp_path)
     plan = kbs.build_sandbox(WORKER_ARGV, worker_env=host.env, workspace=host.ws, run_key='t_7-r11',
-                             hermes_root=host.root, home=host.home, bwrap='/usr/bin/bwrap',
+                             hermes_root=host.root, home=host.home, tenant='app', bwrap='/usr/bin/bwrap',
                              allow_control_socket=host.root / 'gateway.sock')
     try:
         devnull = [dst for src, dst in _pairs(plan.argv, '--ro-bind') if src == '/dev/null']
@@ -282,7 +282,7 @@ def test_pointer_fallback_binds_the_socket_dir_after_the_masks(tmp_path):
     sock = _listen(gw_dir / 'control.sock')
     try:
         plan = kbs.build_sandbox(WORKER_ARGV, worker_env=host.env, workspace=host.ws, run_key='r',
-                                 hermes_root=host.root, home=host.home, bwrap='/usr/bin/bwrap',
+                                 hermes_root=host.root, home=host.home, tenant='app', bwrap='/usr/bin/bwrap',
                                  allow_control_socket=gw_dir / 'control.sock')
         try:
             argv = plan.argv
@@ -387,7 +387,7 @@ _PROBE = textwrap.dedent('''
 def test_built_plan_reaches_only_its_owner_socket_and_relays_frames(host_dir):
     host = _fake_host(host_dir)
     plan = kbs.build_sandbox([sys.executable, '-c', _PROBE, str(host.root)], worker_env=host.env,
-                             workspace=host.ws, run_key='t_7-r11', hermes_root=host.root, home=host.home,
+                             workspace=host.ws, run_key='t_7-r11', hermes_root=host.root, home=host.home, tenant='app',
                              assignee_home=host.root, allow_control_socket=host.root / 'gateway.sock')
     try:
         proc = subprocess.run(plan.argv, input=json.dumps({'type': 'hello', 'pid': 2}) + '\n', capture_output=True,
@@ -437,7 +437,7 @@ def test_owner_close_reaps_a_sandboxed_worker_and_its_tool_children(host_dir):
     from gateway.session_managed_worker import WORKER_POPEN, ManagedWorker
     host = _fake_host(host_dir, env_file=False)
     plan = kbs.build_sandbox([sys.executable, '-c', _TOOL_CHILD], worker_env=host.env, workspace=host.ws,
-                             run_key='t_8-r1', hermes_root=host.root, home=host.home)
+                             run_key='t_8-r1', hermes_root=host.root, home=host.home, tenant='app')
     process = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                env=plan.outer_env, pass_fds=plan.pass_fds, **WORKER_POPEN)
     plan.close()
@@ -489,7 +489,7 @@ def test_sandboxed_worker_and_its_tool_children_die_with_the_owner(host_dir):
     host = _fake_host(host_dir, env_file=False)
     env = dict(host.env, PYTHONPATH=str(ROOT))
     plan = kbs.build_sandbox([sys.executable, '-c', _ORPHANED], worker_env=env, workspace=host.ws,
-                             run_key='t_9-r1', hermes_root=host.root, home=host.home)
+                             run_key='t_9-r1', hermes_root=host.root, home=host.home, tenant='app')
     spec = {'argv': plan.argv, 'env': plan.outer_env, 'fds': plan.pass_fds}
     owner = subprocess.Popen([sys.executable, '-c', _OWNER, json.dumps(spec)],
                              cwd=ROOT, env={**os.environ, 'PYTHONPATH': str(ROOT)}, pass_fds=plan.pass_fds,

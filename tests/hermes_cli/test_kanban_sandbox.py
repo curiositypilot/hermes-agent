@@ -101,7 +101,7 @@ def test_env_allow_list_drops_secrets_and_keeps_worker_vars():
         "TELEGRAM_BOT_TOKEN": "s", "HERMES_SOME_API_KEY": "s", "DBUS_SESSION_BUS_ADDRESS": "unix:x",
         "TMPDIR": "/shared/scratch", "HERMES_SCRATCH_DIR": "/shared/scratch",
     }
-    env = kbs.sandbox_env(worker_env, "/run/scratch")
+    env = kbs.sandbox_env(worker_env, "/run/scratch", "/h")
     for kept in ("PATH", "HOME", "LANG", "LC_ALL", "HERMES_HOME", "HERMES_KANBAN_TASK", "TERMINAL_CWD", "PYTHONPATH"):
         assert env[kept] == worker_env[kept]
     for dropped in ("HERMES_GATEWAY_TOKEN", "HERMES_DASHBOARD_BASIC_AUTH_SECRET", "BINANCE_SECRET",
@@ -252,7 +252,7 @@ def test_build_sandbox_argv_shape(tmp_path):
     host = _fake_host(tmp_path)
     plan = kbs.build_sandbox(["hermes", "chat"], worker_env=host.env, workspace=host.ws, run_key="t_1-r5",
                              hermes_root=host.root, home=host.home, assignee_home=host.root / "profiles" / "mine",
-                             bwrap="/usr/bin/bwrap", python="/py")
+                             tenant="app", bwrap="/usr/bin/bwrap", python="/py")
     try:
         argv = plan.argv
         assert argv[:3] == ["/py", "-P", str(Path(kbs.__file__).resolve())]
@@ -310,12 +310,12 @@ def var_tmp_host_dir(tmp_path):
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_build_sandbox_binds_private_var_tmp(var_tmp_host_dir):
+def test_build_sandbox_binds_private_var_tmp(var_tmp_host_dir, monkeypatch):
     """Regression for intake t_f485baf2: ``/var/tmp`` (the test runner's scratch root) stayed
     read-only under ``--ro-bind / /``; it is now a private per-run dir from the run's scratch."""
     host = _fake_host(var_tmp_host_dir)
     plan = kbs.build_sandbox(["true"], worker_env=host.env, workspace=host.ws, run_key="t_4-r1",
-                             hermes_root=host.root, home=host.home, bwrap="/usr/bin/bwrap", python="/py")
+                             hermes_root=host.root, home=host.home, tenant="app", bwrap="/usr/bin/bwrap", python="/py")
     try:
         argv = plan.bwrap_argv
         private = plan.scratch_dir / ".var-tmp"
@@ -330,8 +330,9 @@ def test_build_sandbox_binds_private_var_tmp(var_tmp_host_dir):
         plan.close()
 
     elsewhere = Path("/nonexistent-sandbox-home")  # tmp_path itself sits under /var/tmp in run_tests.sh
+    monkeypatch.setattr(kbs, "_private_cache_binds", lambda *a, **kw: [])  # it would create folders in that home
     plan = kbs.build_sandbox(["true"], worker_env=host.env, workspace=host.ws, run_key="t_4-r2",
-                             hermes_root=host.root, home=elsewhere, bwrap="/usr/bin/bwrap", python="/py")
+                             hermes_root=host.root, home=elsewhere, tenant="app", bwrap="/usr/bin/bwrap", python="/py")
     try:
         assert (str(elsewhere), str(elsewhere)) not in _pairs(plan.bwrap_argv, "--ro-bind")
     finally:
@@ -343,7 +344,7 @@ def test_build_sandbox_fails_closed_without_bwrap(tmp_path, monkeypatch):
     monkeypatch.setattr(kbs.shutil, "which", lambda _name: None)
     with pytest.raises(kbs.SandboxUnavailable):
         kbs.build_sandbox(["true"], worker_env=host.env, workspace=host.ws, run_key="r",
-                          hermes_root=host.root, home=host.home)
+                          hermes_root=host.root, home=host.home, tenant="app")
 
 
 @needs_bwrap
@@ -422,7 +423,7 @@ def test_built_sandbox_hides_what_it_claims(bwrap_host_dir):
         " 'tmpdir': os.environ.get('TMPDIR'), 'secret': os.environ.get('BINANCE_SECRET')}))\n"
     )
     plan = kbs.build_sandbox([sys.executable, "-c", script], worker_env=host.env, workspace=host.ws,
-                             run_key="t_2-r1", hermes_root=host.root, home=host.home,
+                             run_key="t_2-r1", hermes_root=host.root, home=host.home, tenant="app",
                              assignee_home=host.root / "profiles" / "mine")
     try:
         proc = subprocess.run(plan.argv, capture_output=True, text=True, timeout=60, env=plan.outer_env,
@@ -463,7 +464,7 @@ def test_runner_scratch_root_works_in_sandbox(bwrap_host_dir):
         "print(tempfile.mkdtemp(prefix='r-', dir=r._runner_scratch_root()))\n"
     )
     plan = kbs.build_sandbox([sys.executable, "-c", script], worker_env=host.env, workspace=host.ws,
-                             run_key="t_5-r1", hermes_root=host.root, home=host.home)
+                             run_key="t_5-r1", hermes_root=host.root, home=host.home, tenant="app")
     try:
         proc = subprocess.run(plan.argv, capture_output=True, text=True, timeout=60, env=plan.outer_env,
                               pass_fds=plan.pass_fds, check=False)
@@ -484,7 +485,7 @@ def test_forwarder_relays_sigterm_to_the_worker(bwrap_host_dir):
         "time.sleep(30)\n"
     )
     plan = kbs.build_sandbox([sys.executable, "-c", script], worker_env=host.env, workspace=host.ws,
-                             run_key="t_3-r1", hermes_root=host.root, home=host.home)
+                             run_key="t_3-r1", hermes_root=host.root, home=host.home, tenant="app")
     try:
         proc = subprocess.Popen(plan.argv, stdout=subprocess.PIPE, text=True, env=plan.outer_env,
                                 pass_fds=plan.pass_fds, start_new_session=True)

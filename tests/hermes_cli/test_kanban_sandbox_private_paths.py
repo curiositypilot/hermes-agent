@@ -199,9 +199,8 @@ def test_a_missing_copy_is_created_private_with_a_warning_once(tmp_path):
 
 def test_no_listed_or_a_missing_folder_leaves_the_arguments_unchanged(tmp_path):
     host = _fake_host(tmp_path)
-    plain = _argv(_build(host, [], tenant=None))
-    assert _argv(_build(host, [])) == plain == _argv(_build(host, ["~/gone"]))
-    assert not _store(host).exists()
+    assert _argv(_build(host, [])) == _argv(_build(host, ["~/gone"]))
+    assert not (_store(host) / "gone").exists()
 
 
 # --- wiring ---------------------------------------------------------------------------------
@@ -255,4 +254,4 @@ def test_selftest_fails_when_the_worker_writes_the_hosts_folder(sandbox_base_dir
     assert rows[f"private folder {gradle} writable"]
     assert rows[f"private folder {gradle} is not the host's"] is (bound_to == "copy")
     assert _tree(gradle) == {"wrapper/gradle": "host"}
-    assert not any(_tree(d) for d in [_store(host)] if d.exists())
+    assert not any(_tree(d) for d in [_store(host) / ".gradle"] if d.exists())
