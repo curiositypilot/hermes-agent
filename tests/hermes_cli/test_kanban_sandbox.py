@@ -112,7 +112,7 @@ def test_env_allow_list_drops_secrets_and_keeps_worker_vars():
 
 
 def test_gradle_daemon_registry_goes_to_the_run_scratch():
-    env = kbs.sandbox_env({"PATH": "/usr/bin", "GRADLE_OPTS": "-Dhttp.proxyPassword=x"}, "/run/scratch")
+    env = kbs.sandbox_env({"PATH": "/usr/bin", "GRADLE_OPTS": "-Dhttp.proxyPassword=x"}, "/run/scratch", "/home/u")
     assert env["GRADLE_OPTS"] == "-Dorg.gradle.daemon.registry.base=/run/scratch/gradle-daemon"
 
 
@@ -471,9 +471,9 @@ def test_gradle_daemon_registry_is_hidden_from_other_sandboxes(bwrap_host_dir, v
             "try: print(open(sys.stdin.readline().strip()).read())\n"
             "except OSError as e: print(type(e).__name__)\n")
 
-    def start(script, run_key):
+    def start(script, run_key, tenant):
         plan = kbs.build_sandbox([sys.executable, "-c", script], worker_env=host.env, workspace=host.ws,
-                                 run_key=run_key, hermes_root=host.root, home=host.home)
+                                 run_key=run_key, hermes_root=host.root, home=host.home, tenant=tenant)
         try:
             proc = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                     env=plan.outer_env, pass_fds=plan.pass_fds)
@@ -484,11 +484,11 @@ def test_gradle_daemon_registry_is_hidden_from_other_sandboxes(bwrap_host_dir, v
     procs = []
     try:
         if not victim_first:
-            procs.append(start(read, "t_other-r1"))
-        victim, base = start(write, "t_victim-r1")
+            procs.append(start(read, "t_other-r1", "other"))
+        victim, base = start(write, "t_victim-r1", "victim")
         procs.append((victim, base))
         if victim_first:
-            procs.append(start(read, "t_other-r1"))
+            procs.append(start(read, "t_other-r1", "other"))
         other, ready = next(p for p in procs if p[0] is not victim)
         registry = Path(base) / "registry.bin"
         assert ready == "up" and registry.read_text() == "TOKEN"  # on the host it is really there
