@@ -1445,6 +1445,7 @@ def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
         (parent_id, child_id),
     )
+    kanban_host_seal.record_waits(conn, child_id)
 
 
 def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
@@ -1724,6 +1725,7 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         )
         removed = cur.rowcount > 0
         if removed:
+            kanban_host_seal.drop_wait(conn, parent_id, child_id)
             _append_event(conn, child_id, "unlinked", {"parent": parent_id, "child": child_id})
     if removed:
         # Re-gate the child now (as complete_task/unblock_task do) instead of
@@ -2825,7 +2827,6 @@ def complete_task(
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
-        kanban_host_seal.clear_hold(conn, task_id)
         if isinstance(metadata, dict):
             _stage_completion_artifacts(conn, task_id, metadata, now)
         run_id = _end_run(
@@ -2849,6 +2850,8 @@ def complete_task(
             _completed_event_payload(result, event_summary, verified_cards, metadata),
             run_id=run_id,
         )
+        # Last: a refusal above (a missing artifact) rolls back the rows, not this file.
+        kanban_host_seal.record_finished(conn, task_id)
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -3696,6 +3699,7 @@ def invalidate_descendants_for_parent_reopen(
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
             )
+            kanban_host_seal.clear_hold(conn, row["id"], kind=kanban_host_seal.FINISHED)
             entry = {
                 "id": row["id"], "prior_status": previous_status,
                 "new_status": "todo", "resume_status": resume_status,
@@ -3721,6 +3725,8 @@ def invalidate_descendants_for_parent_reopen(
                 f"(will resume via '{resume_status}').", now,
             )
             invalidated.append(entry)
+        for row in rows:  # their parents are open again
+            kanban_host_seal.record_waits(conn, row["id"])
     if not caller_owns_txn:
         # Standalone: committed above, audit trail durable, safe to kill now.
         # Composed calls leave this to the caller post-commit.
@@ -3821,6 +3827,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
+        kanban_host_seal.record_finished(conn, task_id, archived=True)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
@@ -3835,6 +3842,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
 
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
+    for child in _linked_ids(conn, "child_id", "parent_id", task_id):
+        kanban_host_seal.drop_wait(conn, task_id, child)
+    kanban_host_seal.forget(conn, task_id)
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))

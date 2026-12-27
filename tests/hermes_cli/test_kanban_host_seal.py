@@ -114,19 +114,22 @@ def test_sql_from_a_real_sandbox_starts_nothing_on_the_host(host, monkeypatch):
     with kbc.connect_closing() as conn:
         boxed, blocked = _create(conn, tenant="boxed"), _create(conn)
         assert kb.block_task(conn, blocked, reason="wait", kind="needs_input")
-        free = _create(conn)
+        free, child = _create(conn), _create(conn, parents=[blocked])
     seals = host.root / khs.APPROVALS_DIR
     seal = seals / "default" / f"{blocked}.json"
     hold, free_hold = (seals / "default" / "holds" / f"{t}.json" for t in (blocked, free))
-    assert seal.exists() and hold.exists()
+    wait, free_wait = (seals / "default" / "waits" / f"{t}.json" for t in (child, free))
+    assert seal.exists() and hold.exists() and wait.exists()
     (sql, *closed), = control._in_sandbox(host, [
         ["run", sys.executable, "-c", _SQL_WORKER, str(host.root / "kanban.db"), boxed, blocked],
         ["write", str(seal)], ["write", str(seals / "default" / "t_new.json")],
         ["rename", str(seal), str(seals / "default" / "t_new.json")], ["rename", str(seals), f"{seals}2"],
         ["run", "rm", "-f", str(seal)], ["write", str(hold)], ["run", "rm", "-f", str(hold)],
-        ["rename", str(hold), str(free_hold)], ["write", str(free_hold)]])
+        ["rename", str(hold), str(free_hold)], ["write", str(free_hold)],
+        ["write", str(wait)], ["run", "rm", "-f", str(wait)], ["write", str(free_wait)]])
     assert sql == "ok"  # the board itself stays writable
     assert "ok" not in closed and seal.exists() and hold.exists() and not free_hold.exists()
+    assert wait.exists() and not free_wait.exists()
     with kbc.connect_closing() as conn:
         assert {kb.get_task(conn, t).tenant for t in ("t_new", boxed, blocked)} == {"open"}
         assert kb.complete_task(conn, free, summary="not part of the attack")
@@ -484,6 +487,191 @@ def test_seal_existing_records_missing_holds_and_overwrites_none(conn):
     assert [khs.read_hold(conn, t)["reason"] for t in (kept, missing)] == [QUESTION, QUESTION]
 
 
+# --- the parents: a waiting card starts only after the host finished them ------------------
+
+def _decision(conn):
+    return _create(conn, tenant="boxed", assignee=None, initial_status="blocked")
+
+
+def _waiting(conn, make_parent=_blocked):
+    """``(parent, child)``, the child waiting for the parent."""
+    parent = make_parent(conn)
+    child = _create(conn, parents=[parent])
+    assert _tick(conn) == []
+    return parent, child
+
+
+def _repoint_link(conn, parent, child):
+    other = _create(conn, title="other")
+    assert kb.complete_task(conn, other, summary="done")
+    _sql(conn, "UPDATE task_links SET parent_id = ? WHERE child_id = ?", other, child)
+
+
+_FORGED_PARENTS = {
+    "done": lambda conn, parent, child: _set(conn, parent, status="done"),
+    "archived": lambda conn, parent, child: _set(conn, parent, status="archived"),
+    "row-deleted": lambda conn, parent, child: _sql(conn, "DELETE FROM tasks WHERE id = ?", parent),
+    "link-deleted": lambda conn, parent, child: _sql(conn, "DELETE FROM task_links WHERE child_id = ?", child),
+    "link-repointed": _repoint_link,
+    "moved-then-done": lambda conn, parent, child: _set(conn, parent, tenant="boxed", status="done"),
+}
+
+
+@pytest.mark.parametrize("make_parent, forge", [
+    *((_blocked, name) for name in _FORGED_PARENTS), (_decision, "done"), (_scheduled, "done")])
+def test_a_parent_only_sql_finished_does_not_release_its_child(conn, make_parent, forge):
+    parent, child = _waiting(conn, make_parent)
+    _FORGED_PARENTS[forge](conn, parent, child)
+    _assert_status_held(conn, child, f"the host did not finish its parent: {parent}")
+
+
+def test_every_link_the_host_makes_is_recorded(conn):
+    first, second = _blocked(conn), _blocked(conn)
+    child = _create(conn, parents=[first])
+    kb.link_tasks(conn, second, child)
+    assert khs.read_waits(conn, child) == [first, second]
+    root = _create(conn, triage=True)
+    parts = decompose_triage_task(conn, root, root_assignee="default", children=[
+        {"title": "a", "assignee": "default"}, {"title": "b", "assignee": "default", "parents": [0]}])
+    assert sorted(khs.read_waits(conn, root)) == sorted(parts)
+    assert khs.read_waits(conn, parts[1]) == [parts[0]]
+
+
+def test_an_answer_to_the_cards_own_question_accepts_no_forged_parent(conn):
+    parent = _blocked(conn)
+    child = _create(conn, parents=[parent], initial_status="blocked")
+    _set(conn, parent, status="done")
+    assert kb.unblock_task(conn, child)
+    _assert_status_held(conn, child, parent)
+
+
+def test_a_release_of_a_forged_parent_still_waits_for_the_open_one(conn):
+    forged, child = _waiting(conn)
+    still_open = _blocked(conn)
+    kb.link_tasks(conn, still_open, child)
+    _sql(conn, "DELETE FROM task_links WHERE child_id = ?", child)
+    _assert_status_held(conn, child, f"{forged}, {still_open}")
+    _sql(conn, "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", still_open, child)
+    assert kb.unblock_task(conn, child)
+    assert _tick(conn) == [] and khs.read_waits(conn, child) == [still_open]
+    _set(conn, still_open, status="done")
+    _assert_status_held(conn, child, f"its parent: {still_open}")
+
+
+def test_an_unreadable_wait_record_holds(conn):
+    parent, child = _waiting(conn)
+    khs._waits_path(conn, child).write_text("{", encoding="utf-8")
+    assert kb.unblock_task(conn, parent) and kb.complete_task(conn, parent, summary="done")
+    _assert_status_held(conn, child, "unreadable")
+    assert kb.unblock_task(conn, child) and _tick(conn) == [child]
+
+
+def test_a_child_waits_again_for_a_reopened_parent(conn):
+    parent = _create(conn)
+    assert kb.complete_task(conn, parent, summary="done")
+    child = _create(conn, parents=[parent])  # linked to a finished parent: nothing to wait for
+    grandchild = _create(conn, parents=[child])
+    assert _drag("ready")(conn, parent) and kb.block_task(conn, parent, reason=QUESTION, kind="needs_input")
+    _set(conn, parent, status="done")
+    _assert_status_held(conn, child, parent)
+    assert khs.read_waits(conn, grandchild) == [child]
+
+
+def test_warn_names_the_parent_and_starts_the_card(root, conn):
+    _config(root, mode="warn")
+    parent, child = _waiting(conn)
+    _set(conn, parent, status="done")
+    assert _tick(conn) == [child]
+    assert [e["reason"] for e in _events(conn, child, "host_seal_missing")] == [
+        f"the host did not finish its parent: {parent}"]
+
+
+# --- a finished card runs again only after a reopen by the host ----------------------------
+
+def _backdate(conn, tid):
+    _set(conn, tid, status="ready", completed_at=1)
+    _sql(conn, "UPDATE task_runs SET started_at = 1, ended_at = 1 WHERE task_id = ?", tid)
+    _sql(conn, "UPDATE task_events SET created_at = 1 WHERE task_id = ?", tid)
+
+
+@pytest.mark.parametrize("finish, reopen", [
+    (lambda conn, tid: kb.complete_task(conn, tid, summary="done"), _backdate),
+    (lambda conn, tid: kb.complete_task(conn, tid, summary="done"), lambda conn, tid: _set(conn, tid, status="review")),
+    (kb.archive_task, lambda conn, tid: _set(conn, tid, status="ready")),
+], ids=["done-backdated", "done-review", "archived"])
+def test_sql_does_not_restart_a_finished_card(conn, finish, reopen):
+    tid = _create(conn)
+    assert finish(conn, tid)
+    reopen(conn, tid)
+    _assert_status_held(conn, tid, "it was finished")
+
+
+def _refused_completion(conn, tid, tmp_path):
+    with pytest.raises(kb.ArtifactPreservationError):
+        kb.complete_task(conn, tid, summary="done", metadata={"artifacts": [str(tmp_path / "missing.txt")]},
+                         expected_run_id=kb.get_task(conn, tid).current_run_id)
+
+
+def test_a_refused_completion_does_not_release_the_child(conn, tmp_path):
+    parent = _create(conn)
+    child = _create(conn, parents=[parent])
+    _refused_completion(conn, parent, tmp_path)
+    _set(conn, parent, status="done")
+    assert child not in _tick(conn)
+    assert khs.read_hold(conn, parent) is None
+
+
+def test_a_card_starts_again_after_a_refused_completion(conn, tmp_path):
+    tid = _create(conn)
+    assert _tick(conn) == [tid]
+    _refused_completion(conn, tid, tmp_path)
+    assert kb.reclaim_task(conn, tid, reason="died")
+    assert _tick(conn) == [tid]
+
+
+def test_a_card_goes_to_review_after_a_refused_completion(conn, tmp_path):
+    tid = _create(conn)
+    assert _tick(conn) == [tid]
+    _refused_completion(conn, tid, tmp_path)
+    assert kb.request_review(conn, tid, summary="done", expected_run_id=kb.get_task(conn, tid).current_run_id)
+    assert khs.start_refusal(conn, kb.get_task(conn, tid)) is None
+
+
+def test_a_deleted_card_inserted_again_is_held(conn):
+    _parent, tid = _waiting(conn)
+    row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+    assert kb.delete_task(conn, tid)
+    assert khs.read_waits(conn, tid) == [] and khs.read_hold(conn, tid) is None
+    row["status"] = "ready"
+    _sql(conn, f"INSERT INTO tasks ({','.join(row)}) VALUES ({','.join('?' * len(row))})", *row.values())
+    _assert_held(conn, tid)
+
+
+def test_seal_existing_records_waits_and_finished_cards_once(root, conn):
+    parent, child = _waiting(conn)
+    done, archived, refused = _create(conn), _create(conn), _blocked(conn)
+    assert kb.complete_task(conn, done, summary="done") and kb.archive_task(conn, archived)
+    unsealed = _forge(conn, "t_old", "done")
+    folder = root / khs.APPROVALS_DIR / "default"
+    for path in (*(folder / "waits").iterdir(), khs._hold_path(conn, done), khs._hold_path(conn, archived)):
+        path.unlink()
+    _set(conn, refused, status="done")  # not finished by the host: its own hold says so
+
+    def files():
+        return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*.json")}
+
+    before = files()
+    khs.seal_existing(conn, dry_run=True)
+    assert files() == before
+    khs.seal_existing(conn, dry_run=False)
+    assert khs.read_waits(conn, child) == [parent]
+    assert [khs.read_hold(conn, t)["kind"] for t in (done, archived, refused)] == ["finished", "finished", "blocked"]
+    assert khs.read_hold(conn, unsealed) is None
+    after = files()
+    khs.seal_existing(conn, dry_run=False)
+    assert files() == after
+
+
 # --- must start ----------------------------------------------------------------------------
 
 def _drag(status):
@@ -511,13 +699,70 @@ def test_a_release_by_the_host_starts_the_card(conn, park, release):
     assert _tick(conn) == [tid]
 
 
-def test_an_activated_swarm_root_keeps_no_hold(conn):
+def _finish_by_host(conn, parent, child):
+    return kb.unblock_task(conn, parent) and kb.complete_task(conn, parent, summary="done")
+
+
+def _hold_then_unblock(conn, parent, child):
+    _set(conn, parent, status="done")
+    _assert_status_held(conn, child, parent)
+    return kb.unblock_task(conn, child)
+
+
+_PARENT_RELEASES = {
+    "finished": _finish_by_host, "archived": lambda conn, parent, child: kb.archive_task(conn, parent),
+    "unlinked": lambda conn, parent, child: kb.unlink_tasks(conn, parent, child),
+    "deleted": lambda conn, parent, child: kb.delete_task(conn, parent),
+    "host-unblocks-the-child": _hold_then_unblock}
+
+
+@pytest.mark.parametrize("release", list(_PARENT_RELEASES))
+def test_a_child_starts_once_the_host_released_its_parent(conn, release):
+    parent, child = _waiting(conn)
+    assert _PARENT_RELEASES[release](conn, parent, child)
+    assert _tick(conn) == [child]
+
+
+def test_a_child_of_a_card_and_a_decision_starts_after_both(conn):
+    card, decision = _create(conn), _decision(conn)
+    child = _create(conn, parents=[card, decision])
+    assert kb.complete_task(conn, card, summary="done") and _tick(conn) == []
+    assert kb.complete_task(conn, decision, summary="yes") and _tick(conn) == [child]
+
+
+def test_a_finished_child_runs_again_after_the_host_reopened_its_parent(conn):
+    parent = _create(conn)
+    child = _create(conn, parents=[parent])
+    for tid in (parent, child):
+        assert kb.complete_task(conn, tid, summary="done")
+    assert _drag("ready")(conn, parent)
+    assert kb.get_task(conn, child).status == "todo"
+    assert kb.complete_task(conn, parent, summary="again")
+    assert _tick(conn) == [child]
+
+
+def test_a_sandboxed_parent_finished_in_the_sandbox_releases_its_child(conn, monkeypatch):
+    parent = _create(conn, tenant="boxed")
+    child = _create(conn, parents=[parent])
+    with monkeypatch.context() as sandboxed:
+        sandboxed.setenv("HERMES_SANDBOX", "bwrap")
+        assert kb.complete_task(conn, parent, summary="done")
+    assert _tick(conn) == [child]
+
+
+def test_a_sandboxed_card_the_host_finished_can_be_reopened(conn):
+    tid = _create(conn, tenant="boxed")
+    assert _completed_then_reopened(conn, tid)
+    assert _tick(conn) == [tid]
+
+
+def test_an_activated_swarm_root_counts_as_finished(conn):
     from hermes_cli.kanban_swarm import SwarmWorkerSpec, create_swarm
 
     created = create_swarm(conn, goal="g", workers=[SwarmWorkerSpec(profile="default", title="w", body="b")],
                            verifier_assignee="default", synthesizer_assignee="default", tenant="open")
     assert kb.get_task(conn, created.root_id).status == "done"
-    assert khs.read_hold(conn, created.root_id) is None
+    assert khs.read_hold(conn, created.root_id)["kind"] == khs.FINISHED
     assert _tick(conn) == list(created.worker_ids)
 
 
