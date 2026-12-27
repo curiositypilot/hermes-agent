@@ -38,7 +38,8 @@ def _list_boards(kb: Any) -> list:
     """Enumerate live boards; fall back to the default board when listing fails."""
     try:
         return kb.list_boards(include_archived=False)
-    except Exception:
+    except Exception as exc:  # health: allow BLE001 -- runs every tick: error text only, a traceback would flood the log
+        logger.warning("kanban: could not list the boards (%s); using only the default board", exc)
         return [kb.read_board_metadata(kb.DEFAULT_BOARD)]
 
 

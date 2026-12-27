@@ -706,6 +706,46 @@ async def test_one_broken_board_does_not_stop_the_others_but_keeps_the_entry(rig
 
 
 @pytest.mark.asyncio
+async def test_a_failed_board_listing_keeps_the_entry_until_every_board_is_visited(rig, routed, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    kb.init_db()
+    kb.create_board("second")
+    text = origin_text("- done: Card A — a")
+    conn = kbc.connect(board="second")
+    try:
+        kinds = cover(conn, text)
+        rig.result = refusal()
+        await rig.wake(text)
+        with monkeypatch.context() as broken:
+            broken.setattr(kb, "list_boards", MagicMock(side_effect=OSError("too many open files")))
+            await rig.tick()
+        assert kinds() == ["origin_woken"] and rig.sent == []
+        routed.assert_not_called()
+        entry = await rig.entry()
+        assert entry["parts"] == ["- done: Card A — a"] and entry["refused"] and entry["inflight"] is None
+        assert entry["next_try"] == rig.clock.now + kwh.RETRY_SECONDS
+
+        rig.clock.now += kwh.RETRY_SECONDS
+        await rig.tick()
+        assert kinds() == ["origin_unheard"] and rig.sent == []
+    finally:
+        conn.close()
+    routed.assert_called_once()
+    assert await rig.entry() is None
+
+
+def test_board_listing_fallback_is_logged(monkeypatch, caplog):
+    from gateway.kanban_watchers_common import _board_slugs
+    from hermes_cli import kanban_db as kb
+    monkeypatch.setattr(kb, "list_boards", MagicMock(side_effect=OSError("too many open files")))
+    with caplog.at_level("WARNING", logger="gateway.run"):
+        assert _board_slugs(kb) == [kb.DEFAULT_BOARD]
+    assert "too many open files" in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first_refused, second_refused", [(False, True), (True, True), (True, False)])
 async def test_an_answered_retry_clears_only_its_own_refusal(rig, first_refused, second_refused):
     key, source = build_session_key(source_for()), source_for()
