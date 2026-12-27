@@ -111,7 +111,7 @@ def unshare(root: Path, skip: Iterable[Path] = ()) -> int:
 
 
 def check_shared_files(roots: Iterable[Path], skip: Iterable[Path]) -> dict:
-    """The self-test row over the folders a worker may write; a missing folder has nothing to share."""
+    """The self-test row over ``roots``; a missing folder has nothing to share."""
     skip = list(skip)
     found = {root: paths for root in roots
              if root.is_dir() and (paths := [p for links in shared_files(root, skip).values() for p in links])}
@@ -121,7 +121,7 @@ def check_shared_files(roots: Iterable[Path], skip: Iterable[Path]) -> dict:
     skips = [arg for s in skip for arg in ("--skip", str(s))]
     fix = shlex.join([sys.executable, "-P", os.path.abspath(__file__), "--fix", *skips, *map(str, found)])
     return {"check": "shared files", "ok": False,
-            "detail": f"{len(paths)} files a worker may write are also files elsewhere on the host: "
+            "detail": f"{len(paths)} files in folders that workers use are also files elsewhere on the host: "
                       f"{', '.join(paths[:3])}{', ...' if len(paths) > 3 else ''}; with no card running: {fix}"}
 
 

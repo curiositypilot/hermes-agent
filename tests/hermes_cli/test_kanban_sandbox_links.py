@@ -173,7 +173,8 @@ def test_what_the_host_runs_after_a_worker_edits_its_venv_and_a_tool_store(sandb
 
 
 @needs_bwrap
-def test_selftest_fails_on_a_shared_file_until_it_has_its_own_copy(sandbox_base_dir, monkeypatch):
+@pytest.mark.parametrize("setting", ["sandbox_rw_paths", "sandbox_workspaces"])
+def test_selftest_fails_on_a_shared_file_until_it_has_its_own_copy(sandbox_base_dir, monkeypatch, setting):
     host = _bwrap_fake_host(sandbox_base_dir)
     project, outside = host.home / "src/proj", _put(host.home / "app/f")
     shared = _link(outside, project / ".venv/f")
@@ -183,7 +184,7 @@ def test_selftest_fails_on_a_shared_file_until_it_has_its_own_copy(sandbox_base_
     monkeypatch.setattr(Path, "home", lambda: host.home)
     for key, value in host.env.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(kbs, "_kanban_config", lambda: {"sandbox_rw_paths": {"app": [str(project)]}})
+    monkeypatch.setattr(kbs, "_kanban_config", lambda: {setting: {"app": ["~/src/proj"]}})
 
     def row():
         out = io.StringIO()

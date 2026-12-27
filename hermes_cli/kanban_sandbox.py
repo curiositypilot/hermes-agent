@@ -938,8 +938,8 @@ def _private_cache_binds(pairs: Iterable[tuple[Path, Path]], hermes_root: Path, 
     """Binds for :func:`resolve_private_caches`; stores start empty. They go after every read-write grant.
 
     A missing host folder is created, or the worker could create it. ``cache`` must be a mount point, or a
-    worker renames it and makes a new ``cache/uv`` or ``cache/tool-stores`` for the host; :func:`hermes_root_binds` did that already
-    for a read-only root.
+    worker renames it and makes a new ``cache/uv`` or ``cache/tool-stores`` for the host;
+    :func:`hermes_root_binds` did that already for a read-only root.
     """
     cache = hermes_root / "cache"
     binds = [] if root_readonly else ["--bind", str(cache), str(cache)]
@@ -1730,8 +1730,9 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
     a private folder or one of the private caches must arrive in the tenant's copy (without ``tenant``: in
     the ``SELFTEST_TENANT`` store) and not in the host's folder. With ``card`` it gets that card's
     ``kanban.sandbox_ssh_keys``, and the probe checks that ``~/.ssh`` holds exactly those. On the host it
-    also looks for shared files in what the worker may write, except ``kanban/``: host cards of other
-    tenants make venvs there."""
+    also looks for shared files in what a worker may write, the tenant's ``kanban.sandbox_workspaces``
+    folders and all of ``data`` included, but not in ``kanban/``: host cards of other tenants make venvs
+    there."""
     import tempfile
 
     from gateway.control_socket import resolve_client_socket_path
@@ -1834,7 +1835,8 @@ def run_selftest(*, hermes_root: Optional[Path] = None, as_json: bool = False,
         if plan is not None:
             shutil.rmtree(plan.scratch_dir, ignore_errors=True)
     shared_row = check_shared_files(
-        [*(root / d for d in ("data", "cache", "logs", "worker-outboxes")), *(Path(p).expanduser() for p in listed)],
+        [*(root / d for d in ("data", "cache", "logs", "worker-outboxes")),
+         *(Path(p).expanduser() for p in [*listed, *own_ws])],
         [shared, *(target for _, target in caches)])
     results += [refusal, *private_rows, shared_row]
     failed = [r for r in results if not r["ok"]]
