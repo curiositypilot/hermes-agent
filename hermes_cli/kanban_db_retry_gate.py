@@ -121,6 +121,7 @@ def gate_claim(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
     """Run inside the claim txn. Returns the extra payload for the ``claimed``
     event, or None after parking the card ``blocked`` for a retry without change."""
     from hermes_cli.kanban_db import _append_event
+    from hermes_cli.kanban_host_seal import record_hold
 
     current = input_fingerprint(conn, task_id)
     extra = {"input_fingerprint": current}
@@ -150,6 +151,7 @@ def gate_claim(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
         **info, "reason": RETRY_WITHOUT_CHANGE, "kind": "needs_input", "gate": "retry",
         "remedy": "change the body, model, assignee or parents, or comment what changed and why, then unblock",
     })
+    record_hold(conn, task_id, "blocked", {"reason": RETRY_WITHOUT_CHANGE})
     return None
 
 
@@ -196,3 +198,41 @@ def previous_block_answered_by(conn: sqlite3.Connection, task_id: str) -> Option
         (task_id, last_block),
     ).fetchone()
     return "parent_completed" if parent_done else None
+
+
+def route_block(
+    kind: Optional[str], reason: Optional[str], source_status: str, *,
+    prev_kind: Optional[str], prev_recurrences: int, implementation_complete: bool = False,
+) -> tuple[str, str, str, tuple, dict]:
+    """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
+
+    ``dependency`` never enters the human ``blocked`` bucket: it waits in
+    ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
+    as something to "unblock". Callers that pass ``dependency`` with no
+    incomplete parent are re-kinded to ``needs_input`` before this runs
+    (see :func:`block_task`). Every other kind counts unblock-loop
+    recurrences: block_task only fires from running/ready (AFTER an unblock
+    returned the task to the pool), so a stored ``block_kind`` equal to the
+    incoming one means blocked -> unblocked -> re-block for the same cause
+    (un-typed None compares equal to a prior un-typed block). At
+    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human,
+    unless *implementation_complete* (it then stays ``blocked``). Answered
+    blocks reset the count before this runs (:func:`previous_block_answered_by`).
+    """
+    from hermes_cli.kanban_db import BLOCK_RECURRENCE_LIMIT
+
+    payload = {"reason": reason, "kind": kind, "source_status": source_status}
+    if kind == "dependency":
+        return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
+    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
+    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
+    if recurrences >= BLOCK_RECURRENCE_LIMIT:
+        payload["limit"] = BLOCK_RECURRENCE_LIMIT
+        if implementation_complete:
+            # A finished card waiting on a sign-off: triage would hand it to the
+            # auto-decomposer, which re-plans done work into duplicate children.
+            payload["loop_suppressed"] = "implementation_complete"
+            return "blocked", "blocked", set_sql, (kind, recurrences), payload
+        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
+    return "blocked", "blocked", set_sql, (kind, recurrences), payload
