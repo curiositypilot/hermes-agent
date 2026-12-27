@@ -199,12 +199,14 @@ def test_selftest_fails_on_a_shared_file_until_it_has_its_own_copy(sandbox_base_
     assert not shared.samefile(outside) and row()["ok"]
 
 
-def test_the_check_covers_every_folder_and_names_three_files(tmp_path):
+def test_the_check_covers_every_folder_and_names_three_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "executable", "/x/installs/fc2d/bin/python3")  # the printed command may hold "/f" too
     roots = [tmp_path / name for name in ("one", "two", "missing")]
     for i in range(4):
         _link(_put(tmp_path / f"out/{i}"), roots[i % 2] / f"f{i}")
     row = links.check_shared_files(roots, [tmp_path / "one/skip"])
-    assert not row["ok"] and row["detail"].startswith("4 files") and row["detail"].count("/f") == 3
+    named = row["detail"].split("; with no card running: ")[0]
+    assert not row["ok"] and named.startswith("4 files") and named.count("/f") == 3
     for root in roots[:2]:
         links.unshare(root)
     assert links.check_shared_files(roots, [])["ok"]
