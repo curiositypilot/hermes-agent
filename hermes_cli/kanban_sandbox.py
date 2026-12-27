@@ -49,6 +49,10 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   repo's ``.git`` and ``.worktrees``, and ``checkpoints`` and ``backups`` of the root and of every profile.
   Git in ``~/.hermes`` itself therefore does not work for a worker; ``hermes-agent`` is its own repo.
   The newest good copy of ``config.yaml`` stays readable (:func:`_config_copy_binds`).
+- The same read-only tmpfs over what past chats and host tools wrote down (``HIDDEN_HISTORY_DIRS``), and
+  ``/dev/null`` over the chat history ``state.db*``, of the root and of every profile, the worker's own
+  included: keys pasted into a chat end up there. ``session_search`` therefore refuses in the sandbox, and
+  the host fills in the run's token usage (:func:`hermes_cli.kanban_run_usage.fill_run_usage`).
 - A card listed in ``kanban.sandbox_ssh_keys`` gets those key files of ``~/.ssh`` back, read-only
   (:func:`resolve_ssh_keys`); per card, because a key is a login on another machine. The rest of
   ``~/.ssh`` stays hidden, and no other card's sandbox changes.
@@ -146,6 +150,10 @@ MASKED_HERMES_DIRS = ("mcp-tokens", ".wallet-backups", "vault", "secrets", "stat
 # Copies of the whole home, live wallet and .env values included: hidden, or the other masks hide only the originals.
 HIDDEN_COPY_DIRS = (".git", ".worktrees", "checkpoints", "backups")
 PROFILE_HIDDEN_COPY_DIRS = ("checkpoints", "backups")
+# What past chats and host tools wrote down, live keys pasted into a chat included; telegram-bot-api has
+# the bot token as a folder name.
+HIDDEN_HISTORY_DIRS = ("sessions", "session-index", "disk-cleanup", "telegram-bot-api")
+PROFILE_HIDDEN_HISTORY_DIRS = ("sessions",)
 MASKED_HERMES_FILES = (
     ".solana-wallet.json", ".evm-wallet.json", ".telegram-user-session.session",
     ".bountybook_token.json", ".anthropic_oauth.json", "webui/.signing_key",
@@ -153,7 +161,8 @@ MASKED_HERMES_FILES = (
     # The control panel's owner secret: whoever holds it posts as the owner.
     "data/memory-view/owner-token",
 )
-MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*")
+# state.db*: the chat history, with its -wal and -shm.
+MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*", "state.db*", "profiles/*/state.db*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 # uv's Pythons and tools, home-relative. The host runs them, so no bind makes them writable.
 UV_DATA_DIR = ".local/share/uv"
@@ -505,9 +514,10 @@ def masked_paths(hermes_root: Path, home: Path, *, runtime_dir: Optional[str],
 
 
 def _hidden_copy_dirs(hermes_root: Path) -> list[Path]:
-    """``HIDDEN_COPY_DIRS`` of the root and its profiles, whether or not they exist right now."""
-    return [*(hermes_root / d for d in HIDDEN_COPY_DIRS),
-            *(prof / d for prof in sorted((hermes_root / "profiles").glob("*/")) for d in PROFILE_HIDDEN_COPY_DIRS)]
+    """``HIDDEN_COPY_DIRS`` and ``HIDDEN_HISTORY_DIRS`` of the root and its profiles, existing or not."""
+    return [*(hermes_root / d for d in (*HIDDEN_COPY_DIRS, *HIDDEN_HISTORY_DIRS)),
+            *(prof / d for prof in sorted((hermes_root / "profiles").glob("*/"))
+              for d in (*PROFILE_HIDDEN_COPY_DIRS, *PROFILE_HIDDEN_HISTORY_DIRS))]
 
 
 def _newest_good_config(home: Path) -> Optional[Path]:

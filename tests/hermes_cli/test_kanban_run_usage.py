@@ -166,3 +166,23 @@ def test_passed_worker_session_id_wins(home):
         assert kb.complete_task(conn, tid, summary="done", metadata={"worker_session_id": "s_new"})
         meta = _run_metadata(conn, tid)
     assert meta["worker_session_id"] == "s_new"
+
+
+def test_host_fills_usage_a_sandboxed_worker_could_not_read(home):
+    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli.kanban_run_usage import fill_run_usage
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="demo", assignee="default")
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+        run_id = kb._current_run_id(conn, tid)
+        # A pid that is gone: the reaper only clears its evidence, and fills the usage.
+        conn.execute("UPDATE task_runs SET worker_pid = 2147483000, worker_started_at = 1 WHERE id = ?", (run_id,))
+        assert kb.complete_task(conn, tid, summary="done", metadata={"worker_session_id": "s1", "keep": 1})
+        assert "usage" not in _run_metadata(conn, tid)
+        _session(home, "s1", model="m-1", provider="prov", inp=100, out=10, cached=1000)
+        conn.execute("UPDATE task_runs SET ended_at = ended_at - 600 WHERE id = ?", (run_id,))
+        kbd.reap_terminal_workers(conn)
+        meta = _run_metadata(conn, tid)
+        assert meta["usage"]["input_tokens"] == 100 and meta["keep"] == 1
+        assert fill_run_usage(conn, run_id) is False  # a recorded usage is never rewritten

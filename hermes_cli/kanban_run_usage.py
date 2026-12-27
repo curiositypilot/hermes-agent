@@ -11,13 +11,17 @@ per-session token counters, so the run close copies them into
 Compression rotates the session id mid-run (``HERMES_SESSION_ID`` becomes the
 child id), so the usage sums the session and its ``kanban``-sourced ancestors.
 
-Read-only. Expected misses (unresolvable profile, no state.db, no session row,
+A sandboxed worker cannot read ``state.db``; the host fills its usage in once it is gone
+(:func:`fill_run_usage`, the only writer here).
+
+Expected misses (unresolvable profile, no state.db, no session row,
 sqlite errors) are logged and yield ``None``; the run then closes without
 ``usage``. Unexpected errors propagate.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from pathlib import Path
@@ -140,3 +144,23 @@ def with_run_close_usage(conn: sqlite3.Connection, run_id: int, metadata: Option
     if not (metadata and metadata.get("worker_session_id")):
         return metadata
     return with_run_usage(row["profile"] if row else None, metadata)
+
+
+def fill_run_usage(conn: sqlite3.Connection, run_id: int) -> bool:
+    """Add ``usage`` to a closed run that lacks it; True when the row changed.
+
+    A sandboxed worker cannot read ``state.db``, so the host does this once the worker is gone.
+    """
+    from hermes_cli import kanban_db as kb
+
+    row = conn.execute("SELECT profile, metadata FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+    metadata = json.loads(row["metadata"]) if row and row["metadata"] else None
+    filled = with_run_usage(row["profile"], metadata) if metadata else None
+    if not filled or filled is metadata or "usage" not in filled:
+        return False
+    with kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE task_runs SET metadata = json_set(metadata, '$.usage', json(?)) "
+            "WHERE id = ? AND json_extract(metadata, '$.usage') IS NULL",
+            (json.dumps(filled["usage"]), run_id))
+    return cur.rowcount == 1
