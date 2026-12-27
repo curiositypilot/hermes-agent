@@ -111,6 +111,11 @@ def test_env_allow_list_drops_secrets_and_keeps_worker_vars():
     assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == env[kbs.SCRATCH_ENV] == "/run/scratch"
 
 
+def test_gradle_daemon_registry_goes_to_the_run_scratch():
+    env = kbs.sandbox_env({"PATH": "/usr/bin", "GRADLE_OPTS": "-Dhttp.proxyPassword=x"}, "/run/scratch")
+    assert env["GRADLE_OPTS"] == "-Dorg.gradle.daemon.registry.base=/run/scratch/gradle-daemon"
+
+
 def test_filter_env_file_keeps_only_tier1_lines():
     text = ("# comment\nOPENROUTER_API_KEY=k1\nBINANCE_SECRET=nope\nexport GITHUB_PAT=k2\n"
             "HERMES_GATEWAY_TOKEN=nope\n\nTERMINAL_TIMEOUT=60\n")
@@ -450,6 +455,48 @@ def test_built_sandbox_hides_what_it_claims(bwrap_host_dir):
     assert not (Path("/var/tmp") / probe).exists()  # no-tmp: ok — the host's /var/tmp stays untouched
     # Host files are untouched by the masks.
     assert (host.root / ".env").read_text().startswith("OPENROUTER_API_KEY=ok\nBINANCE_SECRET=leak")
+
+
+@needs_bwrap
+@pytest.mark.parametrize("victim_first", [True, False])
+def test_gradle_daemon_registry_is_hidden_from_other_sandboxes(bwrap_host_dir, victim_first):
+    """Intake t_f7a089f2: a worker that reads another one's registry can run code in its daemon."""
+    host = _bwrap_fake_host(bwrap_host_dir)
+    write = ("import os, pathlib, sys\n"
+             "base = pathlib.Path(os.environ['GRADLE_OPTS'].partition('registry.base=')[2])\n"
+             "base.mkdir(); (base / 'registry.bin').write_text('TOKEN'); print(base, flush=True)\n"
+             "sys.stdin.read()\n")
+    # Up before it reads, so the order of the two starts is the one under test.
+    read = ("import sys\nprint('up', flush=True)\n"
+            "try: print(open(sys.stdin.readline().strip()).read())\n"
+            "except OSError as e: print(type(e).__name__)\n")
+
+    def start(script, run_key):
+        plan = kbs.build_sandbox([sys.executable, "-c", script], worker_env=host.env, workspace=host.ws,
+                                 run_key=run_key, hermes_root=host.root, home=host.home)
+        try:
+            proc = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                    env=plan.outer_env, pass_fds=plan.pass_fds)
+        finally:
+            plan.close()
+        return proc, proc.stdout.readline().strip()
+
+    procs = []
+    try:
+        if not victim_first:
+            procs.append(start(read, "t_other-r1"))
+        victim, base = start(write, "t_victim-r1")
+        procs.append((victim, base))
+        if victim_first:
+            procs.append(start(read, "t_other-r1"))
+        other, ready = next(p for p in procs if p[0] is not victim)
+        registry = Path(base) / "registry.bin"
+        assert ready == "up" and registry.read_text() == "TOKEN"  # on the host it is really there
+        assert other.communicate(f"{registry}\n", timeout=60)[0].strip() == "FileNotFoundError"
+    finally:
+        for proc, _line in procs:
+            if proc.poll() is None:
+                proc.communicate(timeout=60)  # both exit when their stdin closes
 
 
 @needs_bwrap

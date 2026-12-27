@@ -735,6 +735,20 @@ class TestEnvVarFiltering(unittest.TestCase):
 # execute_code edge cases
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("sandbox,kept", [("bwrap", True), ("off", False), (None, False)])
+def test_gradle_opts_reaches_a_script_only_in_a_sandboxed_worker(sandbox, kept):
+    """A build started from a script keeps its daemon token private (intake t_f7a089f2)."""
+    from tools.code_execution_env import _scrub_child_env
+
+    env = {"PATH": "/usr/bin", "GRADLE_OPTS": "-Dx=y", "GRADLE_OPTS_TOKEN": "s", "JAVA_OPTS": "-Dp=s",
+           "GRADLE_USER_HOME": "/g"}
+    if sandbox is not None:
+        env["HERMES_SANDBOX"] = sandbox
+    child = _scrub_child_env(env, is_passthrough=lambda _name: False, is_windows=False)
+    expected = {"PATH": "/usr/bin", "GRADLE_OPTS": "-Dx=y"} if kept else {"PATH": "/usr/bin"}
+    assert {k: v for k, v in child.items() if k in env} == expected
+
+
 class TestExecuteCodeEdgeCases(unittest.TestCase):
 
     def test_command_argument_points_to_terminal(self):
