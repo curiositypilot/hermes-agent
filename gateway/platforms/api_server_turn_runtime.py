@@ -13,13 +13,13 @@ def _clean(value: Any) -> Optional[str]:
 def _default_provider_names() -> set[str]:
     """Every name a session row can hold for config's default provider. A row stores the resolved name, so
     ``auto``, an unset provider, an alias and ``custom`` plus a URL are resolved here (no login)."""
-    from hermes_cli.auth import resolve_provider
+    from hermes_cli.auth import AuthError, resolve_provider
     from hermes_cli.runtime_provider import _get_model_config, resolve_requested_provider
     from hermes_cli.runtime_provider_custom import find_custom_provider_identity, has_named_custom_provider
     requested = resolve_requested_provider()
     names = {requested}
     if not has_named_custom_provider(requested):  # an entry's own name wins over a built-in alias
-        with suppress(Exception):  # nothing resolves: only the configured name is the default
+        with suppress(AuthError):  # nothing resolves: only the configured name is the default
             names.add(resolve_provider(requested))
     if "custom" in names:
         names.add((find_custom_provider_identity(_get_model_config().get("base_url") or "") or "custom").lower())
