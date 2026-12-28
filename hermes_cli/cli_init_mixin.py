@@ -42,7 +42,7 @@ def _gateway_launch(cli):
     """This run's explicit launch flags as gateway ``session.create`` policy (main handed them to AIAgent)."""
     explicit_model = getattr(cli, "_explicit_model_override", False)
     provider = getattr(cli, "_explicit_provider", None)
-    return {"model": cli.model if explicit_model else None,
+    return {"model": (getattr(cli, "_launch_model", None) or cli.model) if explicit_model else None,
             "provider": provider if explicit_model and provider not in {None, "", "auto"} else None,
             "api_key": getattr(cli, "_explicit_api_key", None),
             "base_url": getattr(cli, "_explicit_base_url", None),
@@ -257,6 +257,9 @@ class CLIInitMixin:
         # Only a provider the command line chose is gateway launch policy: the config default is the
         # gateway's to resolve, and a resume compares launch policy against the session's frozen route.
         self._explicit_provider = _moa_provider_override or provider or _startup_provider_override or None
+        # The model this launch picked, kept when a startup fallback moves ``self.model`` off it, so
+        # _gateway_launch never pairs the fallback's model with ``_explicit_provider``.
+        self._launch_model: Optional[str] = None
         # `--provider <custom>` without `-m` uses that entry's default_model, else the global
         # default goes to the custom endpoint and the compressor gets the wrong context length.
         # Explicit `-m` still wins. See #86978.

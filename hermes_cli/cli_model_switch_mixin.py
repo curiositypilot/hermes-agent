@@ -25,10 +25,11 @@ logger = logging.getLogger(__name__)
 # CLI-level fields describing the active model route; snapshotted before a switch / one-turn
 # override and restored wholesale on rollback. ``reasoning_config`` rides along because it is
 # resolved per model: a failed swap or `/model X --reasoning high --once` must not leave the
-# new model's effort behind with the old route.
+# new model's effort behind with the old route. ``_launch_model`` is the -m pick a startup fallback
+# moved off: a switch drops it, a rollback puts it back.
 _RUNTIME_FIELDS = (
     "model", "provider", "requested_provider", "_explicit_api_key", "_explicit_base_url",
-    "api_key", "base_url", "api_mode", "reasoning_config")
+    "api_key", "base_url", "api_mode", "reasoning_config", "_launch_model")
 
 
 def _runtime_fields(cli) -> dict:
@@ -805,6 +806,7 @@ class CLIModelSwitchMixin:
             return False
         _cli_snapshot = _runtime_fields(self)
         self.model = result.new_model
+        self._launch_model = None
         self.provider = result.target_provider
         self.requested_provider = result.target_provider
         # Always overwrite explicit overrides so stale credentials from the previous provider
