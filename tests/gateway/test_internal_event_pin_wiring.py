@@ -649,7 +649,7 @@ async def test_channel_override_turns_keep_one_cached_agent_and_the_pin(
     _TurnAgent.instances = 0
 
     runner = _make_runner(monkeypatch, config)
-    monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda: dict(runtime))
+    monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda target_model=None: dict(runtime))
     runner.session_store._entries = {}
 
     await _drive(runner, ((False, _human_source()), (True, _wake_source()), (False, _human_source())))
