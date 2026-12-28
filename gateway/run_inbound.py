@@ -1631,9 +1631,12 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
                 message_text = f"{discord_triggering_note(event.message_id)}\n\n{message_text}"
         return message_text
 
-    async def _inbound_model_context_length(self, source: SessionSource, session_key: str) -> int:
+    async def _inbound_model_context_length(
+        self, source: SessionSource, session_key: str, message_id: Optional[str] = None,
+    ) -> int:
         """Context length of the model this turn runs on. A global ``model.context_length`` pin
-        belongs to the configured model, not a /model or channel override; custom-provider limits win."""
+        belongs to the configured model, not a /model or channel override; custom-provider limits win.
+        When no provider can serve the turn, the configured model's length, looked up without credentials."""
         from gateway.run import _load_gateway_config
         from agent.model_metadata import get_model_context_length_async
 
@@ -1654,10 +1657,18 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
                 _msg_custom_providers = get_compatible_custom_providers(_msg_cfg)
             except Exception:
                 _msg_custom_providers = _msg_cfg.get("custom_providers") or []
-        # GatewayRunner has no self._model/self._base_url; resolve the session's actual runtime.
-        _msg_model, _msg_runtime = self._resolve_session_agent_runtime(
-            source=source, session_key=session_key, user_config=_msg_cfg,
-        )
+        # GatewayRunner has no self._model/self._base_url; resolve the route this turn will run on.
+        # Off the loop: a one-turn override goes through ``switch_model``, which may probe an endpoint.
+        from gateway.session_cli_turn import admitted_turn_route
+        try:
+            _msg_model, _msg_runtime = await asyncio.to_thread(
+                admitted_turn_route, self, source, session_key, _msg_cfg, message_id)
+        except RuntimeError as exc:  # no login for it; a launch-policy refusal (RuntimeStoreError) is a ValueError
+            from gateway.run import _resolve_gateway_model
+            logger.info("Turn route unavailable (%s); sizing @ references by the configured model", exc)
+            _msg_model = _resolve_gateway_model(_msg_cfg)
+            _msg_runtime = _msg_model_cfg if isinstance(_msg_model_cfg, dict) else {}
+            _msg_runtime = {k: _msg_runtime.get(k) for k in ("provider", "base_url")}
         _msg_base_url = _msg_runtime.get("base_url") or ""
         if isinstance(_msg_model_cfg, dict):
             _msg_configured_model = _msg_model_cfg.get("default") or _msg_model_cfg.get("model")
@@ -1691,11 +1702,11 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         )
 
     async def _expand_inbound_context_references(
-        self, source: SessionSource, session_key: str, message_text: str
+        self, source: SessionSource, session_key: str, message_text: str, message_id: Optional[str] = None,
     ) -> Optional[str]:
         """Expand ``@`` context references; returns None when the injection was refused (user notified)."""
         from gateway.session_context_refs import inbound_references
-        expanded, refusal = await inbound_references(self, source, session_key, message_text)
+        expanded, refusal = await inbound_references(self, source, session_key, message_text, message_id)
         if refusal is None:
             return expanded
         _adapter = self._delivery_adapter_for(source)

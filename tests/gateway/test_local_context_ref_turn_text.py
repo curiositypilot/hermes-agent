@@ -35,7 +35,7 @@ def _runner(monkeypatch, context_length):
     runner.config = GatewayConfig(platforms={})
     runner.adapters = {}
 
-    async def _context_length(_source, _session_key):
+    async def _context_length(_source, _session_key, _message_id=None):
         return context_length
 
     monkeypatch.setattr(runner, '_inbound_model_context_length', _context_length, raising=False)
