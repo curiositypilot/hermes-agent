@@ -551,16 +551,25 @@ def api_runtime_locked():
     return current if current and current['settings'].get('confirmed_runtime_lock') else None
 
 
-def prepare_api_runtime(model, runtime_kwargs):
+def resolve_api_runtime(runner, **turn):
+    """The turn's ``(model, runtime_kwargs)``: ``_resolve_session_agent_runtime``, under an API admission's
+    own model/provider selection when one is executing."""
     current = api_execution.get()
     if current is None:
-        return model, runtime_kwargs
+        return runner._resolve_session_agent_runtime(**turn)
+    runner._pre_agent_fallback_notice = None
+
+    def resolve_default(target_model):
+        model, runtime_kwargs = runner._resolve_session_agent_runtime(
+            **turn, **({'turn_model': target_model} if target_model else {}))
+        return model, runtime_kwargs, bool(runner._pre_agent_fallback_notice)
+
     options = current['settings']
     route = options.get('route')
     configured = current['adapter']._model_routes.get(options.get('requested_model'))
     if configured and {k: v for k, v in configured.items() if k != 'api_key'} == route:
         route = configured
-    model, _, _, _ = current['adapter']._select_agent_runtime(runtime_kwargs, model,
+    runtime_kwargs, (model, _, _, _) = current['adapter']._select_turn_runtime(resolve_default,
         requested_model=options.get('requested_model'), requested_provider=options.get('requested_provider'),
         route=route, session_model=options.get('session_model'),
         confirmed_runtime_lock=bool(options.get('confirmed_runtime_lock')),
