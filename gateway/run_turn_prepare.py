@@ -95,13 +95,14 @@ def _recover_or_remember_model(runner, skey, model):
 class GatewayTurnPrepareMixin:
     def _resolve_session_agent_runtime(
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
-        user_config: Optional[dict] = None, fallback: bool = True,
+        user_config: Optional[dict] = None, fallback: bool = True, turn_model: Optional[str] = None,
     ) -> tuple[str, dict]:
         """Resolve model/runtime for a session.
 
         Priority (highest first): session ``/model`` → ``channel_overrides`` → global config/env
         (``_resolve_gateway_model(user_config)`` and default provider resolution). ``fallback=False``
-        keeps a launch-policy session on its own route (see ``_resolve_policy_agent_runtime``)."""
+        keeps a launch-policy session on its own route (see ``_resolve_policy_agent_runtime``).
+        ``turn_model``: the model an API request selected on the default provider, for its login only."""
         from gateway.run import (
             _credential_pool_for_provider, _get_channel_override, _resolve_gateway_model,
             _resolve_runtime_agent_kwargs, _resolve_runtime_agent_kwargs_for_provider,
@@ -182,7 +183,7 @@ class GatewayTurnPrepareMixin:
                 runtime_kwargs.pop("model", None)
         elif runtime_kwargs is None:
             # The model this turn sends on the default provider, when it is not config's default.
-            named_model = (override or {}).get("model") or (ch.model if ch else None)
+            named_model = turn_model or (override or {}).get("model") or (ch.model if ch else None)
             runtime_kwargs = _resolve_runtime_agent_kwargs(named_model) if named_model else _resolve_runtime_agent_kwargs()
             model = named_model or model
         # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
