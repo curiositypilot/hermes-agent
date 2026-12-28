@@ -317,6 +317,7 @@ def test_a_value_that_is_no_path_fails_only_its_own_card(conn, tenant, kind, val
     bad = seal._create(conn, tenant=tenant, priority=9)
     healthy = seal._create(conn, tenant=tenant)
     seal._sql(conn, "UPDATE tasks SET workspace_kind = ?, workspace_path = ? WHERE id = ?", kind, value, bad)
+    seal.khs.seal(conn, bad)
     _assert_only_the_bad_card_fails(conn, bad, healthy)
 
 
@@ -327,6 +328,7 @@ def test_an_unusable_default_workdir_fails_only_the_card_that_needs_it(conn, ten
     bad = seal._create(conn, tenant=tenant, priority=9)
     healthy = seal._create(conn, tenant=tenant)
     seal._sql(conn, "UPDATE tasks SET workspace_kind = 'worktree', workspace_path = NULL WHERE id = ?", bad)
+    seal.khs.seal(conn, bad)
     kbb.write_board_metadata("default", name="b")
     kbb.board_metadata_path("default").write_bytes(board_json)
     _assert_only_the_bad_card_fails(conn, bad, healthy)

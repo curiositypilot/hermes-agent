@@ -22,6 +22,7 @@ import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_host_seal
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
@@ -96,6 +97,7 @@ def _activate_root_inline(
     )
     if cur.rowcount != 1:
         return False
+    kanban_host_seal.record_finished(conn, root_id)
     run_id = kb._synthesize_ended_run(conn, root_id, outcome="completed", summary=summary, metadata=metadata)
     kb._append_event(
         conn, root_id, "completed", {"result_len": 0, "summary": summary[:400] or None}, run_id=run_id,

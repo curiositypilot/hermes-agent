@@ -108,7 +108,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
-# Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
+# Typed block reasons (routing in ``kanban_db_retry_gate.route_block``); ``None`` = legacy un-typed.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
@@ -1388,7 +1388,6 @@ def create_task(
                         "data_class": data_class,
                     },
                 )
-                kanban_host_seal.seal(conn, task_id)
                 if task_status == "blocked":
                     _append_event(
                         conn,
@@ -1406,6 +1405,7 @@ def create_task(
                         "reason": "created scheduled", "until": schedule_until_ts, "then": schedule_mode,
                     })
                     task_status = "scheduled"
+                kanban_host_seal.seal(conn, task_id)  # after the park: it also records the hold
                 if task_status == "todo":
                     # Parked behind an open parent: record why, exactly as
                     # link_tasks does, so the board never shows an unexplained todo.
@@ -1445,6 +1445,7 @@ def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
         (parent_id, child_id),
     )
+    kanban_host_seal.record_waits(conn, child_id)
 
 
 def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
@@ -1724,6 +1725,7 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         )
         removed = cur.rowcount > 0
         if removed:
+            kanban_host_seal.drop_wait(conn, parent_id, child_id)
             _append_event(conn, child_id, "unlinked", {"parent": parent_id, "child": child_id})
     if removed:
         # Re-gate the child now (as complete_task/unblock_task do) instead of
@@ -2848,6 +2850,8 @@ def complete_task(
             _completed_event_payload(result, event_summary, verified_cards, metadata),
             run_id=run_id,
         )
+        # Last: a refusal above (a missing artifact) rolls back the rows, not this file.
+        kanban_host_seal.record_finished(conn, task_id)
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -3090,7 +3094,7 @@ def block_task(
     dispatcher_hold: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
-    :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
+    :func:`kanban_db_retry_gate.route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
     promote it into a context-free respawn. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
@@ -3106,7 +3110,7 @@ def block_task(
     ``dispatcher_hold``: the dispatcher refuses an unclaimed ``ready``/``review`` card. Never counted
     as an unblock loop: triage would hand the refused card to the auto-decomposer.
     """
-    from hermes_cli.kanban_db_retry_gate import previous_block_answered_by
+    from hermes_cli.kanban_db_retry_gate import previous_block_answered_by, route_block
 
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3137,6 +3141,7 @@ def block_task(
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
+            kanban_host_seal.record_hold(conn, task_id, "blocked", {"reason": reason})
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         if dispatcher_hold and cur_row["status"] == "review":
@@ -3152,7 +3157,7 @@ def block_task(
             rekind_reason = "no_open_parent"
         prev_recurrences = int(_row_get(cur_row, "block_recurrences") or 0)
         answered_by = previous_block_answered_by(conn, task_id) if prev_recurrences else None
-        new_status, event_kind, set_sql, params, payload = _route_block(
+        new_status, event_kind, set_sql, params, payload = route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=0 if answered_by or dispatcher_hold else prev_recurrences,
             implementation_complete=_implementation_complete(conn, task_id, source_status),
@@ -3182,6 +3187,8 @@ def block_task(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
             metadata=metadata)
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        if new_status == "blocked":
+            kanban_host_seal.record_hold(conn, task_id, "blocked", payload)
         blocked_task = get_task(conn, task_id)
         if kind == "dependency":
             # Historical ordering: the dependency lane fires inside the txn.
@@ -3219,42 +3226,6 @@ def _implementation_complete(conn: sqlite3.Connection, task_id: str, source_stat
 def implementation_complete(conn: sqlite3.Connection, task_id: str) -> bool:
     """Public read of :func:`_implementation_complete` for a parked card (no live run)."""
     return _implementation_complete(conn, task_id, "ready")
-
-
-def _route_block(
-    kind: Optional[str], reason: Optional[str], source_status: str, *,
-    prev_kind: Optional[str], prev_recurrences: int, implementation_complete: bool = False,
-) -> tuple[str, str, str, tuple, dict]:
-    """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
-
-    ``dependency`` never enters the human ``blocked`` bucket: it waits in
-    ``todo`` for ``recompute_ready``, so a cron never sees a dependency-wait
-    as something to "unblock". Callers that pass ``dependency`` with no
-    incomplete parent are re-kinded to ``needs_input`` before this runs
-    (see :func:`block_task`). Every other kind counts unblock-loop
-    recurrences: block_task only fires from running/ready (AFTER an unblock
-    returned the task to the pool), so a stored ``block_kind`` equal to the
-    incoming one means blocked -> unblocked -> re-block for the same cause
-    (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human,
-    unless *implementation_complete* (it then stays ``blocked``). Answered
-    blocks reset the count before this runs (:func:`kanban_db_retry_gate.previous_block_answered_by`).
-    """
-    payload = {"reason": reason, "kind": kind, "source_status": source_status}
-    if kind == "dependency":
-        return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
-    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
-    set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
-    if recurrences >= BLOCK_RECURRENCE_LIMIT:
-        payload["limit"] = BLOCK_RECURRENCE_LIMIT
-        if implementation_complete:
-            # A finished card waiting on a sign-off: triage would hand it to the
-            # auto-decomposer, which re-plans done work into duplicate children.
-            payload["loop_suppressed"] = "implementation_complete"
-            return "blocked", "blocked", set_sql, (kind, recurrences), payload
-        return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
-    return "blocked", "blocked", set_sql, (kind, recurrences), payload
 
 
 def redact_review_value(value: Any) -> Any:
@@ -3549,6 +3520,7 @@ def promote_task(
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
         _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        kanban_host_seal.clear_hold(conn, task_id)
 
     return True, None
 
@@ -3617,6 +3589,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        kanban_host_seal.clear_hold(conn, task_id)
         _append_event(
             conn, task_id, "unblocked",
             (
@@ -3726,6 +3699,7 @@ def invalidate_descendants_for_parent_reopen(
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
             )
+            kanban_host_seal.clear_hold(conn, row["id"], kind=kanban_host_seal.FINISHED)
             entry = {
                 "id": row["id"], "prior_status": previous_status,
                 "new_status": "todo", "resume_status": resume_status,
@@ -3751,6 +3725,8 @@ def invalidate_descendants_for_parent_reopen(
                 f"(will resume via '{resume_status}').", now,
             )
             invalidated.append(entry)
+        for row in rows:  # their parents are open again
+            kanban_host_seal.record_waits(conn, row["id"])
     if not caller_owns_txn:
         # Standalone: committed above, audit trail durable, safe to kill now.
         # Composed calls leave this to the caller post-commit.
@@ -3851,6 +3827,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
+        kanban_host_seal.record_finished(conn, task_id, archived=True)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
@@ -3865,6 +3842,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
 
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
+    for child in _linked_ids(conn, "child_id", "parent_id", task_id):
+        kanban_host_seal.drop_wait(conn, task_id, child)
+    kanban_host_seal.forget(conn, task_id)
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
@@ -3909,6 +3889,7 @@ def schedule_task(
     from hermes_cli.kanban_db_schedule import park_payload, resolve_park
 
     until_ts, mode, unit = resolve_park(reason, until, then, wait_unit)
+    park = park_payload(reason, until_ts, mode, unit)
     with write_txn(conn):
         if _task_status(conn, task_id) == "scheduled":
             if expected_run_id is not None:
@@ -3917,7 +3898,8 @@ def schedule_task(
                 "UPDATE tasks SET scheduled_until = ?, scheduled_then = ? WHERE id = ? AND status = 'scheduled'",
                 (until_ts, mode, task_id),
             )
-            _append_event(conn, task_id, "scheduled", park_payload(reason, until_ts, mode, unit, rescheduled=True))
+            _append_event(conn, task_id, "scheduled", {**park, "rescheduled": True})
+            kanban_host_seal.record_hold(conn, task_id, "scheduled", park)
             return True
         params: list[Any] = [until_ts, mode, task_id]
         sql = """
@@ -3939,7 +3921,8 @@ def schedule_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
             metadata=metadata)
-        _append_event(conn, task_id, "scheduled", park_payload(reason, until_ts, mode, unit), run_id=run_id)
+        _append_event(conn, task_id, "scheduled", park, run_id=run_id)
+        kanban_host_seal.record_hold(conn, task_id, "scheduled", park)
         return True
 
 
