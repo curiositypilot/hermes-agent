@@ -148,6 +148,16 @@ def _memory_notifications_mode(user_config: dict, platform: Any) -> str:
     return resolve_display_setting(user_config, platform_key, "memory_notifications", "on")
 
 
+def _cause_chain(exc: BaseException):
+    """``exc`` and every ``__cause__``/``__context__`` link below it, each once."""
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        yield link
+        link = link.__cause__ or link.__context__
+
+
 def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, str, bool]:
     """``(chat text, failure_reason, retryable)`` for a model/credential resolution failure before the turn."""
     from agent.error_classifier import FailoverReason
@@ -165,22 +175,17 @@ def _resolution_failure_reply(exc: Exception, platform: Platform) -> tuple[str, 
         # /login — the profile's own credentials were never in play.
         return (f"⚠️ This session's launch credentials are no longer available ({exc.reason}), so this "
                 "message wasn't processed. Start a new session from the CLI to bind them again.", auth_permanent, False)
-    if is_rate_limited_auth_error(exc.__cause__):
+    links = list(_cause_chain(exc))
+    if any(is_rate_limited_auth_error(link) for link in links):
         # Quota cap with valid credentials: /login cannot help; name the reset window (#89401).
         from gateway.run import _gateway_provider_error_reply
-        return _gateway_provider_error_reply(str(exc)), auth_permanent, False
+        return _gateway_provider_error_reply(str(exc)), FailoverReason.rate_limit.value, True
     if platform == Platform.LOCAL:
         # The local operator reads the terminal: the resolver's own sentence ("provider 'custom'
         # resolved without credentials ...") is the diagnosis; /login is not.
         return f"⚠️ {exc}", auth_permanent, False
-    seen: set[int] = set()
-    host = auth = False
-    link: BaseException | None = exc
-    while link is not None and id(link) not in seen:
-        seen.add(id(link))
-        host = host or isinstance(link, OSError)
-        auth = auth or isinstance(link, AuthError)
-        link = link.__cause__ or link.__context__
+    host = any(isinstance(link, OSError) for link in links)
+    auth = any(isinstance(link, AuthError) for link in links)
     if host and not auth:
         # A host-side failure (a CA bundle deleted under a long-lived process, an unreadable file)
         # with no credential verdict: /login cannot fix it, the gateway log can (#140344).
