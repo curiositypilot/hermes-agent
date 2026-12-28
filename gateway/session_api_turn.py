@@ -442,7 +442,7 @@ def prepare_api_execution(authority, ref, payload):
     if data and isinstance(content, list):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
-    return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
+    return {'adapter': adapter, 'session_id': ref.session_id, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered'))}
@@ -573,5 +573,5 @@ def resolve_api_runtime(runner, **turn):
         requested_model=options.get('requested_model'), requested_provider=options.get('requested_provider'),
         route=route, session_model=options.get('session_model'),
         confirmed_runtime_lock=bool(options.get('confirmed_runtime_lock')),
-        gateway_session_key=None, session_id=None)
+        gateway_session_key=None, session_id=current.get('session_id'))
     return model, runtime_kwargs
