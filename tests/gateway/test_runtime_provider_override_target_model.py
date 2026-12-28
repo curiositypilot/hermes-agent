@@ -120,3 +120,59 @@ def test_session_pick_gets_its_pool_unless_its_own_model_cools(_anthropic_row_co
         "base_url": "https://api.anthropic.com", "api_mode": "anthropic_messages"})
     assert model == _SONNET
     assert (runtime["credential_pool"] is not None) is attached
+
+
+_WALLED_PRIMARY = (
+    "model:\n  default: claude-opus-5-6\n  provider: anthropic\n"
+    "custom_providers:\n"
+    "  - {name: local, base_url: 'http://127.0.0.1:9/v1', api_key: x, model: qwen}\n"
+    "  - {name: other, base_url: 'http://127.0.0.1:8/v1', api_key: y, model: glm}\n")
+_CHAIN = "fallback_providers:\n  - {provider: 'custom:other', model: glm}\n"
+_LOCAL_URL, _OTHER_URL = "http://127.0.0.1:9/v1", "http://127.0.0.1:8/v1"
+
+
+@pytest.fixture()
+def _route_with_primary_down(_anthropic_row_cooled_for, tmp_path):
+    """Resolve one chat's route while the default provider refuses: ``(model, base_url, notice)``."""
+    from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    _anthropic_row_cooled_for(_OPUS, _SONNET)
+
+    def route(channel=None, pick=None, chain=True):
+        (tmp_path / "hermes" / "config.yaml").write_text(_WALLED_PRIMARY + (_CHAIN if chain else ""))
+        runner = object.__new__(GatewayRunner)
+        runner._session_model_overrides = {"s": pick} if pick else {}
+        runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(
+            enabled=True, channel_overrides={"c": ChannelOverride(**channel)} if channel else {})})
+        model, runtime = runner._resolve_session_agent_runtime(
+            source=SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="u"), session_key="s")
+        return model, runtime["base_url"], runner._pre_agent_fallback_notice
+    return route
+
+
+@pytest.mark.parametrize("named", [{"channel": {"model": _SONNET}}, {"pick": {"model": _SONNET}}])
+def test_fallback_entry_model_outranks_a_model_named_without_a_provider(_route_with_primary_down, named):
+    model, url, notice = _route_with_primary_down(**named)
+    assert (model, url) == ("glm", _OTHER_URL)
+    assert f"anthropic/{_SONNET}" in notice and "custom:other/glm" in notice
+
+
+@pytest.mark.parametrize("chain", [True, False])
+def test_channel_with_its_own_provider_ignores_the_default_providers_outage(_route_with_primary_down, chain):
+    channel = {"model": "qwen", "provider": "custom:local"}
+    assert _route_with_primary_down(channel, chain=chain) == ("qwen", _LOCAL_URL, None)
+
+
+def test_channel_whose_own_provider_is_down_is_still_refused(_route_with_primary_down):
+    with pytest.raises(RuntimeError):
+        _route_with_primary_down({"model": _SONNET, "provider": "anthropic"})
+
+
+def test_session_pick_keeps_its_endpoint_on_a_channel_with_its_own_provider(_route_with_primary_down):
+    channel = {"model": "qwen", "provider": "custom:local"}
+    assert _route_with_primary_down(channel, {"model": "glm", "provider": "custom:other"}) == ("glm", _OTHER_URL, None)
+    # A pick whose provider is down runs the channel's route, and the notice says so.
+    model, url, notice = _route_with_primary_down(channel, {"model": _SONNET, "provider": "anthropic"})
+    assert (model, url) == ("qwen", _LOCAL_URL) and notice.endswith("using custom/qwen for this response.")

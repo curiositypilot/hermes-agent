@@ -174,13 +174,21 @@ class GatewayTurnPrepareMixin:
                 thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
                 parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
             )
-        if runtime_kwargs is None:
+        if runtime_kwargs is None and ch and ch.provider:
+            # The channel's own provider serves this turn: the default provider's outage is not its problem.
+            model = ch.model or model
+            runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
+            if ch.model:  # adopt the provider's bundled model only when the override named none
+                runtime_kwargs.pop("model", None)
+        elif runtime_kwargs is None:
             # The model this turn sends on the default provider, when it is not config's default.
-            named_model = (override or {}).get("model") or (ch.model if ch and not ch.provider else None)
+            named_model = (override or {}).get("model") or (ch.model if ch else None)
             runtime_kwargs = _resolve_runtime_agent_kwargs(named_model) if named_model else _resolve_runtime_agent_kwargs()
+            model = named_model or model
         # Private notice metadata must never reach an ``AIAgent(**runtime_kwargs)`` spread; the turn
         # runner surfaces it through the agent's one-shot fallback notice (#74349).
         self._pre_agent_fallback_notice = runtime_kwargs.pop("_fallback_notice", None)
+        fell_back = bool(self._pre_agent_fallback_notice)  # the entry's model runs, not the named one
         runtime_model = runtime_kwargs.pop("model", None)
         if runtime_model:
             logger.info("Runtime provider supplied explicit model override: %s -> %s", model, runtime_model)
@@ -190,17 +198,7 @@ class GatewayTurnPrepareMixin:
             self._pre_agent_fallback_notice = pre_agent_fallback_notice(
                 unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
 
-        if ch:
-            if ch.model:
-                model = ch.model
-            if ch.provider:
-                runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(ch.provider, target_model=model or None)
-                ch_runtime_model = runtime_kwargs.pop("model", None)
-                # Adopt the provider's bundled model only when the override named none.
-                if ch_runtime_model and not ch.model:
-                    model = ch_runtime_model
-
-        if override and skey:
+        if override and skey and not fell_back:
             model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
 
         # Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
