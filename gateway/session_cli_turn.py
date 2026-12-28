@@ -9,6 +9,7 @@ admission's execution only, never for a later turn.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+from types import SimpleNamespace
 import logging
 
 from hermes_state_runtime import RuntimeStoreError
@@ -226,6 +227,16 @@ def one_turn_route(turn, policy, model, runtime_kwargs):
     from gateway.session_authorities import active_authority
     config = policy.config(active_authority(turn._runner)) if policy else turn._ctx.user_config
     return one_turn_runtime(override, model, runtime_kwargs, config)
+
+
+def admitted_turn_route(runner, source, session_key, user_config, message_id):
+    """``(model, runtime_kwargs)`` the admitted turn ``message_id`` will run on, for work done before the turn
+    exists: the same steps as ``TurnRunner._run_sync_scoped`` (API selection, session route, one-turn override)."""
+    from gateway.session_policy import policy_for_source
+    turn = SimpleNamespace(_runner=runner, _ctx=SimpleNamespace(
+        source=source, session_key=session_key, user_config=user_config, inbound_message_id=message_id))
+    model, runtime_kwargs, _notice = turn_start_route(turn)
+    return one_turn_route(turn, policy_for_source(runner, source), model, runtime_kwargs)
 
 
 def one_turn_reasoning(turn, reasoning_config):

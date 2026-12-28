@@ -15,9 +15,20 @@ from gateway.config import Platform
 logger = logging.getLogger(__name__)
 
 
+def _not_expanded(text, plugins=True):
+    """*text* as typed after a failed expansion, saying so when it holds references: the model must not take
+    a literal ``@file:`` for an attachment. The error itself (paths, URLs) goes to the log only."""
+    from agent.context_references import parse_context_references
+    refs = parse_context_references(text, plugins=plugins)
+    if not refs:
+        return text
+    names = ", ".join(ref.raw for ref in refs)
+    return f"{text}\n\n--- Context Warnings ---\n- not attached, reading the references failed: {names}"
+
+
 async def expand_references(text, *, cwd, context_length, plugins=True):
     """``(text, refusal)``: the expanded text, or the refusal when the injection was refused. A failed
-    expansion leaves the text as typed."""
+    expansion keeps the text as typed plus a warning naming the references."""
     from agent.i18n import t
     try:
         from agent.context_references import preprocess_context_references_async
@@ -25,7 +36,7 @@ async def expand_references(text, *, cwd, context_length, plugins=True):
         result = await (expand(text) if plugins else expand(text, plugins=False))
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
-        return text, None
+        return _not_expanded(text, plugins), None
     if result.blocked:
         return text, "\n".join(result.warnings) or t("gateway.notify.context_injection_refused")
     return (result.message if result.expanded else text), None
@@ -44,14 +55,14 @@ def _inbound_cwd(runner, source):
     return terminal_env("TERMINAL_CWD", os.path.expanduser("~"))
 
 
-async def inbound_references(runner, source, session_key, text):
+async def inbound_references(runner, source, session_key, text, message_id=None):
     """``expand_references`` for an inbound turn: a local session's policy cwd, else the terminal cwd."""
     try:
         cwd = _inbound_cwd(runner, source)
-        context_length = await runner._inbound_model_context_length(source, session_key)
+        context_length = await runner._inbound_model_context_length(source, session_key, message_id)
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
-        return text, None
+        return _not_expanded(text), None
     return await expand_references(text, cwd=cwd, context_length=context_length)
 
 
@@ -68,11 +79,12 @@ async def turn_references(runner, event, source, session_key, text):
     if "@" not in target:
         return text
     if source.platform == Platform.LOCAL:
-        expanded, refusal = await inbound_references(runner, source, session_key, target)
+        expanded, refusal = await inbound_references(runner, source, session_key, target, event.message_id)
         if refusal is not None:
             event._gateway_turn_refusal = refusal
             return None
-    elif (expanded := await runner._expand_inbound_context_references(source, session_key, target)) is None:
+    elif (expanded := await runner._expand_inbound_context_references(
+            source, session_key, target, event.message_id)) is None:
         return None
     if api_text is None:
         return expanded
@@ -102,7 +114,7 @@ async def managed_turn_text(authority, row, policy):
             provider=policy.provider or '', config_context_length=pinned if isinstance(pinned, int) else None)
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
-        return text, None
+        return _not_expanded(text, not policy.ignore_user_config), None
     return await expand_references(text, cwd=policy.cwd, context_length=context_length,
                                    plugins=not policy.ignore_user_config)
 
