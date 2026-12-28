@@ -408,25 +408,31 @@ async def _resolve_slack_user_target(token, chat_id):
         return None, _error(f"Slack DM resolution failed: {e}")
 
 
-# "ephemeral connect (may re-init E2EE per send, see #46310)",
-async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, thread_id=None):
-    """Matrix adapter send (native media preserved). Prefer the live gateway adapter's persistent
-    olm/megolm session: ephemeral per-send connects re-init E2EE and claim one-time keys, which
-    under bursts exhausts recipient OTKs and silently drops messages — ephemeral is cron-only.
-
-    When a live gateway adapter is available (i.e. the tool runs inside a running gateway), the persistent
-    connection is reused — one olm/megolm session for all sends. This avoids per-message E2EE re-init storms
-    that exhaust recipient OTKs and silently drop messages (issue #46310).
+async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, thread_id=None,
+                                   force_document=False):
+    """Matrix adapter send (native media preserved) through the one client that owns the crypto store:
+    the live adapter on the gateway's loop when this process is the gateway, else the running gateway
+    over its control socket. An ephemeral connect happens only when no gateway runs: beside one it
+    reuses Olm ratchet steps, so the user's devices cannot decrypt later replies, and per-send E2EE
+    re-inits exhaust recipient one-time keys (#46310).
     """
     media_files = media_files or []
     metadata = {"thread_id": thread_id} if thread_id else None
     from gateway.config import Platform
-    _, live_adapter = _live_adapter(Platform.MATRIX, lookup_failed_warning=(
-        "Matrix: live gateway adapter lookup failed; falling back to an "
-        "ephemeral connect (may re-init E2EE per send)"))
+    runner, live_adapter = _live_adapter(Platform.MATRIX, lookup_failed_warning=(
+        "Matrix: live gateway adapter lookup failed; sending over the gateway control socket"))
     if live_adapter is not None:
         # Owned by the gateway — must NOT be disconnected (return before the ephemeral ``finally``).
-        return await _matrix_send_core(live_adapter, chat_id, message, media_files, metadata)
+        from tools.send_message_tool import _dispatch_on_gateway_loop
+        return await _dispatch_on_gateway_loop(
+            runner, lambda: _matrix_send_core(live_adapter, chat_id, message, media_files, metadata,
+                                              force_document=force_document),
+            "Matrix send: failed to schedule on the gateway loop")
+    from gateway.matrix_send_relay import relay_matrix_delivery
+    relayed = await asyncio.to_thread(relay_matrix_delivery, chat_id, message, media_files=media_files,
+                                      thread_id=thread_id, force_document=force_document)
+    if relayed is not None:
+        return relayed
     try:
         from plugins.platforms.matrix.adapter import MatrixAdapter
     except ImportError:
@@ -436,7 +442,8 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     try:
         if not await adapter.connect():
             return _error("Matrix connect failed")
-        return await _matrix_send_core(adapter, chat_id, message, media_files, metadata)
+        return await _matrix_send_core(adapter, chat_id, message, media_files, metadata,
+                                       force_document=force_document)
     except Exception as e:
         return _error(f"Matrix send failed: {e}")
     finally:
@@ -444,7 +451,7 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
             await adapter.disconnect()
 
 
-async def _matrix_send_core(adapter, chat_id, message, media_files, metadata):
+async def _matrix_send_core(adapter, chat_id, message, media_files, metadata, *, force_document=False):
     """Core send logic shared by live and ephemeral Matrix adapters."""
     last_result = None
     if message.strip():
@@ -455,7 +462,8 @@ async def _matrix_send_core(adapter, chat_id, message, media_files, metadata):
         if not os.path.exists(media_path):
             return _error(f"Media file not found: {media_path}")
         ext = os.path.splitext(media_path)[1].lower()
-        method, _ = _adapter_media_method(ext, (ext in _VOICE_EXTS and is_voice) or ext in _AUDIO_EXTS)
+        method, _ = _adapter_media_method(
+            ext, (ext in _VOICE_EXTS and is_voice) or ext in _AUDIO_EXTS, force_document)
         last_result = await getattr(adapter, method)(chat_id, media_path, metadata=metadata)
         if not last_result.success:
             return _error(f"Matrix media send failed: {last_result.error}")

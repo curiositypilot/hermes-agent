@@ -599,8 +599,8 @@ async def _send_chunks(chunks, send_one):
     result = None
     # --- Matrix: route ALL sends through the native adapter so text is encrypted in E2EE rooms too (issue:
     # text-only sends arrived with a red padlock because they took the raw-HTTP standalone path). The
-    # adapter reuses the live gateway's E2EE session when available (#46310) and falls back to an
-    # encryption-aware ephemeral adapter for standalone/cron. ---
+    # sender uses the live gateway's E2EE session, in process or over its control socket (#46310), and
+    # connects an encryption-aware ephemeral adapter only when no gateway runs. ---
     for i, chunk in enumerate(chunks):
         result = await send_one(chunk, i == len(chunks) - 1)
         if isinstance(result, dict) and result.get("error"):
@@ -669,7 +669,7 @@ def _via_adapter_route(p, pc, cid, chunk, media, tid, fd):
 # plugin's standalone sender. Names resolve at call time so tests can monkeypatch the senders.
 _CHUNKED_ROUTES = {
     "matrix": (False, [], lambda p, pc, cid, chunk, media, tid, fd: _send_matrix_via_adapter(
-        pc, cid, chunk, media_files=media, thread_id=tid)),
+        pc, cid, chunk, media_files=media, thread_id=tid, force_document=fd)),
     "slack": (False, [], _via_adapter_route),
     "wecom": (True, None, _via_adapter_route)}
 
