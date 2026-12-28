@@ -1311,9 +1311,11 @@ def check_card_workspace(task: Any, *places: Path) -> None:
 def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
     """Dispatcher side, before it spawns the thin client: the worker-log note.
 
+    First moves new intakes out of ``data/intake-new``, whether or not the card is sandboxed.
+
     The thin client is never wrapped (it holds no agent and must reach ``gateway.sock``). When the
-    sandbox applies to the task and ``bwrap`` is missing or too old, a listed folder or SSH key is refused,
-    the tenant has no usable name for its private caches, the card's intake is still being filed, or
+    card's intake is still being filed, or the sandbox applies to the task and ``bwrap`` is missing or too
+    old, a listed folder or SSH key is refused, the tenant has no usable name for its private caches, or
     ``kanban.egress.mode`` is ``enforce`` (not implemented),
     raise :class:`SandboxUnavailable` here,
     so the dispatcher defers the spawn as an infrastructure refusal (the card keeps its retry
@@ -1322,26 +1324,29 @@ def thin_client_preflight(task: Any, board: Optional[str] = None) -> bytes:
     """
     if os.name == "nt":
         return b""
+    from hermes_cli.kanban_sandbox_records import adopt_drops, own_records, require_filed
+    from hermes_constants import get_default_hermes_root
+    root = Path(get_default_hermes_root())
+    # Before any card, one that runs on the host too: once it writes to its intake's folder, the drop stays out.
+    adopt_drops(root)
     cfg = _kanban_config()
     if _tenant_sandbox_mode(cfg, task.tenant) != SANDBOX_BWRAP:
+        require_filed(root, task)
         return b""
     exempt = sandbox_exempt_skill(cfg, getattr(task, "skills", None))
     if exempt:
+        require_filed(root, task)
         return _exempt_note(exempt)
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise SandboxUnavailable("kanban.sandbox=bwrap but `bwrap` is not on PATH (apt install bubblewrap)")
     _require_bind_fd(bwrap)
     resolve_egress_mode(cfg)
-    from hermes_cli.kanban_sandbox_records import adopt_drops, own_records
-    from hermes_constants import get_default_hermes_root
-    root = Path(get_default_hermes_root())
     resolve_private_paths(tenant_private_paths(cfg, task.tenant), tenant=task.tenant, hermes_root=root,
                           home=Path.home(), runtime_dir=os.environ.get("XDG_RUNTIME_DIR"),
                           granted=_listed_folders(cfg, task.tenant, root))
     resolve_private_caches(tenant=task.tenant, hermes_root=root, home=Path.home())
     resolve_ssh_keys(card_ssh_keys(cfg, task.id), Path.home())
-    adopt_drops(root)
     own_records(root, task.id, board)
     return b""
 
