@@ -1281,20 +1281,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             max_iterations = room.max_iterations
             ctx.enabled_toolsets = list(room.enabled_toolsets)
         try:
-            from gateway.session_api_turn import resolve_api_runtime
-            model, runtime_kwargs = resolve_api_runtime(
-                runner, source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config)
-            # Stashed by _resolve_session_agent_runtime when the primary's credentials failed and a
-            # fallback was resolved before any agent exists (#74349); one-shot per turn.
-            pending_fallback_notice = getattr(runner, "_pre_agent_fallback_notice", None)
-            runner._pre_agent_fallback_notice = None
+            # The route the turn starts from, and the notice of a fallback resolved for it before any agent exists.
+            from gateway.session_cli_turn import one_turn_route, turn_start_route
+            model, runtime_kwargs, pending_fallback_notice = turn_start_route(self)
             if policy and policy.model and not pending_fallback_notice:
                 # The frozen route's model, unless resolution just fell back: the fallback entry's
                 # model is the one this agent must send (#112600).
                 from gateway.session_authorities import active_authority
                 model = policy.current_model(active_authority(runner))
             # The classic CLI's `/model --once` / `/moa`: this admission only, nothing persisted.
-            from gateway.session_cli_turn import one_turn_route
             model, runtime_kwargs = one_turn_route(self, policy, model, runtime_kwargs)
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
