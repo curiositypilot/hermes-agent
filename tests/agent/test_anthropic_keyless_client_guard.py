@@ -200,3 +200,44 @@ def test_model_cooldown_reads_as_quota_and_missing_login_does_not(benched_opus_h
     with pytest.raises(AuthError, match=NO_CREDENTIALS) as missing:
         _anthropic_token_or_raise(model=OPUS)
     assert not is_rate_limited_auth_error(missing.value)
+
+
+DEAD_LOGIN = "^Anthropic login expired or was revoked"
+_DEAD = {"last_status": "dead", "last_error_code": 401, "last_error_reason": "authentication_error", "model_cooldowns": {}}
+
+
+@pytest.mark.parametrize("model", [OPUS, None])
+def test_dead_login_asks_for_a_new_login(benched_opus_home, model):
+    """2026-12-27 17:01 to 2026-12-28 12:16: the only row was DEAD, yet every caller read a rate limit."""
+    from cron.incidents import _classify_failure_type
+    from cron.scheduler_failure_copy import classify_cron_failure_reason
+    from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+    from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from hermes_cli.runtime_provider import _anthropic_token_or_raise
+    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+
+    _rewrite_row(benched_opus_home, **_DEAD, last_status_at=time.time())
+    with pytest.raises(AuthError, match=DEAD_LOGIN) as dead:
+        _anthropic_token_or_raise(model=model)
+    assert dead.value.relogin_required and dead.value.provider == "anthropic"
+    assert "rate-limited" not in str(dead.value)
+    assert not is_rate_limited_auth_error(dead.value)
+    assert turn_exit_code(None, kanban_worker=True, **credential_failure_flags(dead.value)) == KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    assert _classify_failure_type(str(dead.value)) == "auth"
+    assert classify_cron_failure_reason(str(dead.value), "anthropic") == "auth"
+
+
+def test_dead_row_beside_a_benched_live_row_stays_a_rate_limit(benched_opus_home):
+    from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+    from hermes_cli.runtime_provider import _anthropic_token_or_raise
+
+    path = benched_opus_home / "auth.json"
+    data = json.loads(path.read_text())
+    live = data["credential_pool"]["anthropic"][0]
+    dead = {**live, **_DEAD, "id": "oat0", "label": "old", "access_token": "old-fixture",
+            "refresh_token": "old-refresh", "last_status_at": time.time()}
+    data["credential_pool"]["anthropic"] = [dead, {**live, "priority": 1}]
+    path.write_text(json.dumps(data))
+    with pytest.raises(AuthError, match=RATE_LIMITED) as benched:
+        _anthropic_token_or_raise(model=OPUS)
+    assert is_rate_limited_auth_error(benched.value)

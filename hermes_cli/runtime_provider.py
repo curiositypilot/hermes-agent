@@ -357,6 +357,9 @@ _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 _NO_ANTHROPIC_CREDENTIALS_MSG = ("No Anthropic credentials found. Run 'hermes auth add anthropic' to sign in, "
                                  "or set ANTHROPIC_TOKEN / ANTHROPIC_API_KEY.")
 
+_DEAD_ANTHROPIC_LOGIN_MSG = ("Anthropic login expired or was revoked (authentication failed); waiting will not help. "
+                             "Run 'hermes auth add anthropic' to sign in again (see `hermes auth list`).")
+
 
 def _runtime(provider: str, api_mode: str, base_url: Any, api_key: Any, **extra: Any) -> dict[str, Any]:
     """Build a resolved-runtime dict; ``extra`` carries source/requested_provider/provider-specific keys."""
@@ -460,10 +463,20 @@ def _anthropic_bench_message(model: str) -> str | None:
     return message + "; Claude models not listed here are not benched (see `hermes auth list`)."
 
 
+def _anthropic_login_is_dead() -> bool:
+    """Whether the pool holds a permanently rejected login and no live row with a token."""
+    entries = load_pool("anthropic").entries()
+    return any(entry.last_status == STATUS_DEAD for entry in entries) and not any(
+        entry.last_status != STATUS_DEAD and str(entry.runtime_api_key or "").strip() for entry in entries)
+
+
 def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     from agent.anthropic_credentials import resolve_anthropic_token
     token = resolve_anthropic_token(model=model)
     if not token:
+        if _anthropic_login_is_dead():
+            raise AuthError(_DEAD_ANTHROPIC_LOGIN_MSG, provider="anthropic", code="anthropic_login_dead",
+                            relogin_required=True)
         # A benched key is not a missing credential; telling the user to re-authenticate
         # would send them chasing a cooldown that lifts on its own.
         if model and (benched := _anthropic_bench_message(model)):
