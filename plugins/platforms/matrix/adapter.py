@@ -79,6 +79,7 @@ from gateway.platforms.base import (
 from gateway.platforms.base import transcode_to_ogg_opus
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker
+from plugins.platforms.matrix.adapter_store_lock import MatrixStoreLockMixin
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -791,7 +792,7 @@ def ensure_matrix_deps() -> bool:
     return True
 
 
-class MatrixAdapter(BasePlatformAdapter):
+class MatrixAdapter(MatrixStoreLockMixin, BasePlatformAdapter):
     """Gateway adapter for Matrix (any homeserver)."""
     serial_receive_loop = True  # _sync_loop reads the next sync only after this sync's handlers return
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
@@ -1101,12 +1102,14 @@ class MatrixAdapter(BasePlatformAdapter):
             "Matrix: cannot upload device keys for %s: %s. Try generating a new access token to get a fresh device.",
             client.device_id)
 
-    @staticmethod
-    async def _abort_connect(api: Any, crypto_db: Any = None) -> bool:
+    async def _abort_connect(self, api: Any, crypto_db: Any = None) -> bool:
         """Close what connect() opened so far; always False so callers can ``return await``."""
-        if crypto_db is not None:
-            await crypto_db.stop()
-        await api.session.close()
+        try:
+            if crypto_db is not None:
+                await crypto_db.stop()
+            await api.session.close()
+        finally:
+            self._release_matrix_store_lock()
         return False
 
     async def _connect_authenticate(self, client: Any, api: Any) -> bool:
@@ -1198,6 +1201,8 @@ class MatrixAdapter(BasePlatformAdapter):
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
                 logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
                 (self._store_dir / "crypto_store.pickle").unlink()
+            if not await asyncio.to_thread(self._acquire_matrix_store_lock):
+                return await self._abort_connect(api)
             crypto_db = Database.create(
                 f"sqlite:///{self._crypto_db_path}", upgrade_table=PgCryptoStore.upgrade_table)
             await crypto_db.start()
@@ -1246,6 +1251,10 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _e2ee_setup_failed(self, what: str, exc: Exception, api: Any) -> bool:
         """Optional mode: log + disable E2EE and return True; required mode: close + return False."""
+        if self._crypto_db is not None:
+            with suppress(Exception):
+                await self._crypto_db.stop()
+        self._release_matrix_store_lock()
         if self._e2ee_mode == "optional":
             logger.warning(
                 "Matrix: failed to %s optional E2EE client; continuing without encrypted-room "
@@ -1355,6 +1364,12 @@ class MatrixAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        try:
+            await self._disconnect_client()
+        finally:
+            self._release_matrix_store_lock()
+
+    async def _disconnect_client(self) -> None:
         self._closing = True
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
