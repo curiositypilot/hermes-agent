@@ -9,8 +9,11 @@ admission's execution only, never for a later turn.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+import logging
 
 from hermes_state_runtime import RuntimeStoreError
+
+logger = logging.getLogger(__name__)
 
 _SUBMIT_FIELDS = ('turn_author', 'api_text', 'model_override', 'clarify_batch')
 _API_TEXT_LIMIT = 1_000_000
@@ -186,6 +189,33 @@ def take_cli_result_fields(result, *, aux_before=None, session_db=None, session_
         _attach_auxiliary_usage(holder, session_db, aux_before, fallback_session_id=session_id)
         fields['auxiliary_usage'] = holder.get('auxiliary_usage') or {}
     return fields
+
+
+def turn_start_route(turn):
+    """``(model, runtime_kwargs, fallback_notice)`` the turn starts from: ``resolve_api_runtime``'s route and
+    the notice of a fallback resolved for it before any agent exists (#74349, one-shot per turn).
+
+    ``/model --once`` with a provider and ``/moa`` do not depend on that route. When it is refused or fell
+    back, the turn starts from the configured model and an empty runtime, which ``one_turn_route`` fills or
+    refuses with the named provider's own error. A launch-policy refusal (``RuntimeStoreError``, not a
+    ``RuntimeError``) still refuses every turn."""
+    from gateway.run import _resolve_gateway_model, _runtime_agent_kwargs
+    from gateway.session_api_turn import resolve_api_runtime
+    ctx, runner = turn._ctx, turn._runner
+    provider = (cli_turn(ctx.inbound_message_id).get('model_override') or {}).get('provider')
+    try:
+        model, runtime_kwargs = resolve_api_runtime(
+            runner, source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config)
+        notice = getattr(runner, '_pre_agent_fallback_notice', None)
+        if not (notice and provider):
+            return model, runtime_kwargs, notice
+    except RuntimeError as exc:
+        if not provider:
+            raise
+        logger.info('Session route unavailable (%s); the turn runs on its own provider %s', exc, provider)
+    finally:
+        runner._pre_agent_fallback_notice = None
+    return _resolve_gateway_model(ctx.user_config), _runtime_agent_kwargs({}), None
 
 
 def one_turn_route(turn, policy, model, runtime_kwargs):
