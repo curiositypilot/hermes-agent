@@ -339,6 +339,12 @@ NON_MESSAGING_SESSION_SURFACES = frozenset({
 })
 
 
+# Surfaces whose session ends with its turn although the channel can still push (a webhook delivery:
+# ``webhook_ingress.finalize_webhook``).  A completion arriving later opens a new session that never saw
+# the delivery's prompt, so work the turn starts has to report inside the turn.
+TURN_SCOPED_SESSION_SURFACES = frozenset({"webhook"})
+
+
 def session_is_messaging_surface() -> bool:
     """Whether this turn is delivered over a human messaging channel (checks
     ``HERMES_PLATFORM``, then the session platform, then the session source)."""
@@ -369,6 +375,14 @@ def async_delivery_supported() -> bool:
         return False
     value = _SESSION_ASYNC_DELIVERY.get()
     return True if value is _UNSET else bool(value)
+
+
+def completion_reaches_session() -> bool:
+    """Whether a background completion can resume THIS session after its turn: the channel can wake a
+    later turn (:func:`async_delivery_supported`) and the session outlives this one.  Reads only the
+    bound platform, so a subprocess never inherits its parent turn's lifetime from the environment."""
+    return (async_delivery_supported()
+            and bound_session_env("HERMES_SESSION_PLATFORM").lower() not in TURN_SCOPED_SESSION_SURFACES)
 
 
 def session_history_delivery_supported() -> bool:

@@ -193,3 +193,17 @@ class TestTerminalNotifyGate:
         from tools.process_manage_tool import PROCESS_SCHEMA
         assert f"{PROCESS_SCHEMA['name']}(action=" in d["notify_unsupported"]
         assert len(process_registry.pending_watchers) == 0
+
+
+def test_webhook_keeps_push_and_its_cron_origin():
+    """A webhook session ends with its turn, but its channel still pushes: a job made there reports back to it."""
+    from cron.job_args import _origin_from_env
+
+    tokens = set_session_vars(platform="webhook", chat_id="webhook:fixture:d1", session_key="k", async_delivery=True)
+    try:
+        assert async_delivery_supported() is True
+        origin = _origin_from_env()
+    finally:
+        clear_session_vars(tokens)
+    assert origin is not None
+    assert (origin["platform"], origin["chat_id"]) == ("webhook", "webhook:fixture:d1")

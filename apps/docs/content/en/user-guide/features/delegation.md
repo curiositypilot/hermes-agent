@@ -723,10 +723,17 @@ delegation:
 - **`auto`:** a messaging chat whose resolved `display.interim_assistant_messages` is off
   (global value, `display.platforms.<platform>` override or the platform's default) joins
   its children inside the turn. The parent waits in the `delegate_task` call, gets the
-  results there, and sends one completed answer. Chats with interim messages on, the API
-  server, local sessions and webhooks keep background delegation.
+  results there, and sends one completed answer. A webhook delivery always joins, because its
+  session ends with its turn. Chats with interim messages on, the API server and local
+  sessions keep background delegation.
 - **`inline`:** every gateway session joins its children inside the turn.
-- **`background`** (alias `async`): every gateway session keeps background delegation.
+- **`background`** (alias `async`): every gateway session keeps background delegation. On a
+  webhook the result then arrives as a separate message from a new session that has not seen
+  the original event.
+
+For the same reason a webhook session's background `terminal` call drops
+`notify_on_complete` and `watch_patterns` in every mode and tells the agent to wait for the
+process instead.
 
 An inline session's `delegate_task` says results return in the call and leaves out the
 live-control parameters (`action` list/steer/stop, `subagent_id`, `message`), the same

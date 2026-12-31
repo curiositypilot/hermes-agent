@@ -6,6 +6,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from gateway.session_context import NON_MESSAGING_SESSION_SURFACES, TURN_SCOPED_SESSION_SURFACES
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
 from hermes_cli.config import resolve_turn_limit
 from hermes_cli.config_read_errors import FailedConfigRead, _backups_dir_display
@@ -134,13 +135,16 @@ def gateway_delegation_inline(user_config: Any, platform_key: str, *, interim_en
     ``auto`` (default) joins on a human chat whose interim assistant messages are off (the gateway's resolved
     ``display.interim_assistant_messages``, platform overrides included): there the "status, end your turn" reply
     the background path asks for would be delivered as the turn's answer, then the real answer as a second message.
-    API, local and webhook surfaces keep the background path under ``auto``."""
-    from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
+    It also joins on a surface whose session ends with its turn (a webhook delivery), where a later result would
+    open a new session that never saw the task. API and local surfaces keep the background path under ``auto``."""
     section = user_config.get("delegation") if isinstance(user_config, dict) else None
     mode = str(section.get("gateway_mode") or "auto").strip().lower() if isinstance(section, dict) else "auto"
     if mode in _GATEWAY_MODES:
         return _GATEWAY_MODES[mode]
-    return not interim_enabled and str(platform_key or "").lower() not in NON_MESSAGING_SESSION_SURFACES
+    platform = str(platform_key or "").lower()
+    if platform in TURN_SCOPED_SESSION_SURFACES:
+        return True
+    return not interim_enabled and platform not in NON_MESSAGING_SESSION_SURFACES
 
 # Set by the gateway around building a session's agent; read once by that agent's first tool build.
 _GATEWAY_DELEGATION_INLINE: ContextVar[bool] = ContextVar("hermes_gateway_delegation_inline", default=False)

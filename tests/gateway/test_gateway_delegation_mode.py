@@ -399,10 +399,23 @@ async def test_a_heartbeat_built_agent_pins_the_configured_mode_across_a_restart
     assert len(dispatches) == 2 and chat.sent[-1] == PAUSE
 
 
-@pytest.mark.parametrize("platform_key", ["api_server", "local", "webhook"])
+@pytest.mark.parametrize("platform_key", ["api_server", "local"])
 def test_auto_never_joins_on_a_surface_that_is_not_a_chat(platform_key):
-    """``auto`` is about a pause message reaching a person: API, local and webhook turns keep today's path."""
+    """``auto`` is about a pause message reaching a person: API and local turns keep today's path."""
     from agent.subagents.config import gateway_delegation_inline
 
     assert gateway_delegation_inline(_interim(False), platform_key, interim_enabled=False) is False
     assert gateway_delegation_inline({"delegation": {"gateway_mode": "inline"}}, platform_key, interim_enabled=True)
+
+
+@pytest.mark.parametrize("interim_enabled", [True, False])
+def test_auto_joins_on_a_webhook_whatever_its_interim_setting(interim_enabled):
+    """A webhook delivery's session ends with its turn, so only an explicit ``background`` detaches there."""
+    from agent.subagents.config import gateway_delegation_inline
+
+    def resolve(config):
+        return gateway_delegation_inline(config, "webhook", interim_enabled=interim_enabled)
+
+    assert resolve({}) is True
+    assert resolve({"delegation": {"gateway_mode": "inline"}}) is True
+    assert resolve({"delegation": {"gateway_mode": "background"}}) is False
