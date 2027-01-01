@@ -81,3 +81,30 @@ def test_granting_the_code_folder_itself_opens_it(tmp_path):
     assert kbs.project_code_dirs([code.parent], host.home) == [code]
     assert kbs.project_code_dirs([code], host.home) == []
     assert kbs.project_code_dirs([code.parent, code], host.home) == []
+
+
+READ = ("import sys\n"
+        "for p in sys.argv[1:]:\n"
+        "    try: print('read' if open(p).read() else 'hidden')\n"
+        "    except OSError: print('hidden')\n")
+
+
+@needs_bwrap
+def test_credentials_under_workspace_are_hidden(sandbox_base_dir):
+    host = _bwrap_fake_host(sandbox_base_dir)
+    project = _project(host)
+    note = project / "README.md"
+    secret = [host.home / "workspace" / "backups" / "chat" / ".env",
+              host.home / "workspace" / "archive" / "buzz-removed-2027-01-01" / "secrets" / "owner.nsec",
+              host.home / "workspace" / "projects" / "finance-management" / "secrets" / "bank.pem"]
+    for path in (*secret, note):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    plan = _build(host, [str(project)], [sys.executable, "-c", READ, *map(str, secret), str(note)])
+    try:
+        proc = subprocess.run(plan.argv, capture_output=True, text=True, timeout=60, env=plan.outer_env,
+                              pass_fds=plan.pass_fds, check=False)
+    finally:
+        plan.close()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["hidden"] * len(secret) + ["read"]

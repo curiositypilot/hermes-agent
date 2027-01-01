@@ -167,6 +167,12 @@ MASKED_HERMES_FILES = (
     "data/memory-view/owner-token",
 )
 # state.db*: the chat history, with its -wal and -shm.
+# Keys and old copies of private data under ~/workspace, as globs relative to the home folder. Only whole
+# folders that no grant contains: a mask inside a granted folder refuses the grant. A secret file inside a
+# project's folder goes to secrets/sandbox-hidden instead, with a link at its old place.
+MASKED_WORKSPACE_DIR_GLOBS = (
+    "workspace/backups", "workspace/archive/buzz-removed-*", "workspace/projects/finance-management/secrets",
+)
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*", "state.db*", "profiles/*/state.db*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 # uv's Pythons and tools, home-relative. The host runs them, so no bind makes them writable.
@@ -569,6 +575,7 @@ def _mask_candidates(hermes_root: Path, home: Path, *, runtime_dir: Optional[str
     dirs += _hidden_copy_dirs(hermes_root)  # the assignee's own profile too, unlike the loop below
     if runtime_dir:
         dirs.append(Path(runtime_dir))
+    dirs += [Path(p) for g in MASKED_WORKSPACE_DIR_GLOBS for p in sorted(glob.glob(str(home / g)))]
     files = [hermes_root / f for f in MASKED_HERMES_FILES]
     for pattern in (*MASKED_HERMES_GLOBS, *SOCKET_GLOBS):
         files.extend(Path(p) for p in sorted(glob.glob(str(hermes_root / pattern))))
