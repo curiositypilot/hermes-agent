@@ -195,6 +195,7 @@ def _cron_job(h: Home, canary: str, name: str, *extra: str) -> str:
     return hit.group(1)
 
 
+@pytest.mark.skip(reason="cron data_class is postponed with the cron area; re-enable with the cron port")
 def test_cron_job_data_class_refuses_fallback_through_warm_gateway(tmp_path) -> None:
     with _dead_primary() as primary, FakeLLMServer(default_text=FALLBACK_TEXT) as fallback:
         cfg = custom_chat_config(primary.base_url)
