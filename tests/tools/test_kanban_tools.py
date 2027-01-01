@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 
 import pytest
 
@@ -81,8 +82,19 @@ def test_show_defaults_to_env_task_id(worker_env):
     assert "task" in d
     assert d["task"]["id"] == worker_env
     assert d["task"]["status"] == "running"
+    assert d["task"]["data_class_resolved"] == "internal"
     assert "worker_context" in d
     assert "runs" in d
+
+
+def test_create_accepts_data_class_tool_argument(worker_env):
+    from tools import kanban_tools as kt
+
+    result = json.loads(kt._handle_create({
+        "title": "child inherits policy", "assignee": "test-worker", "data_class": "internal",
+    }))
+    assert result["ok"] is True
+    assert result["data_class"] == "internal"
 
 
 def test_show_bare_call_outside_worker_returns_orientation_not_error(monkeypatch, worker_env):
@@ -142,6 +154,22 @@ def test_kanban_task_id_descriptions_state_the_non_worker_case():
             schema["name"], "must state what a non-worker bare call does (#91431)")
         seen.append(schema["name"])
     assert "kanban_show" in seen
+
+
+def test_kanban_schemas_carry_the_rules_moved_out_of_the_protocol():
+    """Rules cut from KANBAN_GUIDANCE now live only in the tool schemas (intake t_125e8cdc)."""
+    from tools import kanban_tools_schemas as kts
+
+    props = kts.KANBAN_COMPLETE_SCHEMA["parameters"]["properties"]
+    assert "Paths in metadata are not uploaded" in props["artifacts"]["description"]
+    assert "only to its own task" in kts.KANBAN_ATTACH_SCHEMA["description"]
+    assert "kanban_attach" in kts.KANBAN_COMMENT_SCHEMA["description"]
+    assignee = kts.KANBAN_CREATE_SCHEMA["parameters"]["properties"]["assignee"]["description"]
+    assert "hermes profile list" in assignee
+    for attr, schema in vars(kts).items():
+        if attr.startswith("KANBAN_") and attr.endswith("_SCHEMA"):
+            board = schema["parameters"]["properties"]["board"]["description"]
+            assert "HERMES_KANBAN_DB" in board and "HERMES_KANBAN_BOARD" in board, attr
 
 
 def test_list_filters_tasks(monkeypatch, worker_env):
@@ -258,6 +286,25 @@ def test_complete_reports_registered_attachments(worker_env):
     assert readback["attachments"] == d["attachments"]
 
 
+def test_complete_refuses_missing_artifact_and_stays_in_flight(worker_env, tmp_path):
+    """A declared path that cannot be copied refuses the call; the error tells
+    the worker the task is still in-flight, never that a scratch dir was kept
+    (worktree and dir cards have none)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    out = json.loads(kt._handle_complete({
+        "summary": "done",
+        "artifacts": [str(tmp_path / "cache" / "scratch" / "gone.png")],
+    }))
+    assert "still in-flight" in out["error"]
+    assert "not found" in out["error"]
+    assert "scratch workspace was kept" not in out["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "running"
+
+
 def test_request_review_rejects_unknown_reviewer_without_mutation(monkeypatch, worker_env, tmp_path):
     """#106163: a non-profile ``reviewer`` (e.g. the literal "reviewer") must be
     refused with an error the model sees, leaving the task running under the
@@ -298,6 +345,46 @@ def test_request_review_accepts_installed_profile(monkeypatch, worker_env, tmp_p
     with kbc.connect() as conn:
         task = kb.get_task(conn, worker_env)
         assert (task.status, task.assignee) == ("review", "verifier")
+
+
+def _bind_worker(monkeypatch, conn, tid):
+    """Point the worker env at ``tid``'s live run (what the dispatcher pins at spawn)."""
+    from hermes_cli import kanban_db as kb
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.get_task(conn, tid).current_run_id))
+
+
+def test_block_schedule_request_changes_stamp_worker_session_id(monkeypatch, worker_env):
+    """Every worker transition that closes a run names the worker session, so the
+    run gets its token usage (only complete/request_review did, t_c530d54c)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "s_worker")
+    out = json.loads(kt._handle_block({"reason": "need a decision", "kind": "needs_input"}))
+    assert out.get("ok") is True, out
+    with kbc.connect() as conn:
+        assert kb.latest_run(conn, worker_env).metadata["worker_session_id"] == "s_worker"
+        sched = kb.create_task(conn, title="sched", assignee="test-worker")
+        kb.claim_task(conn, sched)
+        _bind_worker(monkeypatch, conn, sched)
+    out = json.loads(kt._handle_schedule({"reason": "until 2099-01-01: wait"}))
+    assert out.get("ok") is True, out
+    with kbc.connect() as conn:
+        assert kb.latest_run(conn, sched).metadata["worker_session_id"] == "s_worker"
+        rev = kb.create_task(conn, title="rev", assignee="test-worker")
+        kb.claim_task(conn, rev)
+        assert kb.request_review(conn, rev, summary="ready",
+                                 expected_run_id=kb.get_task(conn, rev).current_run_id)
+        assert kb.claim_review_task(conn, rev, claimer="reviewer:1") is not None
+        _bind_worker(monkeypatch, conn, rev)
+    monkeypatch.setenv("HERMES_SESSION_ID", "s_reviewer")
+    out = json.loads(kt._handle_request_changes({"reason": "add a regression test"}))
+    assert out.get("ok") is True, out
+    with kbc.connect() as conn:
+        run = kb.latest_run(conn, rev)
+        assert (run.outcome, run.metadata["worker_session_id"]) == ("changes_requested", "s_reviewer")
 
 
 def test_unbound_worker_cannot_mutate_card(monkeypatch, worker_env):
@@ -444,18 +531,18 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
     reason = "waiting for reconnect"
     entry = registry.get_entry("kanban_schedule")
     assert entry is not None and entry.toolset == "kanban"
-    out = json.loads(entry.handler({"reason": reason}))
+    out = json.loads(entry.handler({"reason": reason, "until": "2099-01-01"}))
 
     assert out == {
         "ok": True, "task_id": worker_env, "run_id": out["run_id"],
-        "status": "scheduled", "reason": reason,
+        "status": "scheduled", "reason": reason, "until": "2099-01-01", "then": "ask",
     }
     with kbc.connect() as conn:
         assert kb.get_task(conn, worker_env).status == "scheduled"
         run = kb.latest_run(conn, worker_env)
         assert (run.outcome, run.summary) == ("scheduled", reason)
         assert any(
-            event.kind == "scheduled" and event.payload == {"reason": reason}
+            event.kind == "scheduled" and event.payload.get("reason") == reason
             for event in kb.list_events(conn, worker_env)
         )
 
@@ -716,6 +803,123 @@ def test_heartbeat_extends_claim_expires(worker_env):
         f"claim_expires={after} is suspiciously close to now={now}; "
         f"expected at least now + {kb.DEFAULT_CLAIM_TTL_SECONDS // 2}"
     )
+
+
+# ---------------------------------------------------------------------------
+# record_fallback_from_env: in-process fallback -> provider_fallback event
+# ---------------------------------------------------------------------------
+
+_FB_ARGS = ("custom", "gemini-3.8-flash-tiered", "anthropic", "claude-sonnet-5-5", "rate_limit")
+
+
+def _fallback_events(tid):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect_closing() as conn:
+        return [e for e in kb.list_events(conn, tid) if e.kind == "provider_fallback"]
+
+
+def test_record_fallback_writes_one_run_scoped_event(worker_env):
+    from tools import kanban_tools as kt
+    assert kt.record_fallback_from_env(*_FB_ARGS) is True
+    events = _fallback_events(worker_env)
+    assert len(events) == 1
+    assert events[0].run_id == int(os.environ["HERMES_KANBAN_RUN_ID"])
+    assert events[0].payload == {"from_provider": "custom", "from_model": "gemini-3.8-flash-tiered",
+                                 "to_provider": "anthropic", "to_model": "claude-sonnet-5-5",
+                                 "reason": "rate_limit"}
+
+
+def test_record_fallback_noop_without_env(worker_env, monkeypatch):
+    from tools import kanban_tools as kt
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    assert kt.record_fallback_from_env(*_FB_ARGS) is False
+    monkeypatch.setenv("HERMES_KANBAN_TASK", worker_env)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID")
+    assert kt.record_fallback_from_env(*_FB_ARGS) is False
+    assert _fallback_events(worker_env) == []
+
+
+def test_record_fallback_noop_in_delegated_child(worker_env):
+    from agent.delegation_context import delegated_child_context
+    from tools import kanban_tools as kt
+    with delegated_child_context("child-session"):
+        assert kt.record_fallback_from_env(*_FB_ARGS) is False
+    assert _fallback_events(worker_env) == []
+
+
+def test_record_fallback_wrapper_survives_write_fence(worker_env):
+    """The public wrapper itself returns False (no PermissionError) when write_txn is fenced."""
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    conn = kbc.connect()
+    try:
+        with delegated_child_context("child-session"):
+            assert kbd.record_provider_fallback(
+                conn, worker_env, run_id=int(os.environ["HERMES_KANBAN_RUN_ID"]),
+                payload={"reason": "rate_limit"}) is False
+    finally:
+        conn.close()
+    assert _fallback_events(worker_env) == []
+
+
+def test_record_fallback_skips_stale_run(worker_env, monkeypatch):
+    from tools import kanban_tools as kt
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(int(os.environ["HERMES_KANBAN_RUN_ID"]) + 999))
+    assert kt.record_fallback_from_env(*_FB_ARGS) is False
+    assert _fallback_events(worker_env) == []
+
+
+def test_record_fallback_never_raises_on_missing_db(monkeypatch, tmp_path):
+    from tools import kanban_tools as kt
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_missing")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "1")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "nope" / "kanban.db"))
+    assert kt.record_fallback_from_env(*_FB_ARGS) is False
+    assert not (tmp_path / "nope").exists()
+    # A broken board path must not raise either.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path))
+    assert kt.record_fallback_from_env(*_FB_ARGS) is False
+
+
+def _activate_fallback(reason):
+    """Drive the real AIAgent._try_activate_fallback (zai glm-5.1 -> glm-4.7)."""
+    from unittest.mock import MagicMock, patch
+    from tests.agent.test_fallback_429_after_timeout import _make_agent_with_fallback
+    agent = _make_agent_with_fallback(
+        [{"provider": "zai", "model": "glm-4.7", "base_url": "https://open.bigmodel.cn/api/coding/paas/v4"}])
+    fb_client = MagicMock()
+    fb_client.api_key = "primary-key-abcdef12"
+    fb_client.base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+    fb_client._custom_headers = None
+    fb_client.default_headers = None
+    with (
+        patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, "glm-4.7")),
+        patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
+    ):
+        assert agent._try_activate_fallback(reason) is True
+
+
+@pytest.mark.parametrize("reason,recorded", [(None, ""), ("rate_limit", "rate_limit")])
+def test_try_activate_fallback_records_event(worker_env, reason, recorded):
+    """The real fallback switch writes the event, including the reason=None call sites
+    (turn_empty_response / turn_truncation / turn_response_check)."""
+    from agent.error_classifier import FailoverReason
+    _activate_fallback(FailoverReason(reason) if reason else None)
+    events = _fallback_events(worker_env)
+    assert len(events) == 1
+    p = events[0].payload
+    assert (p["from_model"], p["to_model"], p["reason"]) == ("glm-5.1", "glm-4.7", recorded)
+
+
+def test_try_activate_fallback_without_kanban_env_writes_nothing(worker_env, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    _activate_fallback(None)
+    assert _fallback_events(worker_env) == []
 
 
 def _expire_claim(conn, tid):
@@ -1073,6 +1277,56 @@ def test_worker_can_comment_on_foreign_task(worker_env):
         conn.close()
 
 
+def _comment_target(state: str) -> str:
+    """A foreign task moved into ``state`` through the kanban_db API."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title=f"target-{state}")
+        if state == "running":
+            kb.claim_task(conn, tid)
+        elif state == "blocked":
+            assert kb.block_task(conn, tid, reason="needs a human", kind="needs_input")
+        elif state in ("done", "archived"):
+            assert kb.complete_task(conn, tid, result="shipped")
+            if state == "archived":
+                assert kb.archive_task(conn, tid)
+        assert kb.get_task(conn, tid).status == state
+        return tid
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("state", ["done", "archived"])
+def test_comment_on_done_task_warns_but_writes(worker_env, state):
+    """No worker spawns on a done/archived card, so a hand-off comment there is
+    read by nobody: the result warns, but the comment still lands (record-only
+    notes on done cards are legitimate) — intake t_178afeba."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+    target = _comment_target(state)
+    d = json.loads(kt._handle_comment({"task_id": target, "body": "please fix the run sheet"}))
+    assert d["ok"] is True and d["comment_id"]
+    assert d["status"] == state
+    assert state in d["warning"] and "no worker" in d["warning"] and "kanban_create" in d["warning"]
+    conn = kbc.connect()
+    try:
+        assert [c.body for c in kb.list_comments(conn, target)] == ["please fix the run sheet"]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("state", ["ready", "blocked", "running"])
+def test_comment_on_live_task_has_no_warning(worker_env, state):
+    from tools import kanban_tools as kt
+    target = _comment_target(state)
+    d = json.loads(kt._handle_comment({"task_id": target, "body": "handoff note"}))
+    assert d["ok"] is True and d["comment_id"]
+    assert "warning" not in d and "status" not in d
+
+
 def test_worker_unblock_rejects_foreign_task_id(worker_env):
     """A worker cannot unblock any task — kanban_unblock is orchestrator-only.
 
@@ -1315,7 +1569,7 @@ def test_live_tui_session_key_uses_profile_store(monkeypatch, tmp_path):
 
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: name == "teamx")
     monkeypatch.setattr(profiles_mod, "get_profile_dir", lambda name: str(store))
-    assert kt._live_tui_session_key(stale, "teamx") == live
+    assert kt.live_tui_session_key(stale, "teamx") == live
 
 
 def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
@@ -1333,7 +1587,7 @@ def test_live_tui_session_key_fails_open_to_original_key(monkeypatch):
     # An unresolvable profile also falls through to the default store path.
     import hermes_cli.profiles as profiles_mod
     monkeypatch.setattr(profiles_mod, "profile_exists", lambda name: False)
-    assert kt._live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
+    assert kt.live_tui_session_key("stale-key", "ghost-profile") == "stale-key"
 
 
 def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env, tmp_path):
@@ -1610,3 +1864,107 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# kanban_show dedup: send text once (worker_context), keep anything it cuts
+# ---------------------------------------------------------------------------
+
+def _seed_show(worker_env, *, body=None, comments=(), ended_run=None, events=()):
+    """Write the given card state; ``ended_run`` = kwargs for ``_end_run``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    conn = kbc.connect()
+    try:
+        if body is not None:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (body, worker_env))
+        for text in comments:
+            kb.add_comment(conn, worker_env, author="w", body=text)
+        with kb.write_txn(conn):
+            for kind in events:
+                kb._append_event(conn, worker_env, kind)
+            if ended_run:
+                kb._end_run(conn, worker_env, **ended_run)
+    finally:
+        conn.close()
+
+
+def _show(args=None):
+    from tools import kanban_tools as kt
+    return json.loads(kt._handle_show(args or {}))
+
+
+def test_show_omits_text_worker_context_renders_in_full(worker_env):
+    _seed_show(worker_env, body="short body", comments=("comment one", "comment two"),
+               ended_run={"outcome": "crashed", "summary": "run summary text", "error": "run error text",
+                          "metadata": {"k": "run-meta-value"}})
+    out = _show()
+    assert "body" not in out["task"]
+    assert out["comments"] == []
+    ended = [r for r in out["runs"] if r["ended_at"] is not None]
+    assert ended and all(not ({"summary", "error", "metadata"} & r.keys()) for r in ended)
+    assert ended[0]["outcome"] == "crashed" and ended[0]["id"]
+    assert {"task.body", "comments", "runs.summary/error/metadata"} <= set(out["deduped"])
+    for text in ("short body", "comment one", "comment two", "run summary text",
+                 "run error text", "run-meta-value"):
+        assert text in out["worker_context"]
+
+
+@pytest.mark.parametrize("what", ["body", "comment", "comment_count", "run_summary", "run_metadata"])
+def test_show_keeps_text_worker_context_cuts(worker_env, what):
+    big = 9 * 1024
+    # Table, not an if/elif on ``what`` (HX011). Each row is seed, reader, expected.
+    cases = {
+        "body": (
+            {"body": "B" * big},
+            lambda out, ended: (out["task"]["body"], "task.body" in out.get("deduped", [])),
+            ("B" * big, False),
+        ),
+        "comment": (
+            {"comments": ("C" * (3 * 1024),)},
+            lambda out, ended: out["comments"][0]["body"],
+            "C" * (3 * 1024),
+        ),
+        "comment_count": (
+            {"comments": tuple(f"c{i}" for i in range(31))},
+            lambda out, ended: [c["body"] for c in out["comments"]],
+            [f"c{i}" for i in range(31)],
+        ),
+        "run_summary": (
+            {"ended_run": {"outcome": "crashed", "summary": "S" * (5 * 1024)}},
+            lambda out, ended: ended[0]["summary"],
+            "S" * (5 * 1024),
+        ),
+        "run_metadata": (
+            {"ended_run": {"outcome": "crashed", "metadata": {"m": "M" * (5 * 1024)}}},
+            lambda out, ended: ended[0]["metadata"]["m"],
+            "M" * (5 * 1024),
+        ),
+    }
+    seed, read, expected = cases[what]
+    _seed_show(worker_env, **seed)
+    out = _show()
+    ended = [r for r in out["runs"] if r["ended_at"] is not None]
+    assert read(out, ended) == expected
+
+
+def test_show_raw_returns_full_payload(worker_env):
+    _seed_show(worker_env, body="short body", comments=("a comment",), events=("heartbeat",),
+               ended_run={"outcome": "crashed", "summary": "finished"})
+    out = _show({"raw": True})
+    assert out["task"]["body"] == "short body"
+    assert [c["body"] for c in out["comments"]] == ["a comment"]
+    assert [r["summary"] for r in out["runs"] if r["ended_at"] is not None] == ["finished"]
+    assert any(e["kind"] == "heartbeat" for e in out["events"])
+    assert "deduped" not in out and "heartbeats" not in out
+
+
+def test_show_heartbeats_leave_events(worker_env):
+    _seed_show(worker_env, events=("heartbeat",) * 3 + ("unblocked",))
+    out = _show()
+    assert out["heartbeats"]["count"] == 3 and out["heartbeats"]["last_at"]
+    assert not any(e["kind"] == "heartbeat" for e in out["events"])
+    assert any(e["kind"] == "unblocked" for e in out["events"])
+    assert "events.heartbeat" in out["deduped"]

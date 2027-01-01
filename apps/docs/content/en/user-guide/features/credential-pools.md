@@ -209,7 +209,7 @@ The pool handles different errors differently:
 | **429 Rate Limit** | Retry same key once (transient). Second consecutive 429 rotates to next key; a usage-limit or rejected Claude plan-window 429 rotates at once (see below) | By kind: the provider's reset, 1 hour for a spent allowance, 30s–5 min for a throttle (see below) |
 | **402 Billing/Quota** | Immediately rotate to next key | 1 hour |
 | **401 Auth Expired** | Try refreshing the OAuth token first. Rotate only if refresh fails | 5 minutes |
-| **400 Codex model entitlement** (`The '<model>' model is not supported when using Codex with a ChatGPT account.`) | Bench this key for the rejected model only and rotate to the next key; other models keep using the key. Other 400s never rotate | Until `hermes auth reset` or a re-login with a new token (per model; an entitlement is a plan property, not a window). A caller that names no model still sees the key as available |
+| **400 Codex model entitlement** (`The '<model>' model is not supported when using Codex with a ChatGPT account.`) | Not a bad key: no rotation and no bench. Other 400s never rotate either | The key stays available. A caller that names no model still sees it |
 | **All keys exhausted** | Fall through to `fallback_model` if configured | — |
 
 ### How long a rate-limited key sits out

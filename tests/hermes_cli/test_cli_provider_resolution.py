@@ -769,3 +769,66 @@ def test_custom_endpoint_key_env_is_a_valid_posix_name_for_ip_endpoints():
 
     for identity in ("127.0.0.1_8080", "0.0.0.0", "10.0.0.7:11434", "", "-–-"):
         assert _ENV_VAR_NAME_RE.match(custom_endpoint_key_env(identity)), identity
+
+
+@pytest.mark.parametrize(("benched", "served"), [
+    ({"anthropic", "xai-oauth"}, "openrouter"),
+    ({"anthropic", "xai-oauth", "openrouter"}, None),
+    ({"anthropic"}, "xai-oauth"),
+], ids=["skips_benched", "incident_all_benched", "first_usable"])
+def test_startup_fallback_skips_benched_and_keeps_the_launch_pick(monkeypatch, benched, served):
+    """2026-12-28 04:30:11 UTC: the CLI fell back to a benched xai-oauth and created the gateway
+    session as grok-4.7 on anthropic. The launch pick stays one route; the gateway walks its own chain."""
+    from hermes_cli.cli_init_mixin import _gateway_launch
+    cli = _import_cli()
+    monkeypatch.setattr(cli, "_cprint", lambda *a, **k: None)
+    monkeypatch.setitem(cli.CLI_CONFIG, "fallback_providers", [
+        {"provider": "anthropic", "model": "claude-sonnet-5-6"}, {"provider": "xai-oauth", "model": "grok-4.7"},
+        {"provider": "openrouter", "model": "z-ai/glm-5.3-flash"}])
+
+    def _resolve(requested=None, **kwargs):
+        if requested == "anthropic":
+            raise AuthError("benched", provider="anthropic", code="auth_failed")
+        return {"provider": requested, "api_mode": "chat_completions", "base_url": "https://x.test/v1",
+                "api_key": "k", "source": "test"}
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _resolve)
+    monkeypatch.setattr("hermes_cli.fallback_config.benched_pool_until",
+                        lambda provider, model, pool=None: float("inf") if provider in benched else None)
+    shell = cli.HermesCLI(model="claude-fable-5-2", provider="anthropic", compact=True, max_turns=1)
+    assert shell._ensure_runtime_credentials() is (served is not None)
+    assert shell.requested_provider == (served or "anthropic")
+    launch = _gateway_launch(shell)
+    assert (launch["model"], launch["provider"]) == ("claude-fable-5-2", "anthropic")
+
+
+@pytest.mark.parametrize("swap_fails", [False, True], ids=["switched", "rolled_back"])
+def test_model_switch_after_a_startup_fallback_owns_the_launch_model(monkeypatch, swap_fails):
+    """A /model switch replaces the launch pick kept across a startup fallback; a failed one restores it."""
+    from hermes_cli.cli_init_mixin import _gateway_launch
+    cli = _import_cli()
+    monkeypatch.setattr(cli, "_cprint", lambda *a, **k: None)
+    monkeypatch.setitem(cli.CLI_CONFIG, "fallback_providers", [{"provider": "openrouter", "model": "z-ai/glm-5.3-flash"}])
+
+    def _resolve(requested=None, **kwargs):
+        if requested == "anthropic":
+            raise AuthError("benched", provider="anthropic", code="auth_failed")
+        return {"provider": requested, "api_mode": "chat_completions", "base_url": "https://x.test/v1",
+                "api_key": "k", "source": "test"}
+
+    def _switch_model(**kwargs):
+        if swap_fails:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _resolve)
+    monkeypatch.setattr("hermes_cli.fallback_config.benched_pool_until", lambda provider, model, pool=None: None)
+    shell = cli.HermesCLI(model="claude-fable-5-2", provider="anthropic", compact=True, max_turns=1)
+    assert shell._ensure_runtime_credentials()
+    assert shell.model == "z-ai/glm-5.3-flash"
+
+    shell.agent = SimpleNamespace(switch_model=_switch_model)
+    result = SimpleNamespace(new_model="claude-sonnet-5-6", target_provider="anthropic", api_key="k",
+                             base_url="https://x.test/v1", api_mode="chat_completions")
+    assert shell._stage_and_swap_model(result, shell.model) is not swap_fails
+    assert shell.model == ("z-ai/glm-5.3-flash" if swap_fails else "claude-sonnet-5-6")
+    assert _gateway_launch(shell)["model"] == ("claude-fable-5-2" if swap_fails else "claude-sonnet-5-6")

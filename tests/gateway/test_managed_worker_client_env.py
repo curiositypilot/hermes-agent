@@ -134,6 +134,7 @@ def test_managed_workers_run_each_sessions_tools_under_its_client_toolchain(tmp_
     assert not [s for s in sentinels.values() if s in text], 'client_env leaked into a public projection'
 
 
+
 class DeadPrimary(BaseHTTPRequestHandler):
     """404s the pinned model (the 2026-11-02 gemini-3.1-pro signature); any other model answers ``OK``."""
     seen: list = []

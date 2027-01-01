@@ -393,6 +393,24 @@ def _apply_claude_code_refusal_if_applicable(result: object, agent: object, refu
     result["failure_retryable"] = False
 
 
+def _memory_notifications_mode(user_config: dict, platform: Any) -> str:
+    """display.memory_notifications for this platform: off | on | verbose.
+
+    ``display.platforms.<key>`` wins over ``display``. A null ``display:`` block reads as unset.
+    ``off`` hides the recall status line as well as the background-review notice; memory is still injected.
+    """
+    from gateway.config import Platform
+    from gateway.display_config import resolve_display_setting
+
+    # Same mapping as gateway.run._platform_config_key, without importing the run facade
+    # (that import stats the checkout git dir and trips the home-I/O guard in tests).
+    if isinstance(platform, Platform):
+        platform_key = "cli" if platform == Platform.LOCAL else platform.value
+    else:
+        platform_key = str(platform or "")
+    return resolve_display_setting(user_config, platform_key, "memory_notifications", "on")
+
+
 class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn collaborator carrying ``GatewayRunner._run_agent_inner``'s tool-progress callbacks."""
 
@@ -774,13 +792,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 pdc = getattr(ctx._status_adapter, "_post_delivery_callbacks", None)
                 if pdc is not None:
                     pdc[ctx.session_key] = bg_release
-        # display.memory_notifications: off | on (generic "💾 Memory updated", default) | verbose.
-        # `display:` present-but-null yields None, not the {} default (same `or {}` guard as
-        # display_config.py / runtime_footer.py).
-        mem_notif = (ctx.user_config.get("display") or {}).get("memory_notifications")
-        if isinstance(mem_notif, bool):
-            mem_notif = "on" if mem_notif else "off"
-        agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
+        # display.memory_notifications, with display.platforms.<platform> winning over the global value.
+        agent.memory_notifications = _memory_notifications_mode(ctx.user_config, ctx.source.platform)
         agent.clarify_callback = self._clarify_callback_sync
         from gateway.run_turn_runner_clarify_delivery import clarify_context_sink
         # A finite (`chat -q`) viewer answers clarify headless and prints only the final reply.

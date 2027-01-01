@@ -1220,6 +1220,49 @@ class TestTrivialPromptClassifier:
             assert not is_trivial_prompt(t), f"expected non-trivial: {t!r}"
 
 
+class TestLowSignalPromptClassifier:
+    """is_low_signal_prompt — short non-trivial prompts skip auto-recall."""
+
+    def test_short_prompts_match(self):
+        from agent.memory_provider import is_low_signal_prompt
+
+        for t in ("card", "good", "1", "garmin?", "  the card ", "option 2", "#3"):
+            assert is_low_signal_prompt(t), f"expected low-signal: {t!r}"
+
+    def test_trivial_long_and_unspaced_scripts_do_not_match(self):
+        from agent.memory_provider import is_low_signal_prompt, is_trivial_prompt
+
+        for t in ("", None, "ok", "thanks!", "/help"):
+            assert is_trivial_prompt(t) and not is_low_signal_prompt(t), t
+        for t in ("what about garmin", "check the realista digest",
+                  "https://example.com/some/listing", "~/.hermes/hindsight/config.json",
+                  "我的垃圾邮件"):
+            assert not is_low_signal_prompt(t), f"expected substantive: {t!r}"
+
+
+class TestSyntheticPromptClassifier:
+    """is_synthetic_prompt — runtime-injected notices never key a memory prefetch."""
+
+    def test_runtime_notices_match(self):
+        from agent.memory_provider import is_synthetic_prompt
+
+        for t in ("[IMPORTANT: Background process proc_1 completed (exit code 0).",
+                  "[ASYNC DELEGATION COMPLETE — d_1]\n...",
+                  "[ASYNC DELEGATION BATCH COMPLETE — d_1]",
+                  "[ASYNC BATCH COMPLETE — d_1]",
+                  "A background fan-out of 3 subagent(s) you dispatched earlier has finished.",
+                  "A background subagent you dispatched earlier has finished. Summary"):
+            assert is_synthetic_prompt(t), f"expected synthetic: {t!r}"
+
+    def test_human_and_other_bracketed_turns_pass_through(self):
+        from agent.memory_provider import is_synthetic_prompt
+
+        for t in ("", None, "what's my name", "[Replying to: \"x\"]\n\nwhat about it?",
+                  "[IMPORTANT: The user has invoked the \"git-backup\" skill",
+                  "the background process finished, what now?"):
+            assert not is_synthetic_prompt(t), f"expected non-synthetic: {t!r}"
+
+
 # ---------------------------------------------------------------------------
 # System-prompt gate parity — #81014
 # ---------------------------------------------------------------------------

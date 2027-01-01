@@ -28,7 +28,7 @@ class _FakeCronAgent:
         self.session_id = kwargs["session_id"]
         self.task_id = self.session_id
 
-    def run_conversation(self, prompt, *, task_id=None):
+    def run_conversation(self, prompt, *, task_id=None, memory_query=None):
         assert isinstance(task_id, str)
         assert task_id.startswith("cron:ctx-isolation:")
         result = approval_module.check_execute_code_guard(

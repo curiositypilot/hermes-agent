@@ -349,6 +349,74 @@ def test_prefetch_runs_for_substantive_user_message():
     assert ctx.ext_prefetch_cache == "REMEMBERED CONTEXT"
 
 
+def test_memory_query_replaces_the_message_as_recall_query():
+    # Cron: the model receives hint + skills + job prompt; recall searches the job's own prompt.
+    agent, mm = _agent_with_memory_manager()
+    ctx = _build(agent, user_message="[SYSTEM: cron hint ...]\n\nwhat moved in the ledger?",
+                 memory_query="  what moved in the ledger?  ")
+    mm.prefetch_all.assert_called_once_with("what moved in the ledger?", session_id=agent.session_id)
+    # The model still receives the full assembled message.
+    assert ctx.user_message.startswith("[SYSTEM: cron hint")
+
+
+def test_memory_query_is_still_subject_to_the_trivial_prompt_skip():
+    agent, mm = _agent_with_memory_manager()
+    _build(agent, user_message="a long assembled cron prompt about the finance ledger", memory_query="ok")
+    mm.prefetch_all.assert_not_called()
+
+
+def test_blank_memory_query_keeps_the_message_text():
+    agent, mm = _agent_with_memory_manager()
+    query = "what did we decide about the deploy pipeline?"
+    _build(agent, user_message=query, memory_query="   ")
+    mm.prefetch_all.assert_called_once_with(query, session_id=agent.session_id)
+
+
+@pytest.mark.parametrize("prompt", ["card", "good", "1", "garmin?"])
+def test_prefetch_skipped_for_low_signal_prompt_and_logged(prompt, caplog):
+    agent, mm = _agent_with_memory_manager()
+    with caplog.at_level("INFO", logger="agent.turn_context"):
+        ctx = _build(agent, user_message=prompt)
+    mm.prefetch_all.assert_not_called()
+    mm.on_turn_start.assert_called_once()
+    assert ctx.ext_prefetch_cache == ""
+    assert any("prefetch skipped: low-signal" in r.getMessage() for r in caplog.records)
+
+
+def test_low_signal_reply_recalls_on_the_quote():
+    # A one-word reply to a quoted message keeps recall: the gateway's memory_query carries the quote.
+    agent, mm = _agent_with_memory_manager()
+    query = "1\n\nJob-fit brief: 1. Osavul analyst role 2. Lisbon fintech"
+    _build(agent, user_message='[Replying to: "Job-fit brief ..."]\n\n1', memory_query=query)
+    mm.prefetch_all.assert_called_once_with(query, session_id=agent.session_id)
+
+
+@pytest.mark.parametrize("notice", [
+    "[IMPORTANT: Background process proc_1 completed (exit code 0).\nOutput: done",
+    "[ASYNC DELEGATION COMPLETE — d_1]\nA background subagent you dispatched earlier has finished.",
+    "[ASYNC DELEGATION BATCH COMPLETE — d_2]\n--- TASK 1/2 ...",
+    "A background subagent you dispatched earlier has finished. Summary: ok",
+])
+def test_prefetch_skipped_for_synthetic_turn_and_logged(notice, caplog):
+    # A runtime-injected notice is not a topic: the external round-trip returns nothing and
+    # can leave a stuck prefetch thread that skips the next human turn. on_turn_start still runs.
+    agent, mm = _agent_with_memory_manager()
+    with caplog.at_level("INFO", logger="agent.turn_context"):
+        ctx = _build(agent, user_message=notice)
+    mm.prefetch_all.assert_not_called()
+    mm.on_turn_start.assert_called_once()
+    assert ctx.ext_prefetch_cache == ""
+    assert any("prefetch skipped: synthetic" in r.getMessage() for r in caplog.records)
+
+
+def test_prefetch_skip_on_trivial_prompt_is_logged(caplog):
+    agent, mm = _agent_with_memory_manager()
+    with caplog.at_level("INFO", logger="agent.turn_context"):
+        _build(agent, user_message="thanks!")
+    mm.prefetch_all.assert_not_called()
+    assert any("prefetch skipped: trivial" in r.getMessage() for r in caplog.records)
+
+
 # ── Per-turn author ──────────────────────────────────────────────────────────
 
 
@@ -726,6 +794,42 @@ def test_recall_indicator_emitted_when_memory_injected():
                        recall_state=ctx.turn_recall)
     ctx.turn_recall.announce_first()  # announce_api_call, as the request goes out
     agent._emit_status.assert_any_call("👁️ Hindsight — recalled 2 memories")
+
+
+_RECALL_LINE = "👁️ Hindsight — recalled 2 memories"
+
+
+def _recall_agent(**attrs):
+    agent = _FakeAgent()
+    agent._emit_status = MagicMock()
+    mm = MagicMock()
+    mm.prefetch_all.return_value = "- recalled fact"
+    mm.describe_recall.return_value = _RECALL_LINE
+    agent._memory_manager = mm
+    for name, value in attrs.items():
+        setattr(agent, name, value)
+    return agent
+
+
+def test_recall_indicator_suppressed_when_memory_notifications_off():
+    """display.memory_notifications off hides the status line but still injects the memory."""
+    agent = _recall_agent(memory_notifications="off")
+
+    ctx = _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    assert all(_RECALL_LINE not in str(c) for c in agent._emit_status.call_args_list)
+    assert ctx.ext_prefetch_cache == "- recalled fact"
+
+
+@pytest.mark.parametrize("attrs", [{"memory_notifications": "on"}, {"memory_notifications": "verbose"}, {}])
+def test_recall_indicator_emitted_when_memory_notifications_on(attrs):
+    agent = _recall_agent(**attrs)
+
+    _build(agent, user_message="what did we decide about the deploy pipeline?")
+
+    assert [c for c in agent._emit_status.call_args_list if c.args == (_RECALL_LINE,)] == [
+        ((_RECALL_LINE,),)
+    ]
 
 
 def test_recall_indicator_skipped_when_nothing_injected():

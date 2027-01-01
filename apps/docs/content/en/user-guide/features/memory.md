@@ -459,6 +459,9 @@ display:
 > This only governs the **gateway** chat notification. The review itself, and
 > writes to your memory/skill stores, are unaffected by this setting. Set it
 > per-platform via `display.platforms.<platform>.memory_notifications`.
+> `off` also hides the per-turn "👁️ Hindsight — recalled N memories" status line (the memories are
+> still injected). Buzz has no edit-in-place status, so that line would otherwise land as its own
+> chat message.
 
 Successful skill batches name each applied operation in both `on` and `verbose`
 mode, including supporting-file writes/removals and skill deletion. Staged writes

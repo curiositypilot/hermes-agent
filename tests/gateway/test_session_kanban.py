@@ -22,6 +22,9 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     (workspace / 'pyproject.toml').write_text('[project]\nname = "task"\n')  # a code worktree
+    skill = tmp_path / 'skills' / 'owned-skill'  # create_task refuses an uninstalled pin
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: owned-skill\ndescription: Owned fixture\n---\nBody\n', encoding='utf-8')
     from contextlib import closing
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
@@ -93,7 +96,8 @@ def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     with closing(connect(board='owned')) as conn:
         tid = kb.create_task(conn, title='Owned race', assignee='default')
         old = kb.claim_task(conn, tid)
-        kb.block_task(conn, tid, reason='replace claim', expected_run_id=old.current_run_id)
+        # transient: the fork's retry gate (kanban_db_retry_gate) lets an infra block re-claim unchanged.
+        kb.block_task(conn, tid, reason='replace claim', kind='transient', expected_run_id=old.current_run_id)
         kb.unblock_task(conn, tid)
         new = kb.claim_task(conn, tid)
         dispatch._set_worker_pid(conn, tid, 424242, run_id=old.current_run_id, claim_lock=old.claim_lock)

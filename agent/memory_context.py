@@ -509,7 +509,8 @@ def arm_recall_announcement(agent: Any, turn_recall: TurnRecall, recall: str, hi
     def _announce(sends: bool) -> None:
         if not sends:
             logger.info("Memory recall outcome: already_visible")
-        elif agent._memory_manager:
+        elif agent._memory_manager and getattr(agent, "memory_notifications", "on") != "off":
+            # "off" hides the status line, not the recall. Reply-only chats would get the line as its own message.
             with suppress(Exception):
                 if indicator := agent._memory_manager.describe_recall():
                     agent._emit_status(indicator)

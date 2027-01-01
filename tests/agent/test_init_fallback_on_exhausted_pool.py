@@ -384,6 +384,54 @@ def test_init_fallback_skips_anthropic_entry_without_token(monkeypatch):
     assert agent.client is not None and agent._fallback_activated is True
 
 
+def test_init_fallback_native_install_bug_propagates():
+    """A programming error installing the native client must raise, not fall through to the next entry."""
+    def fake_resolve(provider, model=None, **_):
+        if provider == "anthropic":
+            return _anthropic_client(), "claude-sonnet-5-5"
+        if provider == "tencent-token-plan":
+            return _mock_client(), "kimi2.5"
+        return None, None
+
+    chain = [{"provider": "anthropic", "model": "claude-sonnet-5-5"},
+             {"provider": "tencent-token-plan", "model": "kimi2.5"}]
+    with patch("agent.client_lifecycle._swap_fallback_clients", side_effect=AttributeError("half-built")):
+        with pytest.raises(AttributeError, match="half-built"):
+            _build(fake_resolve, chain)
+
+
+def test_init_fallback_resolver_runtime_error_is_refused():
+    """A resolver RuntimeError refuses that entry; the next one still wins."""
+    fb = _mock_client()
+
+    def fake_resolve(provider, model=None, **_):
+        if provider == "anthropic":
+            raise RuntimeError("resolver broke")
+        if provider == "tencent-token-plan":
+            return fb, "kimi2.5"
+        return None, None
+
+    chain = [{"provider": "anthropic", "model": "claude-sonnet-5-5"},
+             {"provider": "tencent-token-plan", "model": "kimi2.5"}]
+    agent = _build(fake_resolve, chain)
+    assert agent.provider == "tencent-token-plan"
+
+
+def test_init_fallback_resolver_bug_propagates():
+    """An AttributeError from the resolver is a bug: it must not be swallowed as a refusal."""
+    def fake_resolve(provider, model=None, **_):
+        if provider == "anthropic":
+            raise AttributeError("half-built resolver")
+        if provider == "tencent-token-plan":
+            return _mock_client(), "kimi2.5"
+        return None, None
+
+    chain = [{"provider": "anthropic", "model": "claude-sonnet-5-5"},
+             {"provider": "tencent-token-plan", "model": "kimi2.5"}]
+    with pytest.raises(AttributeError, match="half-built resolver"):
+        _build(fake_resolve, chain)
+
+
 def test_init_fallback_skips_chat_only_entry_for_kanban():
     """A ``chat_only`` (pay-per-use) entry stays out of unattended work at init too."""
     fb = _mock_client()
@@ -419,3 +467,159 @@ def test_init_fallback_refused_by_data_class(monkeypatch):
         _build(fake_resolve, [{"provider": "anthropic", "model": "claude-sonnet-5-5"}],
                provider="openai-codex", model="gpt-5.4-mini")
     assert seen == ["openai-codex"]
+
+
+_OPENROUTER_NO_FALLBACK = (
+    "Provider 'openrouter' has no API key. Set OPENROUTER_API_KEY and retry. "
+    "This route cannot fall back to another provider."
+)
+
+
+def _clear_fallback_suppressors(monkeypatch):
+    monkeypatch.delenv("HERMES_NO_FALLBACK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_PINNED", raising=False)
+    monkeypatch.delenv("HERMES_DATA_CLASS", raising=False)
+
+
+def test_init_openrouter_no_fallback_names_missing_key(monkeypatch):
+    """``--no-fallback`` with a chain present names the missing openrouter key."""
+    monkeypatch.setenv("HERMES_NO_FALLBACK", "1")
+    monkeypatch.delenv("HERMES_KANBAN_PINNED", raising=False)
+    seen = []
+
+    def fake_resolve(provider, model=None, **_):
+        seen.append(provider)
+        return None, None
+
+    with pytest.raises(RuntimeError) as exc:
+        _build(fake_resolve, [{"provider": "anthropic", "model": "claude-sonnet-5-5"}])
+    assert str(exc.value) == _OPENROUTER_NO_FALLBACK
+    assert "No LLM provider configured" not in str(exc.value)
+    assert seen == ["openrouter"]
+
+
+def test_init_openrouter_fallback_false_names_missing_key(monkeypatch):
+    """A class that allows openrouter and sets ``fallback: false`` names the missing key.
+
+    Stock ``confidential`` denies openrouter as primary, which is a different error.
+    """
+    import os
+    from pathlib import Path
+
+    _clear_fallback_suppressors(monkeypatch)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setenv("HERMES_DATA_CLASS", "or_locked")
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        "kanban:\n"
+        "  data_policies:\n"
+        "    classes:\n"
+        "      or_locked:\n"
+        "        providers: [openrouter]\n"
+        "        fallback: false\n",
+        encoding="utf-8",
+    )
+    seen = []
+
+    def fake_resolve(provider, model=None, **_):
+        seen.append(provider)
+        return None, None
+
+    with pytest.raises(RuntimeError) as exc:
+        _build(fake_resolve, [{"provider": "anthropic", "model": "claude-sonnet-5-5"}])
+    assert str(exc.value) == _OPENROUTER_NO_FALLBACK
+    assert "No LLM provider configured" not in str(exc.value)
+    assert seen == ["openrouter"]
+
+
+def test_init_openrouter_no_chain_keeps_generic_sentence(monkeypatch):
+    """Unpinned openrouter with no chain still gets the generic first-run sentence."""
+    _clear_fallback_suppressors(monkeypatch)
+    with pytest.raises(RuntimeError, match="No LLM provider configured") as exc:
+        _build(lambda provider, model=None, **_: (None, None), None)
+    assert "This route cannot fall back" not in str(exc.value)
+
+
+# --- a benched native Anthropic primary walks the init chain (intake t_c772c3dc) ---------------
+# A managed worker builds its agent key-less when route resolution landed on a fallback
+# (``worker_route`` returns {}, #139155). The anthropic_messages branch raised AuthError before
+# the chain was ever consulted, so every Kanban start died during a bench.
+
+from tests.agent import test_anthropic_keyless_client_guard as _keyless_guard
+
+EXPLICIT_KEY, OPUS, RATE_LIMITED = _keyless_guard.EXPLICIT_KEY, _keyless_guard.OPUS, _keyless_guard.RATE_LIMITED
+benched_opus_home = _keyless_guard.benched_opus_home  # the shared pytest fixture
+
+SONNET = "claude-sonnet-4-6"
+OR_ENTRY = {"provider": "openrouter", "model": "x-model"}
+
+
+def _benched_agent(chain, seen, api_key=None):
+    """A real AIAgent on the benched OPUS primary. Only openrouter is stubbed; anthropic entries
+    go through the real resolver against the fixture's auth store."""
+    from agent import auxiliary_client
+    real = auxiliary_client.resolve_provider_client
+
+    def resolve(provider, model=None, **kw):
+        seen.append(provider)
+        if provider == "openrouter":
+            return _mock_client(base_url="https://openrouter.ai/api/v1"), model
+        return real(provider, model=model, **kw)
+
+    with patch("agent.auxiliary_client.resolve_provider_client", side_effect=resolve), \
+         patch("model_tools.get_tool_definitions", return_value=_make_tool_defs()), \
+         patch("model_tools.check_toolset_requirements", return_value={}), \
+         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()):
+        return AIAgent(provider="anthropic", model=OPUS, api_mode="anthropic_messages", api_key=api_key,
+                       base_url="https://api.anthropic.com", quiet_mode=True, skip_context_files=True,
+                       skip_memory=True, fallback_model=chain)
+
+
+def test_benched_anthropic_primary_walks_init_fallback(benched_opus_home):
+    agent = _benched_agent([OR_ENTRY], [])
+    assert (agent.provider, agent.model) == ("openrouter", "x-model")
+    assert agent.api_mode == "chat_completions"
+    assert agent._anthropic_client is None and agent.client is not None
+    assert agent._fallback_activated is True
+
+
+def test_benched_anthropic_primary_skips_benched_anthropic_entry(benched_opus_home):
+    seen = []
+    agent = _benched_agent([{"provider": "anthropic", "model": OPUS}, OR_ENTRY], seen)
+    assert seen[:2] == ["anthropic", "openrouter"]
+    assert agent.provider == "openrouter" and agent._anthropic_client is None
+
+
+def test_benched_anthropic_primary_falls_back_to_anthropic_model(benched_opus_home):
+    seen = []
+    agent = _benched_agent([{"provider": "anthropic", "model": SONNET}, OR_ENTRY], seen)
+    assert "openrouter" not in seen
+    assert (agent.provider, agent.model, agent.api_mode) == ("anthropic", SONNET, "anthropic_messages")
+    assert agent._anthropic_client is not None and agent.client is None
+
+
+def test_benched_anthropic_primary_no_chain_raises(benched_opus_home):
+    from hermes_cli.auth import AuthError
+    with pytest.raises(AuthError, match=RATE_LIMITED):
+        _benched_agent([], [])
+
+
+def test_benched_anthropic_primary_pinned_raises(benched_opus_home, monkeypatch):
+    """A pinned Kanban route keeps its exit-75 requeue: the chain is never walked."""
+    from hermes_cli.auth import AuthError
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    monkeypatch.setenv("HERMES_KANBAN_PINNED", "1")
+    monkeypatch.setenv("HERMES_DATA_CLASS", "internal")  # dispatcher-resolved class for the worker
+    seen = []
+    with pytest.raises(AuthError, match=RATE_LIMITED):
+        _benched_agent([OR_ENTRY], seen)
+    assert seen == []
+
+
+def test_benched_anthropic_primary_with_explicit_key_does_not_walk(benched_opus_home):
+    pytest.importorskip("anthropic")
+    seen = []
+    agent = _benched_agent([OR_ENTRY], seen, api_key=EXPLICIT_KEY)
+    assert seen == []
+    assert (agent.provider, agent.model) == ("anthropic", OPUS)
+    assert agent._anthropic_client is not None and not agent._fallback_activated
