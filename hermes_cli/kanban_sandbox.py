@@ -18,6 +18,8 @@ Hindsight docker work). Policy, ported from the 2026-10 sandbox prototype (decis
   tenant's own persistent copies (:func:`resolve_private_caches`): the host imports bytecode from the first,
   uv hardlinks the files of the first two into host venvs, and host test runs execute the toolchains in the
   third. ``~/.local/share/uv`` (Pythons and tools the host runs) is read-only.
+- In a granted project folder (``~/workspace/projects/<name>``) the ``code`` folder stays read-only, because
+  the host runs repos in it; a repo in there is writable when a grant names it (:func:`project_code_dirs`).
 - A file in a writable folder can still be a host file too, through a hardlink made on the host; the
   self-test looks for those (:mod:`hermes_cli.kanban_sandbox_links`).
 - A tool folder that holds code the host runs too (``~/.gradle``) goes in ``kanban.sandbox_private_paths``
@@ -165,6 +167,12 @@ MASKED_HERMES_FILES = (
     "data/memory-view/owner-token",
 )
 # state.db*: the chat history, with its -wal and -shm.
+# Keys and old copies of private data under ~/workspace, as globs relative to the home folder. Only whole
+# folders that no grant contains: a mask inside a granted folder refuses the grant. A secret file inside a
+# project's folder goes to secrets/sandbox-hidden instead, with a link at its old place.
+MASKED_WORKSPACE_DIR_GLOBS = (
+    "workspace/backups", "workspace/archive/buzz-removed-*", "workspace/projects/finance-management/secrets",
+)
 MASKED_HERMES_GLOBS = (".env.bak*", "profiles/*/.env.bak*", "state.db*", "profiles/*/state.db*")
 SOCKET_GLOBS = ("gateway.sock", "profiles/*/gateway.sock", "state/*.sock", "profiles/*/state/*.sock")
 # uv's Pythons and tools, home-relative. The host runs them, so no bind makes them writable.
@@ -172,6 +180,9 @@ UV_DATA_DIR = ".local/share/uv"
 # Home-relative: <tenant>/<folder> below it is what a kanban.sandbox_private_paths folder really is in the
 # sandbox. No worker may get a folder around or in it, only the one mounted over its target.
 PRIVATE_STORE_DIR = ".local/share/hermes-sandbox"
+# ``<PROJECTS_DIR>/<project>/code`` holds a project's repos, and the host runs some of them (the control panel).
+PROJECTS_DIR = "workspace/projects"
+PROJECT_CODE_DIR = "code"
 # The store of a self-test without --tenant.
 SELFTEST_TENANT = "_selftest"
 
@@ -564,6 +575,7 @@ def _mask_candidates(hermes_root: Path, home: Path, *, runtime_dir: Optional[str
     dirs += _hidden_copy_dirs(hermes_root)  # the assignee's own profile too, unlike the loop below
     if runtime_dir:
         dirs.append(Path(runtime_dir))
+    dirs += [Path(p) for g in MASKED_WORKSPACE_DIR_GLOBS for p in sorted(glob.glob(str(home / g)))]
     files = [hermes_root / f for f in MASKED_HERMES_FILES]
     for pattern in (*MASKED_HERMES_GLOBS, *SOCKET_GLOBS):
         files.extend(Path(p) for p in sorted(glob.glob(str(hermes_root / pattern))))
@@ -603,14 +615,33 @@ def board_moved(hermes_root: Path) -> bool:
     return True
 
 
-def allowed_workspace_root(path: str | Path, *, hermes_root: Path, listed: Iterable[Path] = ()) -> Path:
+def project_code_dirs(granted: Iterable[Path], home: Path) -> list[Path]:
+    """The ``code`` folder of every project inside a ``granted`` folder (real paths). A grant of a project
+    folder is for its notes: a repo in ``code`` is writable only when a grant names it or a folder in ``code``."""
+    granted = list(granted)
+    return sorted(c for c in _resolved(home / PROJECTS_DIR).glob(f"*/{PROJECT_CODE_DIR}")
+                  if c.is_dir() and not c.is_symlink() and any(c != g and c.is_relative_to(g) for g in granted)
+                  and c not in granted)
+
+
+def _project_code_binds(closed: Iterable[Path], tenant_rw: Iterable[Path]) -> list[str]:
+    """Read-only ``closed`` folders (:func:`project_code_dirs`), then the grants inside them again."""
+    closed = list(closed)
+    binds = [x for c in closed for x in ("--ro-bind", str(c), str(c))]
+    inner = sorted({g for g in tenant_rw if g.is_dir() and any(g.is_relative_to(c) for c in closed)})
+    return binds + [x for g in inner for x in ("--bind", str(g), str(g))]
+
+
+def allowed_workspace_root(path: str | Path, *, hermes_root: Path, listed: Iterable[Path] = (),
+                           closed: Iterable[Path] = ()) -> Path:
     """The folder that permits a sandboxed card's workspace at ``path``; raises :class:`WorkspaceRefused`.
 
     The path comes from the card row, which sandboxed workers write, so it must really (links followed) sit
     below a place Hermes makes workspaces in, or in a folder the host lists for the tenant (``listed``, real
     paths). The built-in places are spelled from the real root and not resolved further: a planted link such
     as ``kanban/workspaces -> ..`` leads the real path out of them. The outermost listed match is returned,
-    so a repo's worktree and its git dir get the same answer.
+    so a repo's worktree and its git dir get the same answer. Inside a ``closed`` folder
+    (:func:`project_code_dirs`) only a listed folder that is in there too counts.
     """
     root = Path(os.path.realpath(hermes_root))
     try:
@@ -621,7 +652,9 @@ def allowed_workspace_root(path: str | Path, *, hermes_root: Path, listed: Itera
     boards = root / "kanban" / "boards"
     if real.is_relative_to(boards) and len(real.relative_to(boards).parts) > 1:
         builtin.append(boards / real.relative_to(boards).parts[0] / "workspaces")
-    hits = [r for r in builtin if r in real.parents] + [r for r in listed if real.is_relative_to(r)]
+    shut = next((c for c in closed if real.is_relative_to(c)), None)
+    hits = [r for r in builtin if r in real.parents]
+    hits += [r for r in listed if real.is_relative_to(r) and (shut is None or r.is_relative_to(shut))]
     if not hits:
         raise WorkspaceRefused(real)
     return min(hits, key=lambda r: len(r.parts))
@@ -642,7 +675,7 @@ def _open_folder(real: Path, fds: list[int]) -> int:
 
 
 def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path],
-                     fds: list[int]) -> tuple[list[str], str]:
+                     fds: list[int], closed: Sequence[Path] = ()) -> tuple[list[str], str]:
     """``(binds, warning)`` that make the workspace, and its git common dir if it is a linked worktree,
     writable. They go after :func:`control_binds`: an allowed workspace never overlaps a control path except
     under ``hermes-agent/.worktrees``, where the checkout around it stays read-only.
@@ -654,7 +687,7 @@ def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path]
     Never bind ``/proc/self/fd/N`` as a path: that fd stays open in the sandbox and leads outside through
     ``..``. ``--bind-fd`` closes it, so each fd serves one bind.
     """
-    ws_root = allowed_workspace_root(real_ws, hermes_root=hermes_root, listed=listed)
+    ws_root = allowed_workspace_root(real_ws, hermes_root=hermes_root, listed=listed, closed=closed)
     binds = ["--bind-fd", str(_open_folder(real_ws, fds)), str(real_ws)]
     common = _git_common_dir(real_ws)
     if common is None:
@@ -662,7 +695,7 @@ def _workspace_binds(real_ws: Path, *, hermes_root: Path, listed: Sequence[Path]
     real_common, agent = Path(os.path.realpath(common)), Path(os.path.realpath(hermes_root)) / "hermes-agent"
     if not (ws_root == agent / ".worktrees" and real_common == agent / ".git"):
         try:
-            same = allowed_workspace_root(real_common, hermes_root=hermes_root, listed=listed) == ws_root
+            same = allowed_workspace_root(real_common, hermes_root=hermes_root, listed=listed, closed=closed) == ws_root
         except WorkspaceRefused:
             same = False
         if same and ws_root.name == "workspaces" and ws_root.is_relative_to(agent.parent / "kanban"):
@@ -1101,7 +1134,8 @@ def build_sandbox(
                                  assignee_home=own_home)
     ws_listed = tenant_rw + resolve_rw_paths(workspaces, hermes_root=hermes_root, home=home, runtime_dir=runtime_dir,
                                              assignee_home=own_home, key="sandbox_workspaces")
-    allowed_workspace_root(ws, hermes_root=hermes_root, listed=ws_listed)
+    closed = project_code_dirs(ws_listed, home)
+    allowed_workspace_root(ws, hermes_root=hermes_root, listed=ws_listed, closed=closed)
     private = resolve_private_paths(private_paths, tenant=tenant, hermes_root=hermes_root, home=home,
                                     runtime_dir=runtime_dir, assignee_home=own_home, granted=ws_listed)
     caches = resolve_private_caches(tenant=tenant, hermes_root=hermes_root, home=home)
@@ -1137,6 +1171,7 @@ def build_sandbox(
     a += private_binds
     a += _private_cache_binds(caches, hermes_root, root_readonly=root_readonly)
     a += control_binds(hermes_root, root_readonly=root_readonly)
+    a += _project_code_binds(closed, tenant_rw)
     ws_at, has_ws = len(a), ws.is_dir()  # the workspace binds go here; built below, where a failure closes their fds
 
     mask_dirs, mask_files = masked_paths(hermes_root, home, runtime_dir=runtime_dir, assignee_home=own_home,
@@ -1157,7 +1192,10 @@ def build_sandbox(
     ws_warning = ""
     try:
         if has_ws:
-            a[ws_at:ws_at], ws_warning = _workspace_binds(ws, hermes_root=hermes_root, listed=ws_listed, fds=fds)
+            ws_binds, ws_warning = _workspace_binds(ws, hermes_root=hermes_root, listed=ws_listed, fds=fds,
+                                                    closed=closed)
+            # A workspace that contains a closed folder would reopen it.
+            a[ws_at:ws_at] = ws_binds + _project_code_binds([c for c in closed if c.is_relative_to(ws)], tenant_rw)
         for env_path in env_files:
             if not env_path.is_file():
                 continue
@@ -1297,10 +1335,11 @@ def check_card_workspace(task: Any, *places: Path) -> None:
 
     root = Path(get_default_hermes_root())
     listed = _listed_folders(cfg, task.tenant, root)
+    closed = project_code_dirs(listed, Path.home())
     refused: Optional[WorkspaceRefused] = None
     for place in places:
         try:
-            allowed_workspace_root(place, hermes_root=root, listed=listed)
+            allowed_workspace_root(place, hermes_root=root, listed=listed, closed=closed)
             return
         except WorkspaceRefused as exc:
             refused = refused or exc
