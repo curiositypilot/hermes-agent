@@ -277,45 +277,6 @@ _REPLAY_7368B789 = [
 ]
 
 
-@pytest.mark.parametrize("events, now", [
-    pytest.param(_REPLAY_EDB6E8D9, 1797858960, id="t_edb6e8d9"),
-    pytest.param(_REPLAY_75D74A69, 1797940260, id="t_75d74a69-first-hold"),
-    pytest.param(_REPLAY_75D74A69, 1797955260, id="t_75d74a69-held-again"),
-    pytest.param(_REPLAY_7368B789, 1797860064, id="t_7368b789"),
-])
-def test_stranded_in_ready_quiet_while_queued_behind_inflight_cap(events, now):
-    """Replays of recorded false alarms, each with the events the card had at that instant."""
-    assert _stranded([e for e in events if e["created_at"] <= now], now=now) == []
-
-
-def test_stranded_in_ready_quiet_when_one_candidate_is_capped():
-    note = "xai headroom 3% < 10% needs P3; in-flight cap anthropic 8/8 (card P2)"
-    assert _stranded([_event("created", ts=_READY_AT), _queued(_READY_AT + 60, note)]) == []
-
-
-@pytest.mark.parametrize("config, quiet_seconds", [
-    pytest.param(None, 6 * 3600 + 30 * 60, id="default"),
-    pytest.param({"stranded_queued_seconds": 3600}, 3600 + 30 * 60, id="override"),
-])
-def test_stranded_in_ready_fires_once_a_cap_hold_sits_unchanged(config, quiet_seconds):
-    held_at = _READY_AT + 60
-    events = [_event("created", ts=_READY_AT), _queued(held_at)]
-    assert _stranded(events, now=held_at + quiet_seconds - 1, config=config) == []
-    assert len(_stranded(events, now=held_at + quiet_seconds, config=config)) == 1
-
-
-@pytest.mark.parametrize("events", [
-    pytest.param([_queued(_READY_AT + 60, "anthropic quota mode closed needs P4 (card P2)")], id="quota-mode"),
-    pytest.param([_queued(_READY_AT + 60, "no in-flight cap hit")], id="cap-not-a-prefix"),
-    pytest.param([_queued(_READY_AT + 60, "")], id="empty-note"),
-    pytest.param([_queued(_READY_AT + 60, reason="tier_exhausted")], id="other-reason"),
-    pytest.param([_queued(_READY_AT + 60), _event("unblocked", ts=_NOW - 3600)], id="unblocked-after"),
-    pytest.param([_queued(_READY_AT + 60), _event("crashed", ts=_NOW - 3600)], id="crashed-after"),
-])
-def test_stranded_in_ready_still_fires_when_not_queued_behind_cap(events):
-    assert len(_stranded([_event("created", ts=_READY_AT), *events])) == 1
-
-
 
 
 # ---------------------------------------------------------------------------

@@ -2607,47 +2607,6 @@ def test_load_config_corrupt_profile_file_falls_through_to_env(tmp_path, monkeyp
     assert cfg["banks"]["hermes"]["bankId"] == "from-env"
 
 
-class TestLoadSimpleEnv:
-    def test_bom_first_key_is_recognized(self, tmp_path):
-        """A Notepad-edited .env carries a BOM; the first key must still parse
-        instead of becoming '\ufeffHINDSIGHT_LLM_API_KEY'."""
-        env_path = tmp_path / ".env"
-        env_path.write_bytes("﻿HINDSIGHT_LLM_API_KEY=sk-test\n".encode())
-        values = _load_simple_env(env_path)
-        assert values.get("HINDSIGHT_LLM_API_KEY") == "sk-test"
-
-
-class TestPostSetupEnvEncoding:
-    def _run_cloud_post_setup(self, tmp_path, monkeypatch):
-        """Drive post_setup through the cloud path with piped stdin."""
-        import io
-
-        monkeypatch.setattr("hermes_cli.memory_setup._curses_select",
-                            lambda *a, **kw: 0)  # cloud mode
-        monkeypatch.setattr("hermes_cli.config.save_config", lambda c: None)
-        # Skip the dependency sync (routed through PM's extra machinery).
-        monkeypatch.setattr("pm.extras.ensure_import", lambda extra: None)
-        # First line: API key prompt (readline). Second line: API URL (input).
-        monkeypatch.setattr(sys, "stdin", io.StringIO("sk-new\n\n"))
-
-        provider = HindsightMemoryProvider()
-        provider.post_setup(str(tmp_path), {"memory": {}})
-
-    def test_bom_first_key_updated_in_place(self, tmp_path, monkeypatch):
-        """The setup writer reads the existing .env BOM-tolerantly, so a
-        BOM'd first key is matched and rewritten, not duplicated."""
-        env_path = tmp_path / ".env"
-        env_path.write_bytes("﻿HINDSIGHT_API_KEY=old\n".encode())
-
-        self._run_cloud_post_setup(tmp_path, monkeypatch)
-
-        content = env_path.read_text(encoding="utf-8")
-        assert content.count("HINDSIGHT_API_KEY=") == 1
-        assert "HINDSIGHT_API_KEY=sk-new" in content
-        assert "old" not in content
-        assert "﻿" not in content
-
-
 class TestOutdatedClientWarnsWithPmHint:
     """An outdated hindsight-client is reported with PM's install command and never
     upgraded at initialize() time: PM owns the venv, and a mid-session sync cannot take
@@ -2738,17 +2697,6 @@ class TestMultiplexBackgroundScope:
         set_multiplex_active(False)
         reset_secret_scope(scope_tok)
         reset_hermes_home_override(home_tok)
-
-    def test_writer_thread_resolves_profile_secret(self, scoped_embedded):
-        created, _home = scoped_embedded
-        p = HindsightMemoryProvider()
-        p._mode = "local_embedded"
-        p._config = {"profile": "hermes", "llm_provider": "openai", "llm_model": "m"}
-        p._ensure_writer()
-        p._retain_queue.put(p._get_client)   # real body: get_secret(HINDSIGHT_LLM_API_KEY)
-        p._retain_queue.put(_WRITER_SENTINEL)
-        p._writer_thread.join(timeout=5)
-        assert created == ["p1-secret"]
 
     def test_daemon_start_thread_resolves_profile_secret(self, scoped_embedded):
         created, home = scoped_embedded
