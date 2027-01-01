@@ -24,9 +24,12 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
 
 def _kanban_pinned_route() -> bool:
     """True for the dispatcher-owned worker of a card whose route is pinned (``HERMES_KANBAN_PINNED=1``,
-    set from ``kanban_json`` by the managed worker's ``gateway/session_kanban.bind_worker_context``)."""
-    from agent.delegation_context import owned_kanban_task
-    return bool(owned_kanban_task()) and os.environ.get("HERMES_KANBAN_PINNED") == "1"
+    set from ``kanban_json`` by the managed worker's ``gateway/session_kanban.bind_worker_context``).
+
+    A pinned route keeps its chain empty even when the worker's own primary has no credential: falling
+    back to the author's vendor is the failure this exists to prevent, so the worker fails on its route."""
+    from agent.delegation_context import is_dispatcher_owned_worker_context
+    return is_dispatcher_owned_worker_context() and os.environ.get("HERMES_KANBAN_PINNED") == "1"
 
 
 def allowed_fallback_entries(agent, fallback_model) -> list[dict[str, Any]]:
