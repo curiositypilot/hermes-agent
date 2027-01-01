@@ -1120,7 +1120,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, malformed_command_error, self_repo_block,
-    trailing_amp_background_command,
+    shared_work_block, trailing_amp_background_command,
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import (
@@ -1486,7 +1486,7 @@ def _env_before_consent(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         return _lookup_active_env(plan.effective_task_id, task_id, plan.backends)
 
 
-def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str) -> None:
+def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str, task_id: Optional[str]) -> None:
     """:func:`_pre_exec_block` under the command's deadline (its psutil probe has wedged for an hour, #111922); no verdict
     fails CLOSED. ``env=None`` (a sandbox not started yet) is guarded through a cwd-only stand-in; /stop still reaches it."""
     env = SimpleNamespace(cwd=plan.cwd, host_cwd=plan.host_cwd) if env is None else env
@@ -1494,7 +1494,7 @@ def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir:
     token = acting_for_tid.set(threading.current_thread().ident)
     try:
         bounded = run_bounded_sync(lambda: _pre_exec_block(command, env=env, env_type=plan.env_type, cwd=plan.cwd,
-                                                           workdir=workdir, session_key=session_key),
+                                                           workdir=workdir, session_key=session_key, task_id=task_id),
                                    timeout, label="terminal.pre-exec-guard")
     finally:
         acting_for_tid.reset(token)
@@ -1654,12 +1654,12 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
 
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
-    workdir: Optional[str], session_key: str,
+    workdir: Optional[str], session_key: str, task_id: Optional[str],
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
+    then the dangerous-workdir check, then the self-repo, shared-work and locked-skill guards (local only).
     """
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
@@ -1675,6 +1675,7 @@ def _pre_exec_block(
         _refuse_missing_local_workdir(workdir, env)
     if env_type == "local":
         blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
+                   or shared_work_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key, env=env, task_id=task_id)
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
@@ -1768,13 +1769,13 @@ def terminal_tool(
             # no session is bound.
             session_key = get_current_session_key(default="") or (task_id or "")
             cwd_key = session_cwd_key(task_id)
-            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key, task_id=task_id)
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
             if env is None:  # the stand-in had no backend to read a script the command names from; read it now
                 env = _acquire_env(plan, task_id)
-                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key, task_id=task_id)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:

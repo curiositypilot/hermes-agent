@@ -610,6 +610,10 @@ def _build_children(
     from agent.subagents.live_log import wrap_progress_callback
     from agent.subagents.output_schema import append_output_contract
     children = []
+    # Fork: children run with no memory provider, so the parent recalls on each goal. A continued child has its
+    # recall in the saved transcript.
+    manager = None if rebuild else getattr(parent_agent, "_memory_manager", None)
+    recalls = manager.delegation_contexts([t["goal"] for t in task_list]) if manager else [""] * len(task_list)
     base_prompts: dict[tuple, str] = {}  # this fan-out only: the next one reads the context files afresh
     for i, t in enumerate(task_list):
         route = routes[i]
@@ -631,6 +635,7 @@ def _build_children(
             # Registered before any post-build setup: a failure below (a route report, a progress
             # tee, a resumed child's route write) must release child ``i`` too, not only 0..i-1.
             children.append((i, t, child))
+            child._delegate_recall = recalls[i]
             pin_child_service_tier(child, route.creds)
             if isinstance(getattr(child, "_delegate_resume", None), dict):
                 child._delegate_resume["route"] = route
@@ -649,6 +654,7 @@ def _build_children(
             if _writer is not None:
                 child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
                 child._live_transcript_path = str(_writer.path)
+                child._live_writer = _writer
             if route.report() is not None:
                 child._delegate_route = route.report()
             if live_deleg_id:

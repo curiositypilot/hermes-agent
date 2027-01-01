@@ -2,7 +2,9 @@
 
 Pure functions that decide whether a command may run at all: workdir
 validation, the foreground long-lived/background-operator guidance, the
-supervised-gateway lifecycle block, and the Windows self-repo git guard.
+supervised-gateway lifecycle block, the Windows self-repo git guard, the
+shared-checkout git guard, the foreign-writer git guard, and the kanban-worker
+live cron-writer probe guard.
 Each ``*_block`` helper returns a finished JSON error string, or None when
 the command may proceed. Split out of tools/terminal_tool.py; the origin
 module re-imports every public helper so ``tools.terminal_tool.<name>``
@@ -20,7 +22,15 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.subagents.foreign_writes import live_foreign_writes
+from approval.detection.self_repo_guard import (
+    detect_foreign_writer_staging, detect_shared_checkout_git_mutation, protected_checkout_roots,
+)
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from hermes_cli import config as hermes_config
+from hermes_cli.config_home import HomeInitializationError
+from hermes_constants import get_hermes_home
+from tools import live_state_probe_guard
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -814,6 +824,162 @@ def self_repo_block(
         return None
     logger.warning("Blocked self-repo git mutation (command: %s)", _safe_command_preview(command))
     return _blocked_json(msg or "Blocked self-repo git mutation.", "blocked")
+
+
+def _guard_cwd(cwd: str, workdir: Optional[str], session_key: str) -> str:
+    """Directory the command will start in."""
+    from tools.terminal_tool import _resolve_command_cwd  # health: allow PLC0415 -- tools.terminal_tool imports this module
+
+    return _resolve_command_cwd(workdir=workdir, default_cwd=cwd, session_key=session_key)
+
+
+def _protected_checkouts() -> list:
+    """``approvals.protected_checkouts`` resolved for the active profile (default: HERMES_HOME when
+    it is a git checkout). Fails closed to the default when config cannot be read."""
+    configured = None
+    try:
+        approvals = hermes_config.load_config_readonly().get("approvals")
+    except (hermes_config.InvalidUserConfigError, HomeInitializationError, OSError) as exc:
+        # Known "config unreadable" failures: fail closed to the default root, loudly.
+        logger.warning("protected_checkouts: config unreadable (%s: %s); guarding the default root",
+                       type(exc).__name__, exc)
+        approvals = None
+    if isinstance(approvals, dict):
+        configured = approvals.get("protected_checkouts")
+    return protected_checkout_roots(configured, get_hermes_home())
+
+
+# One ``export -p`` line of the session snapshot. bash quotes the value in double quotes and
+# backslash-escapes ``"``, ``\``, ``$`` and backticks inside it (shlex would keep ``\$``).
+_SNAPSHOT_EXPORT_RE = re.compile(
+    r'(?:declare -[A-Za-z-]*x[A-Za-z-]*|export) ([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
+_SNAPSHOT_MAX_BYTES = 1 << 20
+
+
+def _snapshot_exports(env: Any) -> Optional[dict[str, str]]:
+    """Variables the session shell exported in earlier calls, read from its ``export -p`` snapshot
+    (``env._shell_state_paths()``, rewritten after every command). None when there is no ready snapshot
+    or it cannot be read; lines that do not parse (multi-line values) are skipped. No subprocess."""
+    if getattr(env, "_snapshot_ready", False) is not True:
+        return None
+    # First existing file wins, as in the command wrapper: the task's own, its parents', the env's.
+    path = next((p for p in env._shell_state_paths() if os.path.isfile(p)), None)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(_SNAPSHOT_MAX_BYTES)
+    except OSError as exc:
+        logger.debug("shared-checkout guard: session snapshot unreadable (%s)", type(exc).__name__)
+        return None
+    exports: dict[str, str] = {}
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if match := _SNAPSHOT_EXPORT_RE.fullmatch(line):
+            exports[match.group(1)] = re.sub(r"\\(.)", r"\1", match.group(2), flags=re.DOTALL)
+    return exports
+
+
+def shared_checkout_block(
+    *,
+    command: str,
+    cwd: str,
+    workdir: Optional[str],
+    session_key: str,
+    env: Any = None,
+) -> Optional[str]:
+    """Refuse git commands that overwrite or discard uncommitted work in a shared checkout.
+
+    Every OS, local backend only. Runs before the approval chain, so
+    ``approvals.mode: off`` and yolo do not bypass it: the tree holds other
+    agents' uncommitted edits, which no approval can bring back. ``env`` (the
+    session's terminal environment) supplies variables exported in earlier
+    calls. Returns the JSON error string when blocked, else None.
+    """
+    roots = _protected_checkouts()
+    if not roots:
+        return None
+    guard_cwd = _guard_cwd(cwd, workdir, session_key)
+    hit, msg = detect_shared_checkout_git_mutation(
+        command, guard_cwd, roots, base_vars=_snapshot_exports(env))
+    if not hit:
+        return None
+    logger.warning("Blocked shared-checkout git mutation (command: %s)", _safe_command_preview(command))
+    return _blocked_json(msg, "blocked")
+
+
+_GIT_WORD_RE = re.compile(r"\bgit\b")
+
+
+def foreign_writer_block(
+    *,
+    command: str,
+    cwd: str,
+    workdir: Optional[str],
+    session_key: str,
+    task_id: Optional[str],
+) -> Optional[str]:
+    """Refuse `git add` / `git commit` that would take files a still-running delegated worker
+    is writing, in any git checkout (local backend only).
+
+    The caller is identified by its terminal ``task_id``: a delegated child's differs from its
+    parent's and from every other session's, while the approval session key is inherited by
+    in-process children. Parents are refused too; no override, the block clears when the worker
+    ends. Advisory hygiene, so it fails OPEN: an unreadable manifest (skipped inside
+    ``live_foreign_writes``) or a failed git status lets the command run, with the exact error
+    logged. Any other exception is a bug and propagates. Returns the JSON error string when blocked.
+    """
+    if not command or not _GIT_WORD_RE.search(command):
+        return None
+    try:
+        guard_cwd = _guard_cwd(cwd, workdir, session_key)
+        hit, msg = detect_foreign_writer_staging(
+            command, guard_cwd, lambda toplevel: live_foreign_writes(toplevel, task_id))
+    except (OSError, subprocess.SubprocessError) as exc:  # git failed or timed out: fail open, loudly
+        logger.warning("foreign-writer guard skipped: git status failed (%s: %s)", type(exc).__name__, exc)
+        return None
+    if not hit:
+        return None
+    logger.warning("Blocked staging a live worker's files (command: %s)", _safe_command_preview(command))
+    return _blocked_json(msg, "blocked")
+
+
+def live_state_probe_block(
+    *,
+    command: str,
+    cwd: str,
+    workdir: Optional[str],
+    session_key: str,
+) -> Optional[str]:
+    """Refuse a kanban worker's Python probe that imports a live cron writer (local backend only).
+
+    ``cron.jobs`` writes ``get_hermes_home()/cron/jobs.json``, so a worker's ad-hoc
+    ``hermes-python -c "create_job(...)"`` lands in the live store and the gateway ticker
+    fires it (t_90c6fa5e). ``home-probe`` runs the same code against a throwaway home.
+    Scripts are read from the host filesystem (local backend only).
+    Returns the JSON error string when blocked, else None.
+    """
+    if not live_state_probe_guard.guard_active():
+        return None
+    guard_cwd = _guard_cwd(cwd, workdir, session_key)
+    try:
+        module = live_state_probe_guard.detect_in_command(command, guard_cwd)
+    except Exception:  # accident guard: a parser bug must not kill the tool call
+        logger.warning("live-state probe guard failed; command allowed (command: %s)",
+                       _safe_command_preview(command), exc_info=True)
+        return None
+    if not module:
+        return None
+    logger.warning("Blocked live cron-writer probe (%s; command: %s)", module, _safe_command_preview(command))
+    return _blocked_json(live_state_probe_guard.block_message(module), "blocked")
+
+
+def shared_work_block(*, command: str, cwd: str, workdir: Optional[str], session_key: str, env: Any,
+                      task_id: Optional[str]) -> Optional[str]:
+    """First refusal of the guards over work other agents share: protected checkouts, files a live worker is
+    writing, the live cron store. ``task_id`` is the caller (a child's own files are not foreign to it)."""
+    return (shared_checkout_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key, env=env)
+            or foreign_writer_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key, task_id=task_id)
+            or live_state_probe_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
 
 
 def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], session_key: str) -> Optional[str]:

@@ -810,6 +810,10 @@ def execute_code(
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.
     # See #30882.
     from approval.gate import check_execute_code_guard
+    # A kanban worker's probe of a cron writer would write the live cron store (t_90c6fa5e).
+    from tools.live_state_probe_guard import block_message, detect_live_state_probe, guard_active
+    if guard_active() and (_live_module := detect_live_state_probe(code)):
+        return _error_result(block_message(_live_module))
     _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",

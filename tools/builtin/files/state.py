@@ -395,6 +395,13 @@ class FileLedger:
                     out[writer_tid].append(p)
         return dict(out)
 
+    def written_by(self, task_id: str, *, scope: str | None = None) -> list[str]:
+        """Paths whose last recorded writer is *task_id*: its successful write_file / patch writes,
+        including those made from inside its execute_code scripts."""
+        s = self._scope(scope)
+        with self._state_lock:
+            return [p for (ws, p), (writer_tid, _seq, _ts) in self._writers.items() if ws == s and writer_tid == task_id]
+
     def history_dropped(self, task_id: str) -> None:
         """The chat lost earlier messages (compaction, undo, retry): what it saw before no longer lets a
         later turn overwrite a file it cannot see any more."""
@@ -552,6 +559,12 @@ def known_reads(task_id: str) -> list[str]:
     return _ledger.known_reads(task_id)
 
 
+def written_by(task_id: str) -> list[str]:
+    if guard_disabled():
+        return []
+    return _ledger.written_by(task_id)
+
+
 __all__ = [
     "UNKNOWN",
     "FileLedger",
@@ -571,4 +584,5 @@ __all__ = [
     "version_from_snapshot",
     "version_sha256",
     "writes_since",
+    "written_by",
 ]

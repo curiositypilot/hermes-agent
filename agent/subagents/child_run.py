@@ -1109,6 +1109,11 @@ class _ChildRun:
             with child_profile_scope(self.child):
                 record_session_cwd(self.child_task_id, resumed["cwd"] if resumed else parent_cwd)
             register_container_alias(self.child_task_id, self.parent_task_id)
+        # The live manifest keys this child's writes by the task_id its tools run under, so the
+        # foreign-writer git guard can tell the child's own git commands from everyone else's.
+        live_writer = getattr(self.child, "_live_writer", None)
+        if live_writer is not None:
+            live_writer.bind_task(self.child_task_id)
 
         if resumed is not None:
             self.worktree_info = resumed.get("worktree")
@@ -1218,7 +1223,8 @@ class _ChildRun:
         _history = getattr(child, "_delegate_continue_history", None)
         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
         from agent.subagents.progress import child_task_message
-        _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
+        _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None),
+                                    getattr(child, "_delegate_recall", ""))
         task_text = self.goal if resume else _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
 
