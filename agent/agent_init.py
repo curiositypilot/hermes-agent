@@ -24,7 +24,7 @@ from agent.compaction.context_compressor import ContextCompressor
 from agent.compaction.output_reservation import route_output_reservation as _compressor_max_tokens
 from agent.context_engine.host import _callable_tool_names, bind_engine_host, build_stock_compressor, current_context_length
 from agent.agent_init_fallback import (
-    bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, raise_init_provider_unresolved, walk_init_fallback_chain)
+    bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, allowed_fallback_entries, raise_init_provider_unresolved, walk_init_fallback_chain)
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.child_identity import ChildIdentity, bind_child_identity
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
@@ -778,7 +778,7 @@ def _routed_client_kwargs(agent, fallback_model, _provider_timeout) -> Optional[
     # No credentials: try the fallback chain BEFORE failing (an exhausted single-entry pool
     # must not die with a misleading "No LLM provider configured", #17929); only explicitly named
     # providers keep the missing-key diagnostic.
-    _pick = walk_init_fallback_chain(agent, fallback_model)
+    _pick = walk_init_fallback_chain(agent, allowed_fallback_entries(agent, fallback_model))
     if _pick.bound or _pick.client is not None:
         return _init_fallback_client_kwargs(agent, _pick)
     raise_init_provider_unresolved(agent, _pick.refused)
@@ -838,7 +838,7 @@ def _build_on_init_fallback(agent, fallback_model, primary_exc: Exception) -> bo
     builds (#157305). A rung that resolves but cannot build (an Anthropic-wire rung without the SDK) is
     skipped for the next one. False when none does: the caller re-raises the primary's error."""
     primary = (agent.provider, agent.model)
-    entries = _fallback_entries(fallback_model)
+    entries = allowed_fallback_entries(agent, fallback_model)
     while entries:
         pick = walk_init_fallback_chain(agent, entries, primary=primary)
         if not (pick.bound or pick.client is not None):
