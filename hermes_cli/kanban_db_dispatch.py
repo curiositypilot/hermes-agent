@@ -103,6 +103,12 @@ class DispatchResult:
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
+    routed: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, route label)`` of each spawn ``kanban.routing`` chose the model for."""
+    quota_held: list[tuple[str, str, Optional[int]]] = field(default_factory=list)
+    """``(task_id, note, retry_at)`` the quota gate holds on purpose."""
+    upkeep_held: list[tuple[str, str, Optional[int]]] = field(default_factory=list)
+    """The same rows for cards waiting behind priority work (``routing.upkeep_hold``)."""
     memory_pressure: Optional[str] = None
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
@@ -1209,6 +1215,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     heal them) trip immediately.
     """
     auto_blocked: list[str] = []
+    outages = _kbf.crash_outages(conn, crash_details)
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
@@ -1250,11 +1257,13 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             # the whole ``failure_limit`` budget would be spent on identical
             # failures. ``force_trip`` blocks now, sticky: ``recompute_ready``
             # must not auto-resume it before the operator fixes the provider.
+            # In an outage no card is charged: the router holds them instead.
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
                 force_trip=True,
+                infrastructure=failed_in_outage(conn, tid, outages),
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
@@ -1276,6 +1285,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
             )
         if tripped:
             auto_blocked.append(tid)
+    release_outage_blocks(conn, outages)
     return auto_blocked
 
 
@@ -1609,7 +1619,7 @@ def dispatch_profile_allowlist_summary() -> str:
             "profile, or the config could not be read — omit the key to allow any)")
 
 
-def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+def _has_spawnable(conn: sqlite3.Connection, status: str, held: frozenset[str] = frozenset()) -> bool:
     rows = conn.execute(
         "SELECT id, assignee FROM tasks WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL", (status,),
     ).fetchall()
@@ -1617,22 +1627,23 @@ def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     # Can't introspect — assume spawnable, preserve legacy behavior. A card waiting for its
     # directory is not stuck.
     return any((profile_exists is None or profile_exists(row["assignee"]))
-               and _kbw.workspace_holder(conn, row["id"]) is None for row in rows)
+               and _kbw.workspace_holder(conn, row["id"]) is None for row in rows if row["id"] not in held)
 
 
-def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
+def has_spawnable_ready(conn: sqlite3.Connection, held: frozenset[str] = frozenset()) -> bool:
     """True iff a ready+assigned+unclaimed task maps to a real Hermes profile.
 
     Lets health telemetry tell "stuck" (``0 spawned`` with spawnable work) from
     "correctly idle" (only control-plane lanes waiting on ``claim_task``). Falls
     back to "any assigned" when profiles cannot import and no allowlist is set.
+    *held* cards wait on purpose (``kanban_fork_dispatch.held_ids``).
     """
-    return _has_spawnable(conn, "ready")
+    return _has_spawnable(conn, "ready", held)
 
 
-def has_spawnable_review(conn: sqlite3.Connection) -> bool:
+def has_spawnable_review(conn: sqlite3.Connection, held: frozenset[str] = frozenset()) -> bool:
     """:func:`has_spawnable_ready` for the review column."""
-    return _has_spawnable(conn, "review")
+    return _has_spawnable(conn, "review", held)
 
 
 def review_dispatch_enabled() -> bool:
@@ -1874,6 +1885,7 @@ def _dispatch_lane_task(
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
     preview_dirs: set[str],
+    routing: Optional[_kbf.RoutingContext] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1909,6 +1921,7 @@ def _dispatch_lane_task(
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane, board=board)
+    guard_reason, route = _kbf.route_card(conn, routing, task_id, assignee, lane, guard_reason)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
@@ -1918,7 +1931,7 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
-        if not dry_run:
+        if not _kbf.record_hold(conn, result, task_id, guard_reason, route, dry_run=dry_run) and not dry_run:
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
@@ -1928,11 +1941,13 @@ def _dispatch_lane_task(
         # ticks re-query from the DB.
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
+        _kbf.note_spawn(routing, route, task_id)
 
     if dry_run:
         if _note_busy(result, task_id, _kbw.preview_busy(conn, task_id, preview_dirs)):
             return False
         result.spawned.append((task_id, assignee, ""))
+        _kbf.note_preview(result, route, task_id)
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
@@ -1963,6 +1978,7 @@ def _dispatch_lane_task(
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
         from hermes_cli import kanban_worker_log as _kwl
+        _kbf.take_route(conn, result, claimed, route)
         pre_log_size = _kwl.worker_log_size(claimed.id, board=board)
         pid = (spawn_fn if spawn_fn is not None else _default_spawn)(claimed, str(workspace), board=board)
         if pid:
@@ -2005,6 +2021,7 @@ def _run_reclaim_phase(
     """Reclaim stale/orphaned/crashed/timed-out running tasks, then promote."""
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
+    result.reaped_run_scopes = reap_ended_run_scopes(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
@@ -2095,6 +2112,7 @@ def _spawnable_reviews(
     board: Optional[str] = None,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    routing: Optional[_kbf.RoutingContext] = None,
 ) -> Iterable[sqlite3.Row]:
     """The review rows this tick could start, by the review lane's own gates as of each step.
 
@@ -2112,7 +2130,8 @@ def _spawnable_reviews(
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
-        if (check_respawn_guard(conn, row["id"], lane="review", board=board) is None
+        guard_reason = check_respawn_guard(conn, row["id"], lane="review", board=board)
+        if (_kbf.route_card(conn, routing, row["id"], assignee, "review", guard_reason)[0] is None
                 and _kbw.workspace_holder(conn, row["id"]) is None):
             yield row
 
@@ -2166,6 +2185,7 @@ def _dispatch_once_locked(
     if not may_spawn:
         return result
 
+    routing = _kbf.tick_routing(conn, dry_run=dry_run)
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
     # review work exists at all.
@@ -2194,6 +2214,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running, preview_dirs=set(),
+        routing=routing,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
@@ -2202,7 +2223,7 @@ def _dispatch_once_locked(
     ready_dirs = {_kbw.stored_dir(conn, row["id"]) for row in ready_rows} - {None} if review_rows else set()
     tried: set[str] = set()
     for row in _spawnable_reviews(conn, review_rows, board=board, per_profile_cap=per_profile_cap,
-                                  per_profile_running=per_profile_running):
+                                  per_profile_running=per_profile_running, routing=routing):
         if spawn_budget is not None and spawned >= spawn_budget:
             break
         if not tried or _kbw.stored_dir(conn, row["id"]) in ready_dirs:
@@ -2493,6 +2514,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
         unit_suffix=f"kanban-{task.id}-run-{task.current_run_id}",
         require_restart_safe_scope=True,
         outlives_parent=True,
+        memory_max_bytes=configured_worker_memory_max_bytes(),
     ).argv
 
 
@@ -2539,6 +2561,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
+        route_env = _kbf.worker_env(task)
     # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
     # assignee's secrets, which replace values but never remove one (kanban_worker_env).
     if routed:
@@ -2558,6 +2581,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
+    for key in ("HERMES_KANBAN_PINNED", "HERMES_DATA_CLASS"):  # never the dispatcher's own
+        env.pop(key, None)
+    env.update(route_env)
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Tag the session `kanban` so session-browsing surfaces filter it out by
     # source instead of rendering one sidebar row per attempt.
@@ -2701,6 +2727,9 @@ def run_daemon(
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
 from hermes_cli import kanban_db_default_assignee as _kbda
+from hermes_cli import kanban_fork_dispatch as _kbf
+from hermes_cli.kanban_db_run_scopes import configured_worker_memory_max_bytes, reap_ended_run_scopes
+from hermes_cli.kanban_provider_outage import failed_in_outage, release_outage_blocks
 from hermes_cli import kanban_db_workspace as _kbw
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it

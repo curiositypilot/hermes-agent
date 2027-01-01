@@ -74,7 +74,7 @@ def test_managed_gateway_worker_is_spawned_in_restart_safe_scope(
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: True)
-    monkeypatch.setattr("gateway.systemd_scope._worker_memory_max_bytes", lambda: 536_870_912)
+    monkeypatch.setattr("gateway.systemd_scope._worker_memory_max_bytes", lambda _requested=None: 536_870_912)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
     assert kbd._default_spawn(task, str(workspace)) == 4242
@@ -170,7 +170,7 @@ def test_oneshot_unit_dispatcher_scope_wraps_or_warns_never_dooms_silently(
     monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr(
         systemd_scope, "_build_systemd_scope_argv",
-        lambda cmd, unit_suffix: ["systemd-run", "--user", "--scope", "--unit", f"hermes-worker-{unit_suffix}", *cmd],
+        lambda cmd, unit_suffix, **_kw: ["systemd-run", "--user", "--scope", "--unit", f"hermes-worker-{unit_suffix}", *cmd],
     )
 
     kbd._default_spawn(task, str(workspace))

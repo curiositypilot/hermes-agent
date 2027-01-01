@@ -872,20 +872,29 @@ def _worker_launch(authority, row, policy):
     (derived from this process's environ: a system-level unit inherits no session variables) over
     the worker's own env. Without a scope there (``degraded``) the restart kills the worker anyway,
     so it is not detachable and keeps the ordinary Stop. Everywhere else ``start_new_session``
-    already detaches it, with ``_worker_env`` unchanged."""
+    already detaches it, with ``_worker_env`` unchanged.
+
+    Fork: a Kanban card's turn always gets a scope there, its run's ``-turn`` scope, capped by
+    ``kanban.worker_memory_max_mb`` (``kanban_db_run_scopes.turn_dispatch``)."""
     argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
     from gateway.session_detached_workers import detach_enabled
-    if policy is None or not detach_enabled(policy):
+    detach = policy is not None and detach_enabled(policy)
+    card = getattr(policy, 'kanban_json', None)
+    if not detach and not card:
         return argv, env, False
     from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
-    dispatch = restart_safe_gateway_child_argv(argv, unit_suffix='mw-' + row['admission_id'][:12],
-                                               require_restart_safe_scope=False,
-                                               degraded_consequence=_UNSCOPED_DETACH_CONSEQUENCE)
+    if card:
+        from hermes_cli.kanban_db_run_scopes import turn_dispatch
+        dispatch = turn_dispatch(argv, json.loads(card))
+    else:
+        dispatch = restart_safe_gateway_child_argv(argv, unit_suffix='mw-' + row['admission_id'][:12],
+                                                   require_restart_safe_scope=False,
+                                                   degraded_consequence=_UNSCOPED_DETACH_CONSEQUENCE)
     if dispatch.mode != 'scoped':
-        return argv, env, dispatch.mode == 'in_process'
+        return argv, env, detach and dispatch.mode == 'in_process'
     probed = systemd_user_bus_env()
     bus = {name: probed[name] for name in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if name in probed}
-    return dispatch.argv, {**(os.environ if env is None else env), **bus}, True
+    return dispatch.argv, {**(os.environ if env is None else env), **bus}, detach
 
 
 _UNSCOPED_DETACH_CONSEQUENCE = (
@@ -913,6 +922,14 @@ async def _spawn_registered_worker(authority, ref, row, policy=None):
         spawning.pop(ref.session_id, None)
         _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
         return None
+    except AuthorityRefusal as exc:
+        # Fork: no capped scope for a card (``scope_unavailable``). Nothing ran; its run learns why,
+        # before the admission settles (see ``_settle_lost``).
+        spawning.pop(ref.session_id, None)
+        recording = _record_lost_attempt(authority, policy, exc, exc.reason, None)
+        if recording is not None:
+            await asyncio.wait({recording}, timeout=LOSS_RECORD_WAIT_S)
+        raise
     except BaseException:
         spawning.pop(ref.session_id, None)
         raise

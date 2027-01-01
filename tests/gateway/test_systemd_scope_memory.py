@@ -42,9 +42,14 @@ def test_worker_limit_scales_with_ram_and_respects_enclosing_limits(monkeypatch)
     files["/sys/fs/cgroup/a.slice/memory.max"] = f"{12 * GIB}\n"
     assert systemd_scope._worker_memory_max_bytes() == 12 * GIB
 
+    # Fork: a caller's own cap lowers the bound and never lifts it.
+    assert systemd_scope._worker_memory_max_bytes(8 * GIB) == 8 * GIB
+    assert systemd_scope._worker_memory_max_bytes(64 * GIB) == 12 * GIB
+
     token = set_secret_scope({"TERMINAL_LOCAL_MEMORY_MAX_MB": "6144"})
     try:
         assert systemd_scope._worker_memory_max_bytes() == 6 * GIB
+        assert systemd_scope._worker_memory_max_bytes(8 * GIB) == 6 * GIB
     finally:
         reset_secret_scope(token)
 

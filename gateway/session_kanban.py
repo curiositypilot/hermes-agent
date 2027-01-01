@@ -44,6 +44,9 @@ def build_kanban_policy(connection, params, config):
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
+            # Fork: the dispatcher's tier/review route lives on the run's `routed` event only.
+            from hermes_cli.kanban_routing import replay_recorded_route
+            replay_recorded_route(conn, task, task.current_run_id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
@@ -57,7 +60,9 @@ def build_kanban_policy(connection, params, config):
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
-        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
+        # Fork: set by replay_recorded_route; bind_worker_context turns it into HERMES_KANBAN_PINNED.
+        route_pinned=bool(getattr(task, 'route_pinned', False)))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -186,6 +191,10 @@ def bind_worker_context(frame):
             env[key] = value
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
+    # Fork: a pinned route drops the fallback chain (agent_init_fallback._kanban_pinned_route), and
+    # the agent is built in this process. `.get`: a policy frozen before the key existed still binds.
+    if context.get('route_pinned'):
+        env['HERMES_KANBAN_PINNED'] = '1'
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
     for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
@@ -214,7 +223,13 @@ def bind_worker_context(frame):
     if isinstance(expires, int) and claimed[1]:
         env['HERMES_KANBAN_CLAIM_TTL_SECONDS'] = str(max(1, expires - int(claimed[1])))
     _watch_submitter(Path(context['db']), context['run_id'])
+    # Fork: never the daemon's own pin or data class, always this card's. The class is resolved once
+    # the board env is bound: an unknown one records ``provider_denied`` on this run and raises.
+    for name in ('HERMES_KANBAN_PINNED', 'HERMES_DATA_CLASS'):
+        os.environ.pop(name, None)
     os.environ.update(env)
+    from agent.provider_policy import resolve_data_class
+    os.environ['HERMES_DATA_CLASS'] = resolve_data_class(task)
     os.chdir(context['workspace'])
 
 

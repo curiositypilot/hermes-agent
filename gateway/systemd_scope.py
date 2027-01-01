@@ -121,9 +121,10 @@ def _enclosing_cgroup_limits() -> list[int]:
     return limits
 
 
-def _worker_memory_max_bytes() -> int:
+def _worker_memory_max_bytes(requested: Optional[int] = None) -> int:
     """Per-worker cgroup limit: physical RAM minus a reserve for the rest of the machine, never
-    above a limit enclosing the gateway. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` can only tighten it.
+    above a limit enclosing the gateway. ``TERMINAL_LOCAL_MEMORY_MAX_MB`` and a caller's
+    *requested* bytes (``kanban.worker_memory_max_mb``) can only tighten it.
 
     It bounds one worker, not the sum of several; what keeps the gateway alive when the host
     itself runs out is ``_OOM_PREFERENCE_PREFIX``.
@@ -135,17 +136,19 @@ def _worker_memory_max_bytes() -> int:
         candidates.append(max(_MIN_WORKER_MEMORY_MAX_BYTES, physical - reserve))
     except (OSError, ValueError, TypeError):
         pass
-    return min([*(candidates or [_DEFAULT_WORKER_MEMORY_MAX_BYTES]), *_memory_overrides()])
+    bound = min([*(candidates or [_DEFAULT_WORKER_MEMORY_MAX_BYTES]), *_memory_overrides()])
+    return bound if requested is None else max(_MIN_WORKER_MEMORY_MAX_BYTES, min(requested, bound))
 
 
-def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
+def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True,
+                        memory_max_bytes: Optional[int] = None) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
     ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes(memory_max_bytes)}"] if memory_max else []
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes", *limit,
@@ -304,7 +307,8 @@ def _is_supervised_gateway_process() -> bool:
 
 
 def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
-                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
+                              prefix: str = "hermes-worker", memory_max: bool = True,
+                              memory_max_bytes: Optional[int] = None) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
     memory accounting, so an OOM in the worker cannot kill the gateway cgroup, and make it
     the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``).
@@ -319,7 +323,7 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
     return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *_OOM_PREFERENCE_PREFIX, *shell_argv,
-                               memory_max=memory_max)
+                               memory_max=memory_max, memory_max_bytes=memory_max_bytes)
 
 
 _scope_degraded_warned: set[str] = set()
@@ -394,6 +398,7 @@ def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
     outlives_parent: bool = False, degraded_consequence: str = _CRON_DEGRADED_CONSEQUENCE,
+    memory_max_bytes: Optional[int] = None,
 ) -> GatewayChildDispatch:
     """Place a managed-systemd gateway child outside the gateway cgroup.
 
@@ -414,6 +419,8 @@ def restart_safe_gateway_child_argv(
     degrades with a loud warning instead of refusing: a long-lived
     ``Type=simple`` sequencer without linger keeps working. A cron job blocks its
     caller until it finishes and never needs this.
+
+    ``memory_max_bytes`` lowers the scope's MemoryMax (see :func:`_worker_memory_max_bytes`).
     """
     if not _IS_LINUX:
         return GatewayChildDispatch("in_process", command)
@@ -441,7 +448,7 @@ def restart_safe_gateway_child_argv(
             f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — behind the _IS_LINUX return above
             "`sudo loginctl enable-linger <gateway-user>` and restart the gateway."
         )
-    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
+    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix, memory_max_bytes=memory_max_bytes)
     if scoped == command:
         return _degrade("systemd-run disappeared after the availability probe")
     return GatewayChildDispatch("scoped", scoped)
