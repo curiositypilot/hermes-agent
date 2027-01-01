@@ -128,6 +128,9 @@ class GatewayAgentCacheMixin:
         threads trade prompt-cache warmth for correct memory attribution.
         """
         import hashlib, json as _j
+        from agent.provider_policy import allowed_providers, current_data_class
+        # The data class is checked when the agent is built, so a changed class or allowlist must rebuild it.
+        data_class = current_data_class()
         # Fingerprint the FULL credential, not a short prefix: OAuth/JWT-style tokens often share a
         # common prefix (e.g. "eyJhbGci"), so a prefix would give false cache hits across auth switches.
         _api_key = str(runtime.get("api_key", "") or "")
@@ -146,6 +149,7 @@ class GatewayAgentCacheMixin:
                 # skip_context_files changes the agent's frozen system prompt (context files in vs out):
                 # a toggled edit must rebuild the cached agent, not silently reuse it.
                 bool(skip_context_files),
+                data_class, sorted(allowed) if (allowed := allowed_providers(data_class)) != "any" else "any",
             ],
             sort_keys=True, default=str,
         )

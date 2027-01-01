@@ -121,14 +121,14 @@ BEHAVIOUR = [
     ("xai-bad-credentials", sdk(403, "unauthenticated:bad-credentials"), "xai-oauth",
      dict(refreshed=["xai-oauth"])),
     ("account-gated-model", sdk(400, "model kimi-k2 is not supported for this account"), "openrouter",
-     dict(attempts=1, fell_back=True, rotated=True)),
+     dict(attempts=1, fell_back=True, rotated=False)),
     ("feature-restriction", sdk(400, "Tool use is not supported with this model"), "openrouter",
      dict(attempts=1, fell_back=True, rotated=False)),
     ("parameter-400-no-rung", sdk(400, "Unsupported parameter: 'temperature' is not supported with this model."),
      "openrouter", dict(attempts=1, fell_back=False, rotated=False)),
     ("statusless-account-wording", openai.APIError("model x-1 is not supported when using this account", _REQ,
                                                    body={"message": "gated"}), "openrouter",
-     dict(fell_back=True, rotated=True)),
+     dict(fell_back=True, rotated=False)),
     ("statusless-data-policy-denied", openai.APIError("denied", _REQ, body={"code": "data_policy_denied"}), "nous",
      dict(attempts=1, fell_back=False)),
     ("data-policy-denied-quota-words", sdk(403, "quota exceeded", code="data_policy_denied"), "nous",
@@ -554,7 +554,7 @@ def test_relay_connection_reset_502_keeps_compressions_session_preserving_abort(
     assert compressor._last_summary_network_failure
 
 
-def test_pinned_custom_provider_entitlement_benches_only_the_model():
+def test_pinned_custom_provider_entitlement_leaves_the_pool_alone():
     from agent.auxiliary_client import _recover_provider_pool
     from agent.auxiliary_error_policy import classify_attempt
 
@@ -562,7 +562,7 @@ def test_pinned_custom_provider_entitlement_benches_only_the_model():
     pool = MagicMock()
     with patch("agent.auxiliary_client.pool_for_aux_provider", return_value=pool):
         _recover_provider_pool("custom:relay", error, verdict=classify_attempt(error, "custom:relay", model="kimi-k2"))
-    assert pool.mark_exhausted_and_rotate.call_args.kwargs["model"] == "kimi-k2"
+    pool.mark_exhausted_and_rotate.assert_not_called()
     key = Key("openrouter", "k1", "k1", "api_key", 0, "manual", "sk-or", model_cooldowns={"openai/gpt-gated": 9e9})
     with patch("agent.auxiliary_client.load_pool", lambda _p: CredentialPool("openrouter", [key])):  # sibling models keep the key
         assert [_try_openrouter(model=m)[0] is None for m in ("gpt-ok", "gpt-gated")] == [False, True]
@@ -632,7 +632,7 @@ def test_missing_model_on_a_candidate_hides_only_that_model(monkeypatch):
 
 def test_a_rebuilt_retry_is_classified_on_the_request_it_sent():  # e.g. a fast-model task rebuilt on the main model
     models, clients = [], [MagicMock(base_url="https://openrouter.ai/api/v1", **{"chat.completions.create.side_effect": sdk(
-        400, f"model {model} is not supported for this account")}) for model in ("kimi-k2", "glm-5")]
+        429, f"{model} needs credits", code="model_credits")}) for model in ("kimi-k2", "glm-5")]
     with patch.multiple(
         "agent.auxiliary_client", _resolve_task_provider_model=lambda *_a: ("openrouter", "kimi-k2", None, None, None),
         _get_cached_client=lambda *_a, **_k: (clients[0], "kimi-k2"), _prepare_same_provider_retry=lambda **_k: (
@@ -787,17 +787,18 @@ def _routed_call(clients, *, provider, is_async, pool=None, health=None, **call_
 @pytest.mark.parametrize("retry_url,benched", [("https://api.deepseek.com/v1", None), ("https://openrouter.ai/api/v1", 402)],
                          ids=["retry-on-another-backend", "retry-on-the-same-pool"])
 def test_a_rebuilt_retry_benches_only_the_key_that_sent_it(is_async, retry_url, benched):
-    """The pool rotates off k0 (model not served to this account); the rebuilt retry's 402 benches k1 only when
+    """The pool rotates off k0 (the model needs credits there); the rebuilt retry's 402 benches k1 only when
     k1 sent it: an auto route that re-resolved to another backend leaves this pool's unused key alone, and the
     provider-health mark lands on the backend that answered 402, not on OpenRouter."""
     from agent import auxiliary_client as aux
 
     sent, health = [], {}
-    def handle(status, message):
-        return lambda r: sent.append(r.url.host) or httpx.Response(status, json={"error": {"message": message}}, request=r)
+    def handle(status, message, **fields):
+        return lambda r: sent.append(r.url.host) or httpx.Response(
+            status, json={"error": {"message": message, **fields}}, request=r)
     pool = CredentialPool("openrouter", [Key("openrouter", f"k{i}", f"k{i}", "api_key", i, "manual", f"sk-{i}")
                                          for i in range(2)])
-    clients = [_wire(handle(400, "model fast-1 is not supported for this account"), key="sk-0", is_async=is_async),
+    clients = [_wire(handle(429, "fast-1 needs credits", code="model_credits"), key="sk-0", is_async=is_async),
                _wire(handle(402, "Insufficient Balance"), key="sk-1", url=retry_url, is_async=is_async)]
     if benched is None:  # api-key discovery tags the client with the provider it was built for
         clients[1]._hermes_aux_backend_provider = "deepseek"

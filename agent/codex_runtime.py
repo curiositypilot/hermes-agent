@@ -926,6 +926,9 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         from agent.compaction.persistence.store import _checkpoint_blocked
         raise _checkpoint_blocked("codex_app_server owns the authoritative thread and compacts it "
                                   "without a truthful pre-compaction transcript boundary")
+    from agent.chat_completion_helpers import _assert_provider_in_data_class
+    _assert_provider_in_data_class(agent.provider, agent.base_url, phase="main")
+
     _ensure_codex_session(agent, messages)
     try:
         _start_codex_thread(agent, messages)

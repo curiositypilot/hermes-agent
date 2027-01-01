@@ -3558,8 +3558,10 @@ class GatewayRunner(
         """Set session context variables (contextvars, not os.environ, so concurrent messages can't
         overwrite each other). Returns reset tokens for ``_clear_session_env`` in a ``finally``."""
         from gateway.session_context import set_session_vars
+        from gateway.session_data_class import bind_channel_data_class
         from gateway.session_detached import session_env_source
         source = session_env_source(self, context.source)
+        class_tokens = bind_channel_data_class(self, source)  # first: an unknown class fails closed
         # Can async tools wake a later turn here? Default True (CLI/unknown); api_server declares False.
         _adapter = (getattr(self, "adapters", None) or {}).get(source.platform)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
@@ -3584,11 +3586,13 @@ class GatewayRunner(
             session_id=context.session_id or "",
             message_id=str(source.message_id) if source.message_id else "",
             profile=getattr(source, "profile", "") or "",
-            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery)
+            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery) + class_tokens
 
     def _clear_session_env(self, tokens: list) -> None:
-        """Restore session context variables to their pre-handler values."""
+        """Restore session context variables and the chat's data class (``clear_session_vars`` skips it)."""
         from gateway.session_context import clear_session_vars
+        from gateway.session_data_class import reset_channel_data_class
+        reset_channel_data_class(tokens)
         clear_session_vars(tokens)
 
     @_contextmanager

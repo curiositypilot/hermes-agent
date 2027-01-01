@@ -14,10 +14,19 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from hermes_cli.config_defaults import DEFAULT_CONFIG
-
 _LOG = logging.getLogger(__name__)
-_DEFAULT_POLICIES = DEFAULT_CONFIG["kanban"]["data_policies"]
+
+# What ``kanban.data_policies`` holds until the user sets it; their mapping is merged over this one.
+DEFAULT_DATA_POLICIES: dict[str, Any] = {
+    "default": "internal",
+    "tenant_defaults": {"work": "confidential"},
+    "classes": {
+        "internal": {"providers": "any", "fallback": True, "auxiliary": "any"},
+        "confidential": {
+            "providers": ["anthropic", "openai-codex"], "fallback": False, "auxiliary": "same_provider_or_fail",
+        },
+    },
+}
 
 # Stored in ``provider_denied`` events; ``hermes_cli.kanban_provider_outage`` matches on it.
 FALLBACK_DISABLED_REASON = "fallback is disabled for this data class"
@@ -50,22 +59,30 @@ def _task_value(task_row: Any, name: str) -> Any:
 def _load_policies() -> dict[str, Any]:
     """Load the profile-scoped policy through the canonical config loader.
 
-    ``load_config_readonly`` deep-merges DEFAULT_CONFIG (spec defaults) with the user file,
-    the managed-scope overlay and ``${VAR}`` expansion. A read failure or a malformed
-    policy raises ``PolicyUnavailable`` (fails closed).
+    ``load_config_readonly`` applies the managed-scope overlay and ``${VAR}`` expansion. A read
+    failure or a malformed policy raises ``PolicyUnavailable`` (fails closed). The loader does not
+    raise for a broken config.yaml: it serves the last good copy, or bare defaults when there is
+    none. Defaults say nothing about the user's policy, so they are refused here; a last good copy
+    is returned with ``stale`` set, and ``_class_policy`` refuses a restricted class on it.
     """
     try:
-        from hermes_cli.config import load_config_readonly
+        from hermes_cli.config import _deep_merge, load_config_readonly
+        from hermes_cli.config_backend import user_config_ignored
+        from hermes_cli.config_read_errors import FailedConfigRead
 
         config = load_config_readonly()
     except Exception as exc:
         raise PolicyUnavailable(f"could not read data-class policy: {type(exc).__name__}: {exc}") from exc
+    failed = isinstance(config, FailedConfigRead)
+    if failed and config.fallback == "defaults":
+        raise PolicyUnavailable(f"could not read data-class policy: {type(config.read_error).__name__}")
     kanban = config.get("kanban", {}) or {}
     if not isinstance(kanban, Mapping):
         raise PolicyUnavailable("kanban config must be a mapping")
-    raw = kanban.get("data_policies", _DEFAULT_POLICIES) or {}
-    if not isinstance(raw, Mapping):
+    raw = kanban.get("data_policies")
+    if raw is not None and not isinstance(raw, Mapping):
         raise PolicyUnavailable("kanban.data_policies must be a mapping")
+    raw = _deep_merge(DEFAULT_DATA_POLICIES, dict(raw or {}))
     tenant_defaults = raw.get("tenant_defaults", {}) or {}
     if not isinstance(tenant_defaults, Mapping):
         raise PolicyUnavailable("kanban.data_policies.tenant_defaults must be a mapping")
@@ -79,6 +96,7 @@ def _load_policies() -> dict[str, Any]:
         "default": raw.get("default"),
         "tenant_defaults": dict(tenant_defaults),
         "classes": {str(name).strip().lower(): dict(value) for name, value in classes.items()},
+        "stale": failed or user_config_ignored(),
     }
 
 
@@ -89,6 +107,8 @@ def _class_policy(data_class: str) -> dict[str, Any]:
     policy = classes.get(label)
     if not label or not isinstance(policy, Mapping):
         raise ProviderDenied(f"unknown data class {label or '(empty)'!r}")
+    if policies["stale"] and policy != DEFAULT_DATA_POLICIES["classes"]["internal"]:
+        raise PolicyUnavailable(f"config.yaml is not in use, so the policy for data class {label!r} is unknown")
     return dict(policy)
 
 
