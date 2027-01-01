@@ -232,7 +232,7 @@ def _build_child_system_prompt(
         )
     return "\n".join(parts)
 
-def child_task_message(goal: str, context: Optional[str]) -> str:
+def child_task_message(goal: str, context: Optional[str], recall: str = "") -> str:
     """The child's first user turn: the parent's context, then the goal.
 
     Context first, so siblings given one brief send the same leading bytes, and registered as the
@@ -240,7 +240,11 @@ def child_task_message(goal: str, context: Optional[str]) -> str:
     brief is registered: a parent often sends one brief in separate calls, which a per-call
     "shared" test cannot see. Scaffolds in use are refreshed on every request, so a wide fan-out
     evicts only idle ones (one re-write when that session resumes).
+
+    Fork: ``recall`` is the parent's memory recall on this goal. It comes last, outside the shared prefix.
     """
+    if recall:
+        goal = f"{goal}\n\nRECALLED MEMORY (may be stale; verify before acting):\n{recall}"
     if not (context and context.strip()):
         return goal
     from agent.prompt_cache_boundary import register_stable_prefix

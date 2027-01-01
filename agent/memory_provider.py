@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from hermes_scope import carry as ctx_bound
+from session_rules.turns import extract_user_instruction_from_skill_message, is_runtime_user_text
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,79 @@ def is_trivial_prompt(text: Optional[str]) -> bool:
     if not stripped or stripped.startswith("/"):
         return True
     return bool(TRIVIAL_PROMPT_RE.match(stripped))
+
+
+# Fork: below this a prompt carries too little topic for semantic recall: "card", "good", "1" pulled
+# 20-40 off-topic memories each. Reply turns carry their quote in the query, so they stay above it.
+LOW_SIGNAL_MAX_WORDS = 2
+LOW_SIGNAL_MAX_CHARS = 24
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+# Scripts written without spaces: word counting says nothing about their signal.
+_UNSPACED_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]")
+
+
+def is_low_signal_prompt(text: Optional[str]) -> bool:
+    """True for a short prompt (both caps above) that ``is_trivial_prompt`` does not already cover.
+    Auto-recall skips it; explicit recall tools still work."""
+    stripped = (text or "").strip()
+    if not stripped or is_trivial_prompt(stripped):
+        return False
+    if len(stripped) > LOW_SIGNAL_MAX_CHARS or _UNSPACED_SCRIPT_RE.search(stripped):
+        return False
+    return len(_WORD_RE.findall(stripped)) <= LOW_SIGNAL_MAX_WORDS
+
+
+# Fork: turns the runtime injected (process completion, delegation results), not typed by a person.
+SYNTHETIC_PROMPT_RE = re.compile(
+    r"^\s*(?:\[IMPORTANT: Background process |\[IMPORTANT: Shell hook wake\.|"
+    r"\[ASYNC (?:DELEGATION )?(?:BATCH )?COMPLETE\b|"
+    r"A background fan-out of \d+ subagent\(s\) you dispatched earlier has finished\.|"
+    r"A background subagent you dispatched earlier has finished\.)",
+    re.IGNORECASE,
+)
+
+
+def is_synthetic_prompt(text: Optional[str]) -> bool:
+    """Recall keyed on a runtime notice returns nothing useful, and its external round-trip can leave
+    a stuck prefetch thread that skips the next human turn."""
+    return bool(text) and bool(SYNTHETIC_PROMPT_RE.match(text))
+
+
+# Fork: delegation notices ``is_runtime_user_text`` leaves out (it covers process notices and hook wakes).
+_DELEGATION_NOTICE_RE = re.compile(
+    r"\s*(?:\[ASYNC DELEGATION\b|A background (?:fan-out of \d+ subagent\(s\)|subagent) you dispatched earlier has finished\.)",
+    re.IGNORECASE,
+)
+
+
+def is_synthetic_prompt(text: Optional[str]) -> bool:
+    """Fork: True for a turn the runtime injected. Recall keyed on a notice finds nothing useful, and its
+    round-trip can leave a stuck prefetch that skips the next human turn."""
+    return bool(text) and (is_runtime_user_text(text) or _DELEGATION_NOTICE_RE.match(text) is not None)
+
+
+# Fork: the gateway's reply pointer (``gateway.inbound_reply_context.reply_pointer``), group 1 = the quote.
+REPLY_ENVELOPE_RE = re.compile(
+    r'\A(?:\[Triggering message id: [^\n]*\]\n\n)?'
+    r'\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?: "(.*?)"\]\n\n',
+    re.DOTALL,
+)
+
+# Fork: the footer an expanded @file:/@url: reference adds after the typed message.
+_CONTEXT_FOOTER_RE = re.compile(r"(?:\A|\n+)--- (?:Context Warnings|Attached Context) ---\n")
+
+
+def user_text_for_memory(content: Any) -> Optional[str]:
+    """Fork: what providers see of a user turn: skill scaffolding reduced to the typed text, and no expanded
+    @-reference bodies (documents, not conversation; the typed @ tokens stay). None when nothing typed is left."""
+    # The gateway puts the reply pointer ahead of an auto-loaded skill, which hides the scaffold from the parser.
+    envelope = REPLY_ENVELOPE_RE.match(content) if isinstance(content, str) else None
+    pointer = envelope.group() if envelope else ""
+    typed = extract_user_instruction_from_skill_message(content[len(pointer):] if pointer else content)
+    text = f"{pointer}{typed}" if pointer and typed else typed or pointer.rstrip()
+    if not text or (footer := _CONTEXT_FOOTER_RE.search(text)) is None:
+        return text or None
+    return text[:footer.start()].rstrip() or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +359,12 @@ class MemoryProvider(ABC):
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
         """PARENT-side observation of a completed delegation (the subagent has no provider session)."""
+
+    def delegation_context(self, query: str) -> str:
+        """Fork: PARENT-side, read-only recall for a delegated child's ``query`` (its goal); "" = nothing.
+        Children run with no provider, so this is their only cross-session context. It must not touch
+        per-turn prefetch or indicator state."""
+        return ""
 
     def get_config_schema(self) -> list[dict[str, Any]]:
         """Setup fields for ``hermes memory setup`` ([] if none): ``key``, ``description``,

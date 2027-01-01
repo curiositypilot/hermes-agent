@@ -89,6 +89,16 @@ def install(tmp_path, monkeypatch):
             sys.modules.pop(module, None)
 
 
+@pytest.fixture
+def no_bundled_provider(tmp_path, monkeypatch):
+    """Fork: Hindsight is bundled, so "no other provider is installed" needs an empty bundled folder."""
+    import plugins.memory
+
+    empty = tmp_path / "no-bundled"
+    empty.mkdir()
+    monkeypatch.setattr(plugins.memory, "_MEMORY_PLUGINS_DIR", empty)
+
+
 def _config(*, selected="", enabled=(), disabled=()):
     from hermes_constants import get_hermes_home
 
@@ -251,7 +261,7 @@ def _way_back(kind: str) -> str:
 
 @pytest.mark.parametrize("picker", [False, True])
 @pytest.mark.parametrize("kind", ALL_KINDS)
-def test_memory_setup_says_how_to_turn_a_turned_off_provider_on(install, capsys, kind, picker):
+def test_memory_setup_says_how_to_turn_a_turned_off_provider_on(install, no_bundled_provider, capsys, kind, picker):
     """Named, and through the picker when no other provider is installed."""
     from hermes_cli import memory_setup
 
@@ -297,7 +307,7 @@ def test_doctor_names_a_way_back_that_works_for_a_turned_off_provider(install, m
     assert not notes.was_loaded()
 
 
-def test_memory_setup_and_status_without_a_turned_off_provider_answer_as_before(install, capsys):
+def test_memory_setup_and_status_without_a_turned_off_provider_answer_as_before(install, no_bundled_provider, capsys):
     """Control: nothing installed, then one installed and on."""
     from hermes_cli import memory_setup
 

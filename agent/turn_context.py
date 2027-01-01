@@ -25,7 +25,9 @@ from agent import memory_context
 from agent.memory_context import TurnRecall, compose_user_api_content, sanitize_context
 from agent.turn_api_content_backfill import backfill_committed_api_content as _backfill_committed_api_content
 from agent.turn_api_content_backfill import restamp_turn_row as _restamp_turn_row
-from agent.memory_provider import is_trivial_prompt
+from agent.memory_provider import (
+    REPLY_ENVELOPE_RE, is_low_signal_prompt, is_synthetic_prompt, is_trivial_prompt, user_text_for_memory,
+)
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text, message_uid_or_none,
     stamp_message_uid,
@@ -1226,6 +1228,32 @@ def _memory_query_text(original_user_message: Any) -> str:
     return ""
 
 
+# Fork: a reply turn's recall query, so a provider that head-truncates (Hindsight: 800 chars) keeps the ask.
+_REPLY_QUERY_CHARS = 800
+
+
+def _job_prompt_of(message: dict) -> str:
+    """Fork: the cron job's own prompt stamped on a turn's row, or ``""``."""
+    value = (message.get("display_metadata") or {}).get(JOB_PROMPT)
+    return value if isinstance(value, str) else ""
+
+
+def _recall_query(text: str, job_prompt: str) -> str:
+    """Fork: the topic auto-recall searches for. A cron run asks with its job's own prompt, not the frame
+    around it; a gateway reply asks with the typed words first, then the tail of the quote."""
+    if job_prompt.strip():
+        return job_prompt.strip()
+    text = user_text_for_memory(text) or ""
+    envelope = REPLY_ENVELOPE_RE.match(text)
+    if envelope is None:
+        return text
+    typed, quote = text[envelope.end():].strip(), envelope.group(1).replace("\n> ", "\n").strip()
+    room = _REPLY_QUERY_CHARS - len(typed) - 2
+    if not typed or not quote or room <= 0:
+        return typed or quote
+    return f"{typed}\n\n{quote[-room:]}"
+
+
 def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> str:
     """Semantic text of the last real user message in the history a turn starts from (``""`` on a first turn).
     The contract providers see is ``MemoryProvider.on_turn_start``; this is how the value is found.
@@ -1265,6 +1293,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
 
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
+    job_prompt: str = "",
 ) -> str:
     """Notify memory providers of the new turn, then prefetch external memory once
     before the tool loop (skipped on trivial prompts with no semantic signal).
@@ -1286,10 +1315,11 @@ def _memory_turn_start_and_prefetch(
         )
     ext_prefetch_cache = ""
     with suppress(Exception):
-        if is_trivial_prompt(_query):
+        _topic = _recall_query(_query, job_prompt)
+        if is_trivial_prompt(_topic) or is_synthetic_prompt(_topic) or is_low_signal_prompt(_topic):
             agent._memory_manager.skip_prefetch()
         else:
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(_topic, session_id=agent.session_id) or ""
     return ext_prefetch_cache
 
 
@@ -1771,7 +1801,8 @@ def build_turn_context(
     _bind_interrupt_scope(agent)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
-        agent, original_user_message, turn_author, previous_user_message)
+        agent, original_user_message, turn_author, previous_user_message,
+        _job_prompt_of(messages[current_turn_user_idx]))
     # What the first request sends of it: judged on the prefix build_api_messages will replay.
     turn_recall = TurnRecall()
     _current_row = messages[current_turn_user_idx] if 0 <= current_turn_user_idx < len(messages) else None

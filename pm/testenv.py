@@ -25,7 +25,8 @@ from pm.environments import install_state_dir, installs_root
 NAME = "test-environment"
 # The default developer environment includes the app's normal features.
 # CI lanes pass their wider provider matrix explicitly.
-DEFAULT_TEST_EXTRAS = ("all",)
+# Fork: + `hindsight`, the client of the bundled memory plugin: its tests and e2e run the real client.
+DEFAULT_TEST_EXTRAS = ("all", "hindsight")
 GROUPS = ("dev", "test")
 # Optional pm packages a checkout's developers run; user installs never request them.
 DEVELOPER_TOOLS = ("just",)

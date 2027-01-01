@@ -67,7 +67,7 @@ class _ScriptedModel:
 
 
 def _parent(session_id="parent-sess", db=None):
-    parent = MagicMock()
+    parent = MagicMock(_memory_manager=None)
     parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
     parent.api_mode, parent.model, parent.platform = "chat_completions", "parent-model", "cli"
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None

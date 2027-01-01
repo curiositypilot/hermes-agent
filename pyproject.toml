@@ -283,6 +283,9 @@ piper = [
 modal = ["modal==1.7.0"]
 daytona = ["daytona==0.225.0"]
 vercel = ["vercel==0.7.2"]
+# Fork: the bundled Hindsight provider stays in core (upstream moved it to the plugin catalog).
+# A range, not a pin: it must resolve together with the catalog plugin's own `>=0.10.1,<1`.
+hindsight = ["hindsight-client>=0.10.1,<1"]
 messaging = [
   "python-telegram-bot[webhooks]==22.8",
   "discord.py[voice]==2.7.1",

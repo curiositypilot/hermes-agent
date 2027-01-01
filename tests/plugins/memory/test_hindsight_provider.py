@@ -1912,7 +1912,7 @@ class TestAutoRetainWriterControls:
 
         _write_config(tmp_path, monkeypatch, retain_contexts="primary")
         fake_agent = SimpleNamespace(session_id="sess-cron", _session_db=None, _emit_warning=None,
-                                     _emit_status=None, session_cwd=None,
+                                     _emit_status=None, _emit_notice=None, session_cwd=None,
                                      **{f"_{name}": None for name in _GATEWAY_IDENTITY_PARAMS})
         results = {}
         for platform in ("cron", "telegram"):

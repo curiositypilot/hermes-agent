@@ -26,10 +26,10 @@ from agent.redact_vault_values import REDACTED_VAULT_VALUE, vault_scope, vault_v
 from agent.memory_caller_scope import SessionHistory, bound_scope, caller_scope, claim_instance, in_owner_home, refused_tool_message
 from agent.memory_context import provider_visible_messages
 from agent.memory_cron_retention import CronRunRetention
+from agent.memory_manager.delegation import recall_for_goals
 from agent.memory_manager.prefetch import ProviderPrefetch
 from agent.memory_manager_tools import normalize_tool_schema
-from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, RecallOutcome, SessionMemory, ctx_bound
-from session_rules.turns import extract_user_instruction_from_skill_message
+from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, RecallOutcome, SessionMemory, ctx_bound, user_text_for_memory
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config
 from tools.registry import tool_error
@@ -475,7 +475,7 @@ class MemoryManager:
 
     # A /skill or /bundle turn embeds the whole skill body in the model-facing message;
     # providers get just the user's instruction (None for a bare invocation).
-    _strip_skill_scaffolding = staticmethod(extract_user_instruction_from_skill_message)
+    _strip_skill_scaffolding = staticmethod(user_text_for_memory)
 
     def prefetch_all(self, query: str, *, session_id: str = "") -> str:
         """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
@@ -1050,6 +1050,15 @@ class MemoryManager:
             "on_delegation failed",
             lambda p: p.on_delegation(task, result, child_session_id=child_session_id, **kwargs),
         )
+
+    def delegation_contexts(self, goals: list[Any]) -> list[str]:
+        """Fork: one fenced recall block per delegated child's goal ("" = none), behind the same gates as
+        :meth:`prefetch_all`. All goals share one prefetch timeout; a spawn never fails because of memory."""
+        if self._shutting_down or self._fork_turn_hooks_suppressed() or not self._owner_allows("delegation_context"):
+            return [""] * len(goals)
+        providers = [p for p in self._providers if p.name != "builtin"]
+        queries = [_redact_for_provider(goal) if isinstance(goal, str) else "" for goal in goals]
+        return recall_for_goals(providers, queries, timeout=self._prefetch.timeout)
 
     def claim_teardown(self, *, session_end: bool) -> bool:
         """Claim extraction + ``shutdown_all()`` for end-of-session shutdown or soft release. The first
