@@ -84,6 +84,7 @@ from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, downloa
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
+from plugins.platforms.matrix.adapter_store_lock import MatrixStoreLockMixin
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
 from plugins.platforms.matrix.rooms.membership import is_joined_member, room_member_count
 from plugins.platforms.matrix.adapter_sync import _is_permanent_matrix_auth_error
@@ -656,7 +657,7 @@ def ensure_matrix_deps() -> bool:
     return True
 
 
-class MatrixAdapter(BasePlatformAdapter):
+class MatrixAdapter(MatrixStoreLockMixin, BasePlatformAdapter):
     """Gateway adapter for Matrix (any homeserver)."""
     serial_receive_loop = True  # _sync_loop reads the next sync only after this sync's handlers return
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
@@ -968,12 +969,14 @@ class MatrixAdapter(BasePlatformAdapter):
             "Matrix: cannot upload device keys for %s: %s. Try generating a new access token to get a fresh device.",
             client.device_id)
 
-    @staticmethod
-    async def _abort_connect(api: Any, crypto_db: Any = None) -> bool:
+    async def _abort_connect(self, api: Any, crypto_db: Any = None) -> bool:
         """Close what connect() opened so far; always False so callers can ``return await``."""
-        if crypto_db is not None:
-            await crypto_db.stop()
-        await api.session.close()
+        try:
+            if crypto_db is not None:
+                await crypto_db.stop()
+            await api.session.close()
+        finally:
+            self._release_matrix_store_lock()
         return False
 
     async def _connect_authenticate(self, client: Any, api: Any) -> bool:
@@ -1070,6 +1073,8 @@ class MatrixAdapter(BasePlatformAdapter):
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
                 logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
                 (self._store_dir / "crypto_store.pickle").unlink()
+            if not await asyncio.to_thread(self._acquire_matrix_store_lock, client):
+                return await self._abort_connect(api)
             from plugins.platforms.matrix.crypto_store import open_crypto_store
             crypto_db, crypto_store = await open_crypto_store(
                 self._crypto_db_path, self._user_id or "hermes", client.device_id or "",
@@ -1077,7 +1082,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 reset_if_device_changed=self._reset_crypto_store_if_device_changed,
                 repickle_legacy_account=self._migrate_legacy_crypto_pickle)
             self._crypto_db = crypto_db
-            from plugins.platforms.matrix.adapter_crypto import MissedKeyShares, _CryptoStateStore
+            from plugins.platforms.matrix.adapter_crypto import (
+                MissedKeyShares, _CryptoStateStore, _wait_for_late_room_keys)
             crypto_state = _CryptoStateStore(state_store, self._joined_rooms, client)
             olm = OlmMachine(client, crypto_store, crypto_state)
             MissedKeyShares(olm)
@@ -1096,6 +1102,7 @@ class MatrixAdapter(BasePlatformAdapter):
                     return await self._abort_connect(api, crypto_db)
                 logger.warning("Matrix: share_keys() warning during startup: %s", exc)
             await self._verify_or_bootstrap_cross_signing(olm, client)
+            _wait_for_late_room_keys(olm)
             client.crypto = olm
             logger.info(
                 "Matrix: E2EE enabled (%s, store: %s%s)", _crypto_backend.selected_backend(), str(self._crypto_db_path),
@@ -1107,6 +1114,10 @@ class MatrixAdapter(BasePlatformAdapter):
     async def _e2ee_setup_failed(self, what: str, exc: Exception, api: Any) -> bool:
         """Optional mode: log + disable E2EE and return True; required mode: close + return False.
         The E2EE deps already imported here, so the failure is not an install problem: no install hint."""
+        if self._crypto_db is not None:
+            with suppress(Exception):
+                await self._crypto_db.stop()
+        self._release_matrix_store_lock()
         if self._e2ee_mode == "optional":
             logger.warning(
                 "Matrix: failed to %s optional E2EE client; continuing without encrypted-room "
@@ -1228,6 +1239,12 @@ class MatrixAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        try:
+            await self._disconnect_client()
+        finally:
+            self._release_matrix_store_lock()
+
+    async def _disconnect_client(self) -> None:
         self._closing = True
         self._catch_up.flush_backlog()
         if self._sync_task and not self._sync_task.done():

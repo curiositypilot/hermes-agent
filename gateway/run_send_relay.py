@@ -22,7 +22,7 @@ def matrix_send_verb(runner):
         from gateway.config import Platform
         from gateway.matrix_send_relay import _OUTCOME_UNKNOWN
         from gateway.run import _profile_runtime_scope
-        from tools.send_message_senders import _matrix_send_core
+        from gateway.outbound.senders import _matrix_send_core
 
         home, chat, message = params.get("home"), params.get("chat_id"), params.get("message")
         media, thread = params.get("media_files", []), params.get("thread_id")

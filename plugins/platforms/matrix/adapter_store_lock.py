@@ -6,7 +6,7 @@ from a stale copy and the recipients' devices can no longer decrypt.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from plugins.platforms.matrix.adapter import MatrixAdapter
@@ -15,11 +15,10 @@ if TYPE_CHECKING:
 class MatrixStoreLockMixin:
     """The two lock methods of upstream PR #101220."""
 
-    def _acquire_matrix_store_lock(self: MatrixAdapter) -> bool:
+    def _acquire_matrix_store_lock(self: MatrixAdapter, client: Any) -> bool:
         from gateway.status import _get_scope_lock_path, _try_acquire_file_lock
 
-        client = self._client
-        if client is None or not client.mxid or not client.device_id:
+        if not client.mxid or not client.device_id:
             self._set_fatal_error(
                 "matrix_device_unknown", "Matrix E2EE requires a resolved account and device", retryable=True)
             return False

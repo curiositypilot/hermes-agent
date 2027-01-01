@@ -41,7 +41,7 @@ class _Olm:
         self._olm_lock, self._claim_keys_lock = asyncio.Lock(), asyncio.Lock()
         self.server_up = asyncio.Event()
         self.server_up.set()
-        self.load = self.share_keys = AsyncMock()
+        self.load = self.share_keys = self.decrypt_megolm_event = AsyncMock()
 
     async def get_outbound_group_session(self, room_id):
         return copy.deepcopy(self.stored)
@@ -121,7 +121,7 @@ def connect(tmp_path, monkeypatch):
         adapter = matrix_adapter.MatrixAdapter(PlatformConfig(
             enabled=True, token="t", extra={"homeserver": "https://hs", "user_id": "@bot:hs"}))
         adapter._store_dir, adapter._encryption, adapter._e2ee_mode = tmp_path, True, "required"
-        client = MagicMock(device_id=None)
+        client = MagicMock(device_id="BOTDEVICE")  # the store lock needs a resolved device
         client.state_store.get_members = AsyncMock(side_effect=lambda room: list(members))
         with patch.multiple(adapter, _verify_device_keys_on_server=AsyncMock(return_value=True),
                             _verify_or_bootstrap_cross_signing=AsyncMock(),
