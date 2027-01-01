@@ -17,6 +17,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli.kanban_constants import task_path_segment
+from hermes_cli.kanban_fork_dispatch import held_ids
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
 
 
@@ -58,6 +59,19 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _print_held(res) -> None:
+    """One line per card the tick held or guarded, each card once."""
+    held = {"quota_hold": res.quota_held, "upkeep_hold": res.upkeep_held}
+    for reason, rows in held.items():
+        for tid, why, retry in rows:
+            when = f", retry ~{_fmt_ts(retry)}" if retry else ""
+            print(f"Held ({reason}): {tid} — {why}{when}")
+    for tid, reason in res.respawn_guarded:
+        if any(tid == row[0] for row in held.get(reason, ())):
+            continue
+        print(f"Guarded ({reason}): {tid}")
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Same kanban.* caps as the gateway ticker; CLI --max beats kanban.max_spawn.
     caps = kbd.resolve_dispatch_caps(getattr(args, "max", None))
@@ -87,6 +101,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "reason": reason}
                 for (tid, reason) in res.respawn_guarded
             ],
+            "routed": [{"task_id": tid, "route": route} for tid, route in res.routed],
+            **{kind: [{"task_id": tid, "note": note, "retry_at": at} for tid, note, at in getattr(res, kind)]
+               for kind in ("quota_held", "upkeep_held")},
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
@@ -123,8 +140,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
-    for tid, reason in res.respawn_guarded:
-        print(f"Guarded ({reason}): {tid}")
+    _print_held(res)
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
@@ -181,17 +197,17 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     health_state = {"bad_ticks": 0, "last_warn_at": 0}
 
-    def _ready_queue_nonempty() -> bool:
+    def _ready_queue_nonempty(res) -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
         Control-plane lanes pulled via ``claim_task`` are correctly idle, not stuck."""
         try:
             with kbc.connect_closing() as conn:
-                return kbd.has_spawnable_ready(conn)
+                return kbd.has_spawnable_ready(conn, held_ids([res]))
         except Exception:
             return False
 
     def _on_tick(res):
-        ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
+        ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty(res)
         if ready_pending and not res.spawned:
             health_state["bad_ticks"] += 1
         else:

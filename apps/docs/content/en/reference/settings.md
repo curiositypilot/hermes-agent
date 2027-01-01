@@ -123,6 +123,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `approvals.timeout` | `300` |  |  | [ACP Host Integration](../user-guide/features/acp.md) |
 | `approvals.tools` | empty |  |  | [Hermes Desktop](../user-guide/desktop.md) |
 | `approvals.unattended_mode` | `"deny"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `approvals.protected_checkouts` | `[~/.hermes]` |  |  | [Security](../user-guide/security.md) |
 
 ## attachments [#attachments]
 
@@ -801,6 +802,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `kanban.auto_decompose` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.auto_decompose_per_tick` | `3` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.auto_subscribe_on_create` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.default_assignee` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.dispatch_in_gateway` | `true` |  |  | [Kanban Multi-Gateway Deployment](../user-guide/features/kanban-multi-gateway.md) |
 | `kanban.dispatch_interval_seconds` | `60` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
@@ -814,8 +816,31 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `kanban.orchestrator_profile` | empty |  |  | [Kanban tutorial](../user-guide/features/kanban-tutorial.md) |
 | `kanban.reconcile_orphans` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.review_dispatch` | `true` |  |  | [Kanban worker lanes](../user-guide/features/kanban-worker-lanes.md) |
+| `kanban.routing.active_profile` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.auto_label` | `false` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.auto_label_per_tick` | `3` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.cooldown_seconds` | `900` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.enabled` | `false` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.escalate` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.on_exhausted` | `"wait"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.profiles` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.enabled` | `false` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.headroom_file` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.max_age_seconds` | `1800` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.max_in_flight.anthropic` | `4` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.mode_file` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.payg_providers` | `["openrouter"]` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_gate.session_floor` | `0.3` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.quota_mode_override` | unset |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.review` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.tiers` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.unlabeled` | `"profile"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.upkeep_hold.enabled` | `false` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.upkeep_hold.exempt_creators` | `["user", "auto-decomposer"]` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.routing.upkeep_hold.max_wait_hours` | `48` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.worker_log_backup_count` | `1` |  |  | [Advanced settings](./advanced-settings.md) |
 | `kanban.worker_log_rotate_bytes` | `2097152` |  |  | [Advanced settings](./advanced-settings.md) |
+| `kanban.worker_memory_max_mb` | unset |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 
 ## local_runtime [#local_runtime]
 
@@ -900,13 +925,13 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 
 | Setting | Default | Environment | Flag | Explained in |
 |---|---|---|---|---|
-| `mcp_discovery_timeout` | `1.5` |  |  | [Advanced settings](./advanced-settings.md) |
+| `mcp_discovery_timeout` | `1.5` |  |  | [MCP (Model Context Protocol)](../user-guide/features/mcp.md) |
 
 ## mcp_single_query_discovery_timeout [#mcp_single_query_discovery_timeout]
 
 | Setting | Default | Environment | Flag | Explained in |
 |---|---|---|---|---|
-| `mcp_single_query_discovery_timeout` | `15.0` |  |  | [Advanced settings](./advanced-settings.md) |
+| `mcp_single_query_discovery_timeout` | `15.0` |  |  | [MCP (Model Context Protocol)](../user-guide/features/mcp.md) |
 
 ## memory [#memory]
 
@@ -1119,11 +1144,11 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `secrets.bitwarden.encrypted_cache.max_stale_seconds` | `0` |  |  | [Bitwarden Secrets Manager](../user-guide/secrets/bitwarden.md) |
 | `secrets.bitwarden.override_existing` | `true` |  |  | [Bitwarden Secrets Manager](../user-guide/secrets/bitwarden.md) |
 | `secrets.bitwarden.project_id` | empty |  |  | [Egress credential-injection proxy (iron-proxy)](../user-guide/egress/iron-proxy.md) |
-| `secrets.bitwarden.server_url` | empty |  |  | [Bitwarden Secrets Manager](../user-guide/secrets/bitwarden.md) |
+| `secrets.bitwarden.server_url` | empty |  |  | [Agent Distributions: Share a Whole Agent (#profile-distributions-share-a-whole-agent)](../user-guide/profile-distributions.md) |
 | `secrets.onepassword.account` | empty |  |  | [1Password](../user-guide/secrets/onepassword.md) |
-| `secrets.onepassword.binary_path` | empty |  |  | [1Password](../user-guide/secrets/onepassword.md) |
+| `secrets.onepassword.binary_path` | empty |  |  | [Agent Distributions: Share a Whole Agent (#profile-distributions-share-a-whole-agent)](../user-guide/profile-distributions.md) |
 | `secrets.onepassword.cache_ttl_seconds` | `300` |  |  | [1Password](../user-guide/secrets/onepassword.md) |
-| `secrets.onepassword.enabled` | `false` |  |  | [1Password](../user-guide/secrets/onepassword.md) |
+| `secrets.onepassword.enabled` | `false` |  |  | [Agent Distributions: Share a Whole Agent (#profile-distributions-share-a-whole-agent)](../user-guide/profile-distributions.md) |
 | `secrets.onepassword.env` | empty |  |  | [1Password](../user-guide/secrets/onepassword.md) |
 | `secrets.onepassword.override_existing` | `true` |  |  | [1Password](../user-guide/secrets/onepassword.md) |
 | `secrets.onepassword.service_account_token_env` | `"OP_SERVICE_ACCOUNT_TOKEN"` |  |  | [1Password](../user-guide/secrets/onepassword.md) |
@@ -1349,7 +1374,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 
 | Setting | Default | Environment | Flag | Explained in |
 |---|---|---|---|---|
-| `tool_output.max_bytes` | `50000` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
+| `tool_output.max_bytes` | `50000` |  |  | [Code Execution](../user-guide/features/code-execution.md) |
 | `tool_output.max_line_length` | `2000` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `tool_output.max_lines` | `2000` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 
@@ -1403,7 +1428,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `tts.openai.pcm_sample_rate` | `24000` |  |  | [Voice & TTS](../user-guide/features/tts.md) |
 | `tts.openai.voice` | empty |  |  | [Migrate from OpenClaw](../guides/migrate-from-openclaw.md) |
 | `tts.piper.voice` | `"en_US-lessac-medium"` |  |  | [Voice & TTS](../user-guide/features/tts.md) |
-| `tts.provider` | `"edge"` |  |  | [Voice & TTS](../user-guide/features/tts.md) |
+| `tts.provider` | `"edge"` |  |  | [Nous Tool Gateway](../user-guide/features/tool-gateway.mdx) |
 | `tts.streaming.min_len` | `20` |  |  | [Voice & TTS](../user-guide/features/tts.md) |
 | `tts.xai.auto_speech_tags` | `false` |  |  | [Voice & TTS](../user-guide/features/tts.md) |
 | `tts.xai.bit_rate` | `128000` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |

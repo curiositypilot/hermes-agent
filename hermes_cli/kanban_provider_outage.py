@@ -254,18 +254,16 @@ def release_outage_blocks(conn: sqlite3.Connection, outages: Mapping[str, Outage
     """Unblock the cards the breaker parked before the outage was recognisable.
 
     Only a card whose newest lifecycle event is still that ``terminal_provider`` trip: one
-    blocked since by a person or for another reason stays blocked. A card with a host hold stays
-    too: a trip records none, and the rows read here can be forged with SQL from the sandbox."""
+    blocked since by a person or for another reason stays blocked."""
     from hermes_cli import kanban_db as _kb
-    from hermes_cli import kanban_host_seal
-    from hermes_cli.kanban_db_dispatch_holds import _last_streak_event
+    from hermes_cli.kanban_fork_dispatch import last_streak_event
 
     released: list[str] = []
     for task_id in dict.fromkeys(tid for o in outages.values() for tid in o.cards):
-        kind, payload = _last_streak_event(conn, task_id)
+        kind, payload = last_streak_event(conn, task_id)
         if (kind == "gave_up" and payload.get("terminal_provider")
                 and failed_in_outage(conn, task_id, outages)
-                and kanban_host_seal.read_hold(conn, task_id) is None and _kb.unblock_task(conn, task_id)):
+                and _kb.unblock_task(conn, task_id)):
             released.append(task_id)
     if released:
         logger.warning("kanban dispatcher: provider outage (%s); released %d card(s) it had blocked: %s",

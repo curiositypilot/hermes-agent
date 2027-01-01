@@ -8,6 +8,7 @@ import sys
 import time
 from typing import Any, Callable, Iterable, Optional
 
+from agent.provider_policy import resolve_data_class
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_workflow
 
@@ -19,7 +20,7 @@ _TASK_DICT_FIELDS = (
     "created_by", "created_at", "started_at", "completed_at", "result",
     "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
-    "scheduled_until",
+    "scheduled_until", "scheduled_then", "complexity", "data_class",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",
@@ -74,7 +75,8 @@ def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
+    size = f" ({t.complexity})" if t.complexity else ""
+    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}{size}  {t.title}"
 
 
 def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -83,5 +85,6 @@ def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
 
 def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     d = _obj_dict(t, _TASK_DICT_FIELDS)
+    d["data_class_resolved"] = resolve_data_class(t)
     d["skills"] = list(t.skills) if t.skills else []
     return d

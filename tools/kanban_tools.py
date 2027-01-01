@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
+from agent.provider_policy import resolve_data_class
 from agent.redact import redact_sensitive_text
 from agent.runtime_cwd import process_cwd
 from hermes_cli.goals import judge_goal
@@ -446,16 +447,18 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 _TASK_FIELDS = tuple(
     "id title body assignee status tenant priority workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
-    "provider_override completion_contract last_failure_error".split())
+    "provider_override completion_contract last_failure_error "
+    "complexity data_class scheduled_until scheduled_then".split())
 _TASK_SUMMARY_FIELDS = tuple(
     "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
-    "created_at started_at completed_at current_run_id model_override provider_override".split())
+    "created_at started_at completed_at current_run_id model_override provider_override "
+    "complexity data_class".split())
 _RUN_FIELDS = tuple("id profile status outcome summary error metadata started_at ended_at".split())
 _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
+_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id", "data_class")
 
 
 def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -571,6 +574,37 @@ def _throttled(last_attempt: float, now: float, interval: float) -> bool:
     attempted, not an instant: ``time.monotonic()`` counts from boot, so on a host up for less
     than ``interval`` (a fresh CI VM, a just-booted box) it would swallow the first attempt."""
     return bool(last_attempt) and now - last_attempt < interval
+
+
+def record_fallback_from_env(from_provider: Optional[str], from_model: Optional[str],
+                             to_provider: Optional[str], to_model: Optional[str],
+                             reason: Optional[str]) -> bool:
+    """Record an in-process provider fallback on this worker's run as a
+    ``provider_fallback`` event, so the dispatcher's rate-limit cooldown sees a
+    429 that the worker survived (``kanban_routing.recently_rate_limited``).
+    Best-effort and never raises: False without a dispatcher-owned
+    ``HERMES_KANBAN_TASK``, in a delegated child, without a run id, or on any error."""
+    try:
+        if _is_delegated_child_context() or _delegation_ctx("is_delegated_child_process_context", False):
+            return False
+        tid = _default_task_id(None)
+        if not tid:
+            return False
+        run_id = _worker_run_id(tid)
+        if run_id is None:
+            return False
+        from hermes_cli import kanban_db as kb  # health: allow PLC0415 -- board modules load only when used
+        if not kb.kanban_db_path().exists():
+            return False  # never create a board as a side effect of a fallback
+        payload = {"from_provider": from_provider or "", "from_model": from_model or "",
+                   "to_provider": to_provider or "", "to_model": to_model or "",
+                   "reason": reason or ""}
+        from hermes_cli.kanban_fork_dispatch import record_provider_fallback  # health: allow PLC0415 -- same
+        with _board(None, quiet_close=True) as (_kb, conn):
+            return bool(record_provider_fallback(conn, tid, run_id=run_id, payload=payload))
+    except Exception as e:  # health: allow BLE001 -- bookkeeping must never fail the worker's turn
+        logger.debug("record_fallback_from_env failed: %s", e, exc_info=True)
+        return False
 
 
 def register_current_worker_from_env() -> bool:
@@ -718,7 +752,7 @@ def _handle_show(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
         shown = {
-            "task": _fields(task, _TASK_FIELDS),
+            "task": {**_fields(task, _TASK_FIELDS), "data_class_resolved": resolve_data_class(task)},
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
@@ -922,7 +956,8 @@ def _handle_schedule(args: dict, **kw) -> str:
                "blocker, or kanban_complete so the completion judge can evaluate it.")
         try:
             ok = kb.schedule_task(
-                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until,
+                then=args.get("then"))
         except ValueError as e:
             raise _Reject(str(e)) from e
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
@@ -1208,6 +1243,8 @@ def _handle_create(args: dict, **kw) -> str:
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
+            complexity=args.get("complexity"), data_class=args.get("data_class"),
+            scheduled_until=args.get("until"), scheduled_then=args.get("then"),
             initial_status=str(args.get("initial_status") or "running"),
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)

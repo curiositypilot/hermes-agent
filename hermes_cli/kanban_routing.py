@@ -505,6 +505,20 @@ def _custom_pool_keys(provider: str) -> list[str]:
         return []
 
 
+def _env_row_unset(payload: dict) -> bool:
+    """A raw on-disk ``api_key`` row seeded from ``env:<VAR>`` with no key on disk and ``VAR`` unset.
+    Other token-less rows (borrowed, singleton) get their key when the pool loads."""
+    source = str(payload.get("source") or "")
+    if payload.get("auth_type") != "api_key" or payload.get("access_token") or not source.startswith("env:"):
+        return False
+    from agent.credential_pool import get_env_prefer_dotenv
+    from agent.secret_scope import UnscopedSecretError
+    try:
+        return not get_env_prefer_dotenv(source[len("env:"):])
+    except UnscopedSecretError:  # no profile scope to answer from: keep counting the row
+        return False
+
+
 def pool_availability(provider: Optional[str], model: Optional[str], *, now: Optional[float] = None) -> Availability:
     """Read-only credential-pool check under the CURRENT home scope.
 
@@ -522,7 +536,6 @@ def pool_availability(provider: Optional[str], model: Optional[str], *, now: Opt
         from agent.credential_pool import (
             STATUS_DEAD, STATUS_EXHAUSTED, PooledCredential, _exhausted_until,
         )
-        from agent.credential_pool_capacity import env_row_unset
         from agent.credential_pool_model_cooldowns import model_cooldown_until
     except Exception as exc:  # pragma: no cover - import guard
         return Availability(True, f"pool check unavailable ({type(exc).__name__})")
@@ -538,7 +551,7 @@ def pool_availability(provider: Optional[str], model: Optional[str], *, now: Opt
             break
     if not raw_entries:
         return Availability(True, "no pool entries (not checked)")
-    usable = [e for e in raw_entries if not env_row_unset(e)]
+    usable = [e for e in raw_entries if not _env_row_unset(e)]
     if not usable:
         return Availability(False, "no usable credentials (env key unset)")
     entries = []
@@ -599,12 +612,12 @@ def _pool_scope(profile_home: Optional[str]):
     """Home + secret scope of the profile whose pool is checked.
 
     The dispatch tick runs detached from any turn, so under multiplexing an ``env:`` row's key
-    read (``env_row_unset``) raises ``UnscopedSecretError`` and the token-less row stays counted.
+    read (``_env_row_unset``) raises ``UnscopedSecretError`` and the token-less row stays counted.
     """
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_constants import get_hermes_home
 
-    with _home_scope(profile_home), _worker_profile_scope(str(get_hermes_home()), bind_home=False):
+    with _worker_profile_scope(profile_home or str(get_hermes_home())):
         yield
 
 
@@ -1889,6 +1902,7 @@ def auto_label(conn: sqlite3.Connection, limit: int) -> list[tuple[str, Optional
     estimate is recorded once (``complexity_estimate_failed``) so the card is
     not re-estimated every tick; ``set-complexity`` still works on it."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_fork_layer import set_complexity
     out: list[tuple[str, Optional[str]]] = []
     for task_id in unlabeled_ready_ids(conn, limit):
         task = kb.get_task(conn, task_id)
@@ -1896,7 +1910,7 @@ def auto_label(conn: sqlite3.Connection, limit: int) -> list[tuple[str, Optional
             continue
         est = estimate_complexity(task.title, task.body, task_id=task_id)
         if est.get("ok") and est.get("complexity"):
-            kb.set_complexity(conn, task_id, est["complexity"], source="estimator")
+            set_complexity(conn, task_id, est["complexity"], source="estimator")
             out.append((task_id, est["complexity"]))
         else:
             with kb.write_txn(conn):

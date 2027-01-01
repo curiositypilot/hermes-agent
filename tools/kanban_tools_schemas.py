@@ -203,6 +203,12 @@ KANBAN_BLOCK_SCHEMA = _schema(
     ["reason"],
 )
 
+_THEN = {
+    "type": "string",
+    "enum": ["start", "ask"],
+    "description": "What happens at ``until``: 'start' (default) runs the task, 'ask' hands it to the user instead.",
+}
+
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
@@ -227,6 +233,7 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
             "without an offset is in the configured Hermes timezone. Required "
             "unless ``reason`` is given."
         )),
+        "then": _THEN,
     },
     [],
 )
@@ -472,6 +479,20 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "dispatcher SIGTERMs the worker and re-queues the "
                 "task with outcome='timed_out'."
         )),
+        "complexity": {
+            "type": "string",
+            "enum": ["S", "M", "L", "XL"],
+            "description": (
+                "Size label for model routing: 'S' small and localized, 'M' multi-file, 'L' broad or "
+                "ambiguous, 'XL' research or architecture. Ignored when ``model`` is set."
+            ),
+        },
+        "data_class": _prop("string", (
+            "Data policy class limiting which providers may see this task. Omit to inherit from "
+            "the parents, else the tenant default."
+        )),
+        "until": _prop("string", "Create the task parked until this ISO8601 time."),
+        "then": _THEN,
         "initial_status": {
             "type": "string",
             "enum": ["running", "blocked"],

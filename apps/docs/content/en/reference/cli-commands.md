@@ -894,6 +894,8 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `repair` | Check `kanban.db` integrity. Only index damage is repaired: Hermes backs up the database and rebuilds the indexes. Other corruption is reported and left alone (exit code 1). `--json` for scripts. |
 | `edit <id>` | Edit task fields, or recovery fields on an already-completed task. |
 | `set-model <id>` | Set or clear a task's model/provider override (takes effect on the next dispatch). |
+| `set-complexity <id> <S\|M\|L\|XL\|auto\|none>` | Set, estimate or clear a task's size label. `kanban.routing` picks the worker model from it. |
+| `route [<id>]` | Show the routing tiers and provider availability, or which model one task would get. `--json` for scripts. |
 | `reclaim <id>` / `reassign <id> <profile>` | Release an active worker claim; reassign to another agent, optionally reclaiming first. |
 | `promote <id>...` | Manually move todo/blocked tasks to ready (recovery path). |
 | `attach <id> <file>` / `attachments <id>` / `attach-rm <attachment-id>` | Attach a local file to a task, list its attachments, or delete one. |

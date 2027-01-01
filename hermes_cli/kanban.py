@@ -33,7 +33,9 @@ from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
+from hermes_cli.kanban_fork_layer import describe_card, normalize_then
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_route_cli import ROUTE_COMMANDS
 from hermes_cli.kanban_triage.hold import HELD_REASON, is_loop_parked
 from utils import is_truthy_value
 
@@ -416,6 +418,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
             initial_status=getattr(args, "initial_status", "running"),
+            complexity=getattr(args, "complexity", None), data_class=getattr(args, "data_class", None),
+            scheduled_until=getattr(args, "until", None), scheduled_then=getattr(args, "then", None),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
         )
@@ -554,9 +558,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         field("branch", task.branch_name)
     if task.skills:
         field("skills", ", ".join(task.skills))
-    if task.model_override:
-        _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
-        field("model", f"{task.model_override}{_prov}")
+    for label, value in describe_card(task):
+        field(label, value)
     # Effective retry threshold (task > config > default) explains auto-blocks.
     if task.max_retries is not None:
         print(f"  max-retries: {task.max_retries} (task)")
@@ -1059,10 +1062,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_db_schedule import resolve_deadline
 
     reason = _joined_words(args.reason)
-    until = getattr(args, "until", None)
+    until, then = getattr(args, "until", None), getattr(args, "then", None)
     try:
         # Validate before any write so a bad --until never half-applies a bulk park.
-        resolve_deadline(reason, until)
+        normalize_then(then, resolve_deadline(reason, until))
     except ValueError as e:
         return _err(f"kanban schedule: {e}")
     author = _profile_author()
@@ -1070,7 +1073,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until, then=then))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
 
 
@@ -1415,7 +1418,7 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
-    "assign": _cmd_assign, "set-model": _cmd_set_model,
+    "assign": _cmd_assign, "set-model": _cmd_set_model, **ROUTE_COMMANDS,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,

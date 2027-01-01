@@ -15,6 +15,8 @@ from typing import Any, Callable, Iterable, Optional
 import json
 import time
 
+from hermes_cli.kanban_fork_dispatch import deliberate_hold_until
+
 
 # Least → most urgent; sorted outputs put critical first.
 SEVERITY_ORDER = ("warning", "error", "critical")
@@ -708,6 +710,13 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     if age_seconds < threshold_seconds:
         return []
 
+    # A routing hold is the dispatcher's own decision: silent until it overran its end.
+    hold_until = deliberate_hold_until(
+        ((_event_kind(ev), _event_ts(ev), _parse_payload(ev)) for ev in events), last_ready_ts,
+        float(cfg.get("stranded_queued_seconds", 6 * 3600)))
+    if hold_until is not None and now < hold_until + threshold_seconds:
+        return []
+
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
     # Escalate with age: <2x threshold warning, 2x-6x error, >6x critical.
     if age_seconds >= threshold_seconds * 6:
@@ -834,6 +843,8 @@ DEFAULT_CONFIG = {
     # Below 30 min the signal is dominated by tasks about to be claimed on
     # the next dispatcher tick.
     "stranded_threshold_seconds": 30 * 60,
+    # How long an unchanged in-flight-cap hold counts as normal queueing (longest seen: 2.9 h).
+    "stranded_queued_seconds": 6 * 3600,
     # The dispatcher reclaims an expired claim on its own next tick, so a card
     # still `running` an hour past its expiry means every reclaim path declined
     # it. Same hour the heartbeat backstop uses.

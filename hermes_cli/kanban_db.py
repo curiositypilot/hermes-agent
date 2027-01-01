@@ -641,6 +641,9 @@ class Task:
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
     scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
+    scheduled_then: Optional[str] = None     # "ask" = a due park goes to the user; NULL/"start" = re-gate
+    complexity: Optional[str] = None         # S|M|L|XL size label, routes the worker model
+    data_class: Optional[str] = None         # provider-policy class; NULL = tenant/default
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -673,6 +676,7 @@ _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
     "current_step_key", "max_retries", "session_id", "completion_contract",
+    "scheduled_then", "complexity", "data_class",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
@@ -881,7 +885,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
     -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
     -- event-park, woken only by unblock.
-    scheduled_until      INTEGER
+    scheduled_until      INTEGER,
+    scheduled_then       TEXT,
+    complexity           TEXT,
+    data_class           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1129,6 +1136,8 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    complexity: Optional[str] = None, data_class: Optional[str] = None,
+    scheduled_until: Optional[str] = None, scheduled_then: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1147,9 +1156,12 @@ def create_task(
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
+    from hermes_cli.kanban_fork_layer import CardFields
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
     completion_contract = validate_contract(completion_contract)
+    card = CardFields.parse(complexity, data_class, scheduled_until, scheduled_then,
+                            parked=triage or initial_status == "blocked")
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -1260,6 +1272,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "complexity": card.complexity,
                     },
                 )
                 if task_status == "blocked":
@@ -1281,6 +1294,7 @@ def create_task(
                             {"reason": "parent_not_done", "parent": gating[0]},
                         )
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
+                card.store(conn, task_id, parents, creator_task_id, tenant)
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
             return task_id
@@ -3542,7 +3556,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str, *, allow_loop_parked: b
         # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
         # is a fresh start for the retry budget.
         cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, scheduled_then = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status = ?", (new_status, task_id, status),
         )

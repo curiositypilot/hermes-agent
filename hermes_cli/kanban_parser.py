@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 
 from hermes_cli import kanban_constants as kc
+from hermes_cli.kanban_fork_layer import SCHEDULE_MODES, normalize_complexity
 
 
 def _arg(*flags: str, **kw):
@@ -203,6 +204,13 @@ _SPECS = [
                   "the worker). Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
+        _arg("--complexity", type=normalize_complexity, metavar="S|M|L|XL",
+             help="Size label; kanban.routing picks the worker model for it unless --model is set."),
+        _arg("--data-class", dest="data_class",
+             help="Data policy class (kanban.data_policies). Omit to use the tenant's or the default class."),
+        _arg("--until", metavar="ISO8601", help="Park the new card in Scheduled until this date or time."),
+        _arg("--then", choices=SCHEDULE_MODES,
+             help="When the date comes: start the work (default) or ask, which blocks the card for you."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -255,6 +263,14 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-complexity", [
+        _TASK_ID,
+        _arg("complexity", help="S, M, L, XL, 'auto' to estimate it, or 'none' to clear"),
+    ], help="Set or clear a task's size label (kanban.routing picks the model from it on the next dispatch)"),
+    _cmd("route", [
+        _arg("task_id", nargs="?", help="Show the routing decision for this task (omit for the tiers only)"),
+        _json_flag(),
+    ], help="Show kanban.routing tiers, provider availability, and which model a task would get"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
@@ -327,6 +343,8 @@ _SPECS = [
         _arg("--until", metavar="ISO8601",
              help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
                   "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
+        _arg("--then", choices=SCHEDULE_MODES,
+             help="When the date comes: start the work (default) or ask, which blocks the card for you."),
         _bulk_ids("schedule"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [

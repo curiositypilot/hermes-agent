@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
 from hermes_cli.kanban_db_schedule import backfill_scheduled_deadlines
+from hermes_cli.kanban_fork_layer import FORK_COLUMNS
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -913,6 +914,7 @@ _LATER_TASK_COLUMNS = (
     ("worker_started_at", "worker_started_at INTEGER"),
     # Wake deadline (epoch) of a ``scheduled`` park; NULL = woken only by unblock.
     ("scheduled_until", "scheduled_until INTEGER"),
+    *FORK_COLUMNS,
 )
 
 _NOTIFY_SUB_COLUMNS = (

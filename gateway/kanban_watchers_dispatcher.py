@@ -316,7 +316,7 @@ class _KanbanDispatcher:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
         return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
 
-    def ready_nonempty(self) -> bool:
+    def ready_nonempty(self, held: frozenset[str] = frozenset()) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
 
         Control-plane lanes (e.g. ``orion-cc``) are pulled by terminals via
@@ -333,7 +333,8 @@ class _KanbanDispatcher:
                 conn = None
                 try:
                     conn = _kbc().connect(board=slug)
-                    if kbd.has_spawnable_ready(conn) or (_review_probe and kbd.has_spawnable_review(conn)):
+                    if kbd.has_spawnable_ready(conn, held) or (
+                            _review_probe and kbd.has_spawnable_review(conn, held)):
                         return True
                 except Exception:
                     continue
@@ -342,6 +343,26 @@ class _KanbanDispatcher:
                         with contextlib.suppress(Exception):
                             conn.close()
         return False
+
+    def auto_label_tick(self) -> None:
+        """``kanban.routing.auto_label``: size unlabeled cards before this tick routes them. An
+        optional pre-pass: a board that fails is logged and never costs the tick."""
+        from hermes_cli import kanban_routing as _kr
+        try:
+            cfg = _kr.load_routing_config()
+        except Exception:  # health: allow BLE001 -- an optional pre-pass must not cost the tick
+            logger.warning("kanban auto-label: routing config unreadable", exc_info=True)
+            return
+        if not (cfg.enabled and cfg.auto_label):
+            return
+        with _default_profile_secret_scope():
+            for slug in self._board_slugs():
+                try:
+                    with _kbc().connect_closing(board=slug) as conn:
+                        for tid, size in _kr.auto_label(conn, cfg.auto_label_per_tick):
+                            logger.info("kanban auto-label [%s]: %s → %s", slug, tid, size or "estimate failed")
+                except Exception:  # health: allow BLE001 -- one board's failure must not cost the others
+                    logger.exception("kanban auto-label: board %s failed", slug)
 
     def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.

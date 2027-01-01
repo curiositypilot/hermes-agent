@@ -1230,6 +1230,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
         # Periodic built-in memory review; 0 when an external provider auto-extracts.
         "nudge_interval": 10,
+        # Fork: seconds a turn waits for an external provider's auto-recall before the first API call. A slow
+        # backend finishes off-thread and is skipped on later turns until it returns.
+        "external_prefetch_timeout_seconds": 8.0,
+        # Fork: replaces the value above in Kanban workers when > 0. Hindsight's recall_kanban_first_turn
+        # waits for a host-wide slot, so it needs ~30.
+        "kanban_external_prefetch_timeout_seconds": 0,
         # One catalog-installed external provider (honcho, hindsight, supermemory, mem0,
         # openviking, holographic). Empty = built-in only.
         "provider": "",
@@ -1591,6 +1597,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # YAML when starting with * or containing {}/!/: e.g. "git push --force*". `tools`: per-tool policy
         # {name-or-glob[(arg=glob)]: deny|ask|allow}; strictest wins. Grants cover exact arguments only (security.md).
         "deny": [], "tools": {},
+        # Git checkouts that hold other agents' uncommitted work. git commands that overwrite or
+        # discard it there (checkout/restore/stash/reset --hard/clean/... and stash drop|clear) are
+        # refused before approvals, so mode=off and --yolo do not bypass it; nested repos and
+        # worktrees under a root stay free. None (unset) = HERMES_HOME when it is a git checkout;
+        # a list of paths (~ expanded) replaces that; [] turns the guard off.
+        "protected_checkouts": None,
         # Who may answer a chat approval/slash confirm/clarify: ["*"] any admitted member; [] requester + admins (+ ids).
         "approvers": ["*"],
         "approvers_only": False,  # opt-in: exec approvals need a listed approver/admin, never just the requester (peer bot)

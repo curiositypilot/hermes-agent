@@ -133,10 +133,12 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
     """Re-gate every ``scheduled`` park whose deadline has passed; returns the
     count. Runs inside the caller's write txn (``recompute_ready``)."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_fork_layer import wake_due_asks
 
+    asked = wake_due_asks(conn, now)
     rows = conn.execute(
         "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' "
-        "AND scheduled_until <= ?", (now,),
+        "AND scheduled_until <= ? AND scheduled_then IS NOT 'ask'", (now,),
     ).fetchall()
     for row in rows:
         task_id = row["id"]
@@ -146,19 +148,19 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
         )
         landing = "triage" if _kb.is_loop_parked(conn, task_id) else _kb._landing_status_after_parents(conn, task_id)
         conn.execute(
-            "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
+            "UPDATE tasks SET status = ?, scheduled_until = NULL, scheduled_then = NULL, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
         )
         _kb._append_event(conn, task_id, "unblocked", {
             "reason": SCHEDULED_WAKE_REASON, "status": landing,
             "deadline": row["scheduled_until"], "automatic": True,
         })
-    return len(rows)
+    return asked + len(rows)
 
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    expected_run_id: Optional[int] = None, until: Optional[str] = None, then: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -167,19 +169,23 @@ def schedule_task(
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
+    write, so the caller learns its park would have had no timer.
+    ``then="ask"``: once due, the card goes to the user instead of a worker."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_fork_layer import normalize_then
 
     deadline = resolve_deadline(reason, until)
+    mode = normalize_then(then, deadline)
     with _kb.write_txn(conn):
-        params: list[Any] = [deadline, task_id]
+        params: list[Any] = [deadline, mode, task_id]
         sql = """
             UPDATE tasks
                SET status       = 'scheduled',
                    claim_lock   = NULL,
                    claim_expires= NULL,
                    worker_pid   = NULL,
-                   scheduled_until = ?
+                   scheduled_until = ?,
+                   scheduled_then = ?
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
         """
@@ -192,5 +198,7 @@ def schedule_task(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
         extra = {"scheduled_until": deadline} if deadline is not None else {}
+        if mode:
+            extra["then"] = mode
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
         return True

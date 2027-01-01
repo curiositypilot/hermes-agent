@@ -725,6 +725,51 @@ hermes kanban set-model t_abcd none    # clear the override
 
 The dispatcher spawns the worker with the pinned model (`--provider <name>` is passed when set; `--provider` requires a model). The dashboard's per-task model dropdown drives the same `model_override` field. With no override, the worker uses its agent's configured model.
 
+### Model routing by card size
+
+Label a card `S`, `M`, `L` or `XL` and the dispatcher picks the worker's model from the matching tier. A model set with `--model` always wins. Routing is off until `kanban.routing.enabled` is `true`:
+
+```yaml
+kanban:
+  routing:
+    enabled: true
+    tiers:
+      S: [{provider: openrouter, model: your-small-model}]
+      L: [{provider: anthropic, model: your-large-model, reasoning_effort: high}]
+```
+
+```bash
+hermes kanban create "hard refactor" --assignee coder --complexity L
+hermes kanban set-complexity t_abcd M      # auto = estimate it, none = clear
+hermes kanban route t_abcd                 # which model the card would get, and why
+```
+
+| Key | Default | Purpose |
+|---|---|---|
+| `kanban.routing.tiers` | empty | Ordered candidates per size. The first available one is used. |
+| `kanban.routing.review` | empty | Candidates for the review lane. Empty = the card's pin or the agent's own model. |
+| `kanban.routing.active_profile`, `kanban.routing.profiles` | empty | A named set that replaces `tiers` and `review` while it is active. |
+| `kanban.routing.unlabeled` | `profile` | Unlabeled cards use the agent's own model, or the tier named here. |
+| `kanban.routing.auto_label`, `kanban.routing.auto_label_per_tick` | `false`, `3` | Estimate the size of unlabeled cards with an auxiliary model. |
+| `kanban.routing.escalate` | `true` | Try the next larger tier when every candidate is unavailable. |
+| `kanban.routing.on_exhausted` | `wait` | With nothing available, hold the card (no failure counted), or run it on the agent's own model (`profile`). |
+| `kanban.routing.cooldown_seconds` | `900` | How long a candidate is skipped after a worker hit its rate limit. |
+| `kanban.routing.quota_mode_override` | unset | Force a quota mode. Read by the script that writes the mode file, not by the dispatcher. |
+
+**Quota gate.** With `kanban.routing.quota_gate.enabled`, low-priority cards stay off a provider whose quota is low and wait as `quota_hold` when no other candidate is left. It reads two local files: `kanban.routing.quota_gate.headroom_file` and `kanban.routing.quota_gate.mode_file`. A reading older than `kanban.routing.quota_gate.max_age_seconds` is ignored. `kanban.routing.quota_gate.payg_providers` are never used as the fallback of a gated card. `kanban.routing.quota_gate.max_in_flight.anthropic` caps running cards on that provider, and `kanban.routing.quota_gate.session_floor` keeps part of its session quota for chats.
+
+**Upkeep hold.** With `kanban.routing.upkeep_hold.enabled`, unstarted cards of priority 0-1 wait while work of priority 2 or higher is queued, for at most `kanban.routing.upkeep_hold.max_wait_hours`. Cards created by `kanban.routing.upkeep_hold.exempt_creators` never wait.
+
+**Provider outage.** When workers die because a provider is down, their cards are held or routed elsewhere. The crash is not counted against the card.
+
+### Data class
+
+`--data-class` names the policy that limits which providers a card may reach. Classes live in `kanban.data_policies`. A child card is never looser than its parents, and an unknown class is refused.
+
+### Worker memory limit
+
+`kanban.worker_memory_max_mb` caps the memory of one worker's systemd scope, in MiB. Unset = the built-in bound.
+
 ### Cost strategy: frontier orchestrator, inexpensive workers
 
 Kanban's per-agent configs make the planner/worker cost split natural. Decomposing a project into well-scoped cards takes frontier-level judgment; executing a card that already carries a clear goal, context, and handoff evidence usually doesn't — and the workers are where the vast majority of tokens are spent, so the worker model is where the cost lives. Run your orchestrator/dispatcher agent on a frontier model and point worker agents at inexpensive models. Each agent has its own `config.yaml` under `~/.hermes/profiles/<name>/`, and the dispatcher injects the agent-scoped `HERMES_HOME` when it spawns `hermes -p <assignee>`, so each worker reads its own agent's model settings:
@@ -1013,7 +1058,7 @@ hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to
 hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body / priority in place
         [--priority N]
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
-hermes kanban schedule <id> [reason] [--until <ISO8601>]  # park in Scheduled; --until auto-wakes at the deadline
+hermes kanban schedule <id> [reason] [--until <ISO8601>]  # park in Scheduled; --until auto-wakes at the deadline, --then ask blocks it for you instead
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
@@ -1098,6 +1143,10 @@ deadline and the dispatcher wakes it on the first tick after that time. It lands
 ```bash
 hermes kanban schedule t_1234 "vendor reopens Monday" --until 2026-10-19T09:00:00+02:00
 ```
+
+Add `--then ask` when the date needs a decision from you instead of work: the card then goes to
+`blocked` as `needs_input` and no worker starts. It keeps waiting while a parent is open. Both flags
+also work on `hermes kanban create`.
 
 A worker sets the same deadline with the tool's `until` field, or by writing
 `SCHEDULED_UNTIL=<ISO8601>` in the `reason`. A stamp without an offset is read in the configured Hermes `timezone` (server-local when none is set), and a
