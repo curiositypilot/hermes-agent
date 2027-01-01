@@ -17,7 +17,7 @@ import hermes_yaml as yaml
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner, _profile_runtime_scope
-from tools import write_approval as wa
+from approval import write_approval as wa
 
 
 class _Runner(GatewayRunner):
@@ -32,9 +32,6 @@ class _Runner(GatewayRunner):
 
     def _evict_cached_agent(self, _session_key):
         pass
-
-    def _channel_override_for(self, _source):  # the bare object() source has no platform/chat
-        return None
 
     def _resolve_profile_home_for_source(self, _source):
         return getattr(self, "routed_home", gateway_run._gateway_config_home())

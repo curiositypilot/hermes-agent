@@ -38,8 +38,7 @@ def _list_boards(kb: Any) -> list:
     """Enumerate live boards; fall back to the default board when listing fails."""
     try:
         return kb.list_boards(include_archived=False)
-    except Exception as exc:  # health: allow BLE001 -- runs every tick: error text only, a traceback would flood the log
-        logger.warning("kanban: could not list the boards (%s); using only the default board", exc)
+    except Exception:
         return [kb.read_board_metadata(kb.DEFAULT_BOARD)]
 
 
@@ -47,20 +46,29 @@ def _board_slugs(kb: Any) -> list:
     return [b.get("slug") or kb.DEFAULT_BOARD for b in _list_boards(kb)]
 
 
-def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
-    """Parse an optional ``kanban.<key>`` int cap; None when unset or invalid (< 1 is invalid)."""
-    raw = kanban_cfg.get(key)
+def _cap_int(raw: Any) -> Optional[int]:
+    """Parse one ``kanban.*`` concurrency cap: a positive int, else None (unset, invalid or < 1).
+
+    Silent so the dispatcher's per-tick re-read cannot log every tick;
+    :func:`_positive_int_setting` adds the one-time boot log lines.
+    """
     if raw is None:
         return None
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        logger.warning("kanban dispatcher: invalid kanban.%s=%r; ignoring", key, raw)
         return None
-    if value < 1:
-        logger.warning("kanban dispatcher: kanban.%s=%r is below 1; ignoring", key, raw)
-        return None
-    logger.info("kanban dispatcher: %s=%d", key, value)
+    return value if value >= 1 else None
+
+
+def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
+    """Parse an optional ``kanban.<key>`` int cap at boot, logging the outcome once."""
+    raw = kanban_cfg.get(key)
+    value = _cap_int(raw)
+    if raw is not None and value is None:
+        logger.warning("kanban dispatcher: invalid kanban.%s=%r (must be an integer >= 1); ignoring", key, raw)
+    elif value is not None:
+        logger.info("kanban dispatcher: %s=%d", key, value)
     return value
 
 
@@ -98,27 +106,8 @@ def _gc_retention_days() -> int:
         return 30
 
 
-_logged_restart_hold: Optional[tuple] = None
-
-
-def _restart_hold_engaged() -> bool:
-    """True while ``hermes gateway restart --when-idle`` holds THIS gateway's dispatch; logs each engagement once."""
-    global _logged_restart_hold
-    from hermes_cli.kanban_restart_hold import active_hold
-
-    hold = active_hold()
-    key = (hold.get("gateway_pid"), hold.get("engaged_at")) if hold else None
-    if key != _logged_restart_hold:
-        if hold:
-            logger.info("kanban dispatch held for gateway restart (%s)", hold.get("reason") or "no reason given")
-        else:
-            logger.info("kanban dispatch resumed: gateway restart hold released or expired")
-        _logged_restart_hold = key
-    return hold is not None
-
-
 def _kanban_dispatch_allowed() -> bool:
-    """False while the global emergency stop (`hermes pause`) or a restart hold is engaged.
+    """False while the global emergency stop (`hermes pause`) is engaged.
 
     Checked every tick before spawning, so a pause applies on the next tick;
     in-flight workers are never touched. Fails open if estop is unimportable.
@@ -126,8 +115,8 @@ def _kanban_dispatch_allowed() -> bool:
     try:
         from agent.estop import check_paused
     except ImportError:
-        return not _restart_hold_engaged()
-    return not check_paused("kanban", logger) and not _restart_hold_engaged()
+        return True
+    return not check_paused("kanban", logger)
 
 
 def _acquire_singleton_lock(lock_path) -> tuple[Optional[object], str]:

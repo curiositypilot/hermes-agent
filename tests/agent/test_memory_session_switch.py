@@ -9,8 +9,6 @@ for scoped writes) keep writing into the old session's record.
 
 
 
-import pytest
-
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider
 
@@ -112,84 +110,3 @@ def test_manager_isolates_provider_failures():
 # ---------------------------------------------------------------------------
 # MemoryManager.sync_all / queue_prefetch_all — session_id propagation
 # ---------------------------------------------------------------------------
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Hindsight reference implementation — state-flush semantics
-# ---------------------------------------------------------------------------
-
-
-def _make_hindsight_provider():
-    """Build a bare HindsightMemoryProvider that skips network setup.
-
-    HindsightMemoryProvider.__init__ is pure config and sets up default
-    attributes without I/O or background threads. We instantiate normally
-    and override only the session state and stubs needed for testing
-    on_session_switch.
-    """
-    hindsight_mod = pytest.importorskip("plugins.memory.hindsight")
-    provider = hindsight_mod.HindsightMemoryProvider()
-    provider._session_id = "old-sid"
-    provider._parent_session_id = ""
-    provider._document_id = "old-sid-20260101_000000_000000"
-    provider._session_turns = ["turn-1", "turn-2"]
-    provider._turn_counter = 2
-    provider._turn_index = 2
-    provider._retain_context = "test-context"
-    provider._retain_async = False
-    provider._bank_id = "test-bank"
-    # Writer queue infra the flush-on-switch path enqueues onto. We stub
-    # _ensure_writer / _register_atexit so no real thread is spawned;
-    # tests exercising flush delivery live in
-    # tests/plugins/memory/test_hindsight_provider.py where the full
-    # writer-queue wiring is in place.
-    provider._atexit_registered = True
-    provider._ensure_writer = lambda: None
-    provider._register_atexit = lambda: None
-    # Stub _resolve_retain_target so tests don't actually probe the API
-    # (_mode keeps its __init__ default). Real probe behavior is
-    # exercised by tests in tests/plugins/memory/test_hindsight_provider.py.
-    provider._resolve_retain_target = lambda fb: (fb, None)
-    # Stub the network-touching helper so any enqueued flush closure is
-    # a no-op if ever drained in a unit test.
-    provider._run_hindsight_operation = lambda _op: None
-    return provider
-
-
-def test_hindsight_on_session_switch_updates_session_id_and_mints_fresh_doc():
-    provider = _make_hindsight_provider()
-    old_doc = provider._document_id
-
-    provider.on_session_switch(
-        "new-sid", parent_session_id="old-sid", reset=False, reason="resume"
-    )
-
-    assert provider._session_id == "new-sid"
-    assert provider._parent_session_id == "old-sid"
-    # Document id MUST be fresh — else next retain overwrites old session doc
-    assert provider._document_id != old_doc
-    assert provider._document_id.startswith("new-sid-")
-
-
-def test_hindsight_on_session_switch_clears_turn_buffers():
-    """Accumulated _session_turns must not leak into the next session.
-
-    Hindsight batches turns under a single _document_id. If the buffer
-    isn't cleared on switch, the next retain under the new _document_id
-    flushes turns that belong to the previous session.
-    """
-    provider = _make_hindsight_provider()
-    provider.on_session_switch("new-sid", parent_session_id="old-sid")
-    assert provider._session_turns == []
-    assert provider._turn_counter == 0
-    assert provider._turn_index == 0
-
-
-
-
-
-

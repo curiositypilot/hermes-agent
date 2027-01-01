@@ -4,6 +4,9 @@ from typing import Any
 import pytest
 
 import cli
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 @pytest.fixture(autouse=True)
@@ -64,31 +67,30 @@ def test_finalize_settles_session_before_a_successor_can_take_over(tmp_path, mon
     ``cli_close`` end-stamp — settlement (flush incl. end_session) must complete
     before the lease is released.
 
-    Exercises the real seam with a real SessionDB and a real lease: the linger is
+    Exercises the real seam with a real store and a real lease: the linger is
     patched to play the successor (acquire the freed lease, reopen the row), and
     the final assertion is that the successor's open interval survives the
     predecessor's whole finalize. On the unsafe order (release → linger → flush)
     the flush's unconditional ``end_session`` stamps the successor's interval and
     this test fails."""
     from hermes_cli import active_sessions
-    from hermes_state import SessionDB
 
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
-    db = SessionDB(db_path=tmp_path / "state.db")
+    store = storage_handle(tmp_path)
     sid = "s1"
-    db.create_session(sid, "cli")
+    seed_session(store, sid, "cli")
     lease_a, message = active_sessions.try_acquire_active_session(
         session_id=sid, surface="cli", config={}, metadata={"live_session_id": sid}
     )
     assert lease_a is not None, message
 
     agent_a = SimpleNamespace(
-        session_id=sid, _session_db=db, _session_messages=[],
+        session_id=sid, _session_db=store, persistence=store, _session_messages=[],
         _persist_disabled=False, _persist_session=lambda *a, **k: None,
     )
     cli_a = SimpleNamespace(
-        agent=agent_a, session_id=sid, conversation_history=[], _session_db=db,
+        agent=agent_a, session_id=sid, conversation_history=[], _session_db=store,
         _release_active_session=lease_a.release,
     )
 
@@ -103,7 +105,7 @@ def test_finalize_settles_session_before_a_successor_can_take_over(tmp_path, mon
         assert lease_b is not None, f"successor could not acquire during the linger: {msg_b}"
         taken_over["lease_b"] = lease_b
         # …and it resumes the row (the predecessor's settlement already ended it).
-        db.reopen_session(sid)
+        store.sessions.reopen(sid)
 
     monkeypatch.setattr(cli, "_wait_for_oneshot_background_completions", linger_with_takeover)
     monkeypatch.setattr(cli, "_notify_single_query_session_finalize", lambda _c: None)
@@ -111,7 +113,7 @@ def test_finalize_settles_session_before_a_successor_can_take_over(tmp_path, mon
 
     cli._finalize_single_query(cli_a)
 
-    row = db.get_session(sid)
+    row = session_row(store, sid)
     assert row is not None and row["ended_at"] is None, (
         "successor's open interval was end-stamped by the predecessor's finalize"
     )
@@ -140,34 +142,3 @@ def test_notify_single_query_session_finalize_uses_agent_session(monkeypatch):
             },
         )
     ]
-
-
-def test_single_query_kills_background_on_exit(monkeypatch):
-    """chat -q never calls agent.close(): background sessions (own process group) outlived the
-    process, so Kanban worker scopes kept shells alive for days (t_b1fa8477). Exit kills them
-    after the notify_on_complete linger; persist_on_release jobs survive."""
-    import tools.process_registry as registry_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
-
-    registry = ProcessRegistry()
-    for sid, persist in (("proc_volatile", False), ("proc_persisted", True)):
-        session = ProcessSession(id=sid, command="sleep 60", task_id="session-a", started_at=0.0)
-        session.persist_on_release = persist
-        registry._running[sid] = session
-    calls = []
-
-    def fake_kill(session_id, **kwargs):
-        calls.append(("kill", session_id, kwargs["source"]))
-        registry._running[session_id].exited = True
-        return {"status": "killed"}
-
-    registry.kill_process = fake_kill
-    monkeypatch.setattr(registry_module, "process_registry", registry)
-    monkeypatch.setattr(cli, "_notify_single_query_session_finalize", lambda _c: None)
-    monkeypatch.setattr(cli, "_wait_for_oneshot_background_completions", lambda _c: calls.append(("wait",)))
-    monkeypatch.setattr(cli, "_run_cleanup", lambda **_k: calls.append(("cleanup",)))
-
-    cli._finalize_single_query(SimpleNamespace(_release_active_session=lambda: None))
-
-    assert calls == [("wait",), ("kill", "proc_volatile", "kill_all"), ("cleanup",)]
-    assert registry._running["proc_persisted"].exited is False

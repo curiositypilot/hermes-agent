@@ -4,13 +4,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 from pathlib import Path
 import sys
 import uuid
 
-from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, connect_gateway
+from hermes_cli.gateway_client import RESUME_KEY_MISMATCH, GatewayClientError, GatewayUnavailableError, connect_gateway
 from hermes_cli.gateway_connection import RESUME_REFUSALS
+from utils.text import terminal_text
+
+logger = logging.getLogger(__name__)
 
 # These options change execution or require frontend facilities not yet exposed by
 # the authority. Reject them, rather than mutate process-wide gateway settings.
@@ -20,8 +24,7 @@ _UNSUPPORTED = (
     "run_budget", "verbose", "compact",
 )
 _POLICY = ("model", "provider", "reasoning", "toolsets", "max_turns", "base_url", "ignore_rules", "api_key",
-           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id",
-           "no_fallback")
+           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id")
 # Where each refused option lives now; the refusal names it so the user is not left guessing.
 _RELOCATED = {
     "image": "`hermes --tui` or the Desktop app to attach the image",
@@ -41,7 +44,7 @@ _SAFE_MODE_EXAMPLE = 'hermes chat --safe-mode --provider openrouter --model anth
 # by riding THIS session's session.create; a resume keeps the frozen route.
 _ENV_LAUNCH_FLAGS = (("yolo", "HERMES_YOLO_MODE"), ("ignore_rules", "HERMES_IGNORE_RULES"),
                      ("safe_mode", "HERMES_SAFE_MODE"), ("ignore_user_config", "HERMES_IGNORE_USER_CONFIG"),
-                     ("accept_hooks", "HERMES_ACCEPT_HOOKS"), ("no_fallback", "HERMES_NO_FALLBACK"))
+                     ("accept_hooks", "HERMES_ACCEPT_HOOKS"))
 
 
 def env_launch_flags() -> dict:
@@ -59,6 +62,26 @@ def shell_client_env() -> dict:
     from hermes_cli.config import get_config_path
     from hermes_cli.config_effective import load_user_config_effective
     return collect_client_env(config=load_user_config_effective(get_config_path()))
+
+
+def program_resume_enabled(args) -> bool:
+    """Whether this launch reports OSC 7577 Program Resume: a pane token and ``display.program_resume``
+    not false. A bypass launch reads no profile, so its setting is the default."""
+    from hermes_cli.terminal_notify import osc7577_token
+
+    if osc7577_token() is None:
+        return False
+    if bypass_launch(args):
+        return True
+    try:
+        from hermes_cli.config import get_config_path
+        from hermes_cli.config_effective import load_user_config_effective
+
+        display = (load_user_config_effective(get_config_path()) or {}).get("display") or {}
+    except Exception:
+        logger.debug("program resume: config unreadable, using the default", exc_info=True)
+        display = {}
+    return display.get("program_resume", True) is not False
 
 
 def client_env_policy(parameters) -> dict:
@@ -170,7 +193,8 @@ async def run_gateway_chat(args, emitter=None):
     # Finite: answer one prompt and exit (-z, --oneshot, -Q, stream-json, or -q off a TTY).
     oneshot = bool(oneshot_prompt or getattr(args, "oneshot_exit", False) or quiet or
                    (query and not (sys.stdin.isatty() and sys.stdout.isatty())))
-    async with connect_gateway() as client:
+    # A finite run starting the gateway itself wakes no bot or cron ticker the user never asked for.
+    async with connect_gateway(sessions_only=oneshot, early=True) as client:
         description = await client.rpc("runtime.describe")
         title = continue_title(args)
         create_if_missing = bool(title and getattr(args, "create_if_missing", False))
@@ -211,10 +235,6 @@ async def run_gateway_chat(args, emitter=None):
                 policy["title"] = title
             policy.update(env_launch_flags())
             policy.update(client_env_policy(parameters))
-            if oneshot and source != "oneshot" and "oneshot" in parameters:
-                # The explicit --source replaced the ``oneshot`` label; the one-shot fact rides as its own
-                # flag. A gateway predating it gets nothing and keeps the session interactive.
-                policy["oneshot"] = True
             cwd = await asyncio.to_thread(_caller_cwd, args)
             if "cwd" in parameters:
                 policy["cwd"] = cwd
@@ -235,19 +255,22 @@ async def run_gateway_chat(args, emitter=None):
             await asyncio.to_thread(write_breadcrumb, snapshot["stored_session_id"])
         if emitter is not None:
             emitter.bind_session(snapshot["stored_session_id"])
+        from hermes_cli.program_resume import bypass_flags
         view = GatewayChatView(client, snapshot, quiet=quiet, emitter=emitter,
-                               usage_file=getattr(args, "usage_file", None))
+                               usage_file=getattr(args, "usage_file", None),
+                               resumed=bool(getattr(args, "resume", None) or title or latest),
+                               program_resume=program_resume_enabled(args), resume_flags=bypass_flags(args))
         view.launch_api_key = getattr(args, "api_key", None)  # /new keeps this launch's key
         view.unattended = isinstance(oneshot_prompt, str)
         view.resume_footer = oneshot and not quiet
         if (getattr(args, "resume", None) or title or latest) and not quiet:
-            from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+            from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
             for row in snapshot.get("messages", []):
                 # A micro-compaction merge (model_only) is not printed: its original prompts are.
                 metadata = row.get("display_metadata")
                 merged = isinstance(metadata, dict) and metadata.get(MODEL_ONLY_DISPLAY_METADATA_KEY)
                 if row.get("role") in {"user", "assistant"} and isinstance(row.get("content"), str) and not merged:
-                    print(f"{row['role']}: {row['content']}")
+                    print(terminal_text(f"{row['role']}: {row['content']}"))
         return await view.run(query, oneshot=oneshot)
 
 
@@ -301,43 +324,12 @@ def _requested_policy(args):
     return policy
 
 
-def _resume_requested(args):
-    """The typed creation flags a resume compares with the session's frozen launch (exported
-    HERMES_* values without a typed flag are not a request)."""
-    requested = _requested_policy(args)
-    if getattr(args, "in_dir", None):
-        requested["cwd"] = str(Path(args.in_dir).expanduser().resolve())
-    return requested
-
-
-def _resolved_launch_model(requested):
-    """The model id the owner freezes for this ``-m`` (a ``model_aliases:`` name resolves to its target)."""
-    from gateway.session_local_route import resolve_launch_route
-    from hermes_cli.config_effective import load_user_config_effective
-    from hermes_constants import get_hermes_home
-    flags = {key: requested[key] for key in ("model", "provider", "base_url", "api_key") if key in requested}
-    return resolve_launch_route(flags, load_user_config_effective(get_hermes_home() / "config.yaml"))["model"]
-
-
-def resume_check_request(args):
-    """``hermes --tui --resume``'s half of check_resume_policy: the launcher holds no snapshot, so
-    the Ink client compares these inputs with the one it attaches (HERMES_TUI_RESUME_CHECK).
-    None when nothing was typed. ``model_resolved`` is absent when the alias does not resolve:
-    the model then differs unless it equals the frozen one verbatim."""
-    requested = _resume_requested(args)
-    if not requested:
-        return None
-    check = {"requested": requested}
-    if "model" in requested:
-        with contextlib.suppress(Exception):  # an unresolvable alias refuses unless verbatim equal
-            check["model_resolved"] = _resolved_launch_model(requested)
-    return check
-
-
 def check_resume_policy(args, snapshot):
     """A resume may repeat the flags the session was created with (scripts re-run one command
     line); anything that would CHANGE the frozen route is refused, as before."""
-    requested = _resume_requested(args)
+    requested = _requested_policy(args)
+    if getattr(args, "in_dir", None):
+        requested["cwd"] = str(Path(args.in_dir).expanduser().resolve())
     if not requested:
         return
     info = snapshot.get("info") if isinstance(snapshot, dict) else None
@@ -348,7 +340,11 @@ def check_resume_policy(args, snapshot):
         requested["model"] = frozen.get("model")  # the alias the owner resolved at creation
     elif "model" in requested and requested["model"] != frozen.get("model") and "model_requested" not in frozen:
         # The owner froze the resolved id of a `-m <alias>`; the same alias again is the same route.
-        requested["model"] = _resolved_launch_model(requested)
+        from gateway.session_local_route import resolve_launch_route
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_constants import get_hermes_home
+        flags = {key: requested[key] for key in ("model", "provider", "base_url", "api_key") if key in requested}
+        requested["model"] = resolve_launch_route(flags, load_user_config_effective(get_hermes_home() / "config.yaml"))["model"]
     # api_key is never durable; a repeated key is not a policy change.
     differs = [key for key, value in requested.items() if key != "api_key" and frozen.get(key) != value]
     if differs:
@@ -357,14 +353,10 @@ def check_resume_policy(args, snapshot):
 
 def _register_terminal_process() -> None:
     """The chat client is still a terminal on this HERMES_HOME: record it in the process ledger
-    (purpose ``cli`` is never update-reapable) and warn once when another install shares the home."""
+    (purpose ``cli`` is never update-reapable)."""
     from hermes_cli.process_identity import register_self
-    from hermes_cli.shared_profile_warning import shared_profile_warning
 
     register_self("cli")
-    warning = shared_profile_warning()
-    if warning:
-        print(f"Warning: {warning}", file=sys.stderr)
 
 
 def launch_from_args(args) -> int:
@@ -422,8 +414,14 @@ def launch_from_args(args) -> int:
         return asyncio.run(run_gateway_chat(args, emitter=emitter))
     except (GatewayClientError, OSError, TimeoutError, WebSocketException) as exc:
         # WebSocket errors can embed credential URLs/remote bodies.
-        message = str(exc) if isinstance(exc, GatewayClientError) else "Gateway connection/read failed; no local fallback"
-        return failed(message, 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1)
+        from hermes_cli.cli_chat_error_copy import refusal_text
+        message = refusal_text(exc) if isinstance(exc, GatewayClientError) else "Gateway connection/read failed; no local fallback"
+        code = 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in str(exc) or "unsupported" in str(exc)) else 1
+        from storage_user_copy import disk_full_notice, out_of_space, says_disk_full  # failure path only
+        # A gateway that cannot start or store a session says neither why; one that went away mid-turn is not this.
+        if code == 1 and (out_of_space if isinstance(exc, GatewayUnavailableError) else says_disk_full)(exc):
+            message = disk_full_notice("Hermes could not start this chat.")
+        return failed(message, code)
     except KeyboardInterrupt:
         print("Detached; accepted work continues at the gateway.", file=sys.stderr)
         if emitter is not None:

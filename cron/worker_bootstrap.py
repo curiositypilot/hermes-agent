@@ -11,9 +11,10 @@ between the gateway's exit and the worker's next import (#122290 review), and it
 
 ``pm.environments.activate_dependencies`` is exactly that boot -- the same call
 ``hermes_bootstrap`` makes for every other entry point -- and it leases the generation it
-selects for the life of the process. ``worker_bootstrap()`` runs it at the top of
-``cron/__init__.py`` -- ``-m cron.scheduler`` executes the package before the module, and the
-package's first import (``cron.jobs`` -> ``hermes_yaml`` -> ``ruamel``) is already a
+selects for the life of the process (one built for another Python is skipped, unleased).
+``worker_bootstrap()`` runs it at the top of ``cron/__init__.py`` -- ``-m cron.scheduler``
+executes the package before the module, and the package's first import (``cron.jobs`` ->
+``hermes_yaml`` -> ``ruamel``) is already a
 dependency -- and does nothing unless ``_launch_external_cron_worker`` marked this child: the
 gateway already booted through ``hermes_bootstrap``, and every other importer of
 ``cron.scheduler`` is an interpreter that owns its own dependencies.
@@ -29,11 +30,9 @@ and may relaunch the process into a fresh one (``hermes_cli/venv_sync.py::relaun
 ``-I`` interpreter that ignores the pinned ``PYTHONPATH``), and re-executes it after restoring a
 tree a killed ``hermes update`` half-wrote. ``finish_worker_boot()`` runs it from
 the worker's ``__main__`` before the payload is read, so a relaunch replays the whole worker: the
-payload is still on disk. The relaunch imports ``hermes_bootstrap`` before ``runpy`` executes this
-package, so the new process has its dependencies whether or not the marker is set (an unmarked
-``-m cron.scheduler`` caller from a venv also lands on the bare store interpreter). The package-init
-call above must stay, because in the first process ``cron.jobs`` needs dependencies before
-``__main__`` can run.
+payload is still on disk and the marker still set, and the new process boots its dependencies
+again. ``hermes_bootstrap`` re-runs the (idempotent) dependency boot; the package-init call above
+must stay, because ``cron.jobs`` needs dependencies before ``__main__`` can run.
 """
 
 from __future__ import annotations
@@ -54,7 +53,8 @@ def worker_bootstrap() -> None:
         return
     from pm.environments import activate_dependencies
 
-    activate_dependencies(Path(__file__).resolve().parent.parent)
+    from hermes_cli._startup_fast import project_root_str
+    activate_dependencies(Path(project_root_str()))
 
 
 def finish_worker_boot() -> None:

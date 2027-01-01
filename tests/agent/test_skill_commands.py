@@ -399,45 +399,6 @@ class TestScanSkillCommands:
         assert len(foreground) == skill_count
         assert foreground["/skill-0"]["name"] == "skill-0"
 
-    def test_publication_and_lookup_share_one_lock(self, tmp_path):
-        """A reader must not land between the map and platform-tag writes.
-
-        They are two separate global assignments. A reader in between sees the
-        NEW map still carrying the OLD platform tag; if that stale tag matches
-        its own platform it accepts the map without rescanning and serves
-        another platform's disabled-skill view — the leak #14536 closed.
-        Holding the publish lock must therefore block a reader outright.
-        """
-        import threading
-
-        import agent.skill_commands as skill_commands_module
-        from agent.skill_commands import get_skill_commands
-
-        _make_skill(tmp_path, "shared")
-
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            scan_skill_commands()
-
-            done = threading.Event()
-
-            def _read():
-                with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-                    get_skill_commands()
-                done.set()
-
-            with skill_commands_module._publish_lock:
-                reader = threading.Thread(target=_read, daemon=True)
-                reader.start()
-                # The reader must be unable to complete its freshness lookup
-                # while publication is in progress.
-                assert not done.wait(timeout=0.5), (
-                    "get_skill_commands read the (map, platform) pair without "
-                    "the publish lock"
-                )
-
-            assert done.wait(timeout=10), "reader did not finish after release"
-            reader.join(timeout=10)
-
     def test_scan_never_publishes_a_partially_built_map(self, tmp_path):
         """A reader during a scan sees the previous map, never a half-built one."""
 
@@ -495,13 +456,6 @@ class TestResolveSkillCommandKey:
     sends the underscored form back, we need to find the hyphenated key.
     """
 
-    def test_hyphenated_form_matches_directly(self, tmp_path):
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "claude-code")
-            scan_skill_commands()
-            assert resolve_skill_command_key("claude-code") == "/claude-code"
-
-
     def test_unknown_command_returns_none(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
             _make_skill(tmp_path, "claude-code")
@@ -549,7 +503,7 @@ class TestBuildPreloadedSkillsPrompt:
 
 
 class TestDuplicateNamesAgreeAcrossSurfaces:
-    def test_every_surface_resolves_duplicates_like_skill_view(self, tmp_path, monkeypatch, caplog):
+    def test_every_surface_resolves_duplicates_like_skill_view(self, tmp_path, monkeypatch):
         """#64392: list, prompt index, slash commands, skill_view, -s preload and cron agree. A same-tier
         duplicate is advertised only by its exact path and every loader names those paths; a cross-tier
         duplicate (same relative path, local + external) loads the local copy everywhere."""
@@ -584,10 +538,6 @@ class TestDuplicateNamesAgreeAcrossSurfaces:
             assert "LOCAL XDUP" in json.loads(skill_view(ident))["content"]
         _, loaded, missing = build_preloaded_skills_prompt(["dup-demo", "xdup", "a/one"])
         assert (loaded, missing) == (["xdup", "dup-demo"], [ambiguous])
-        from hermes_cli.oneshot import _build_preloaded_skills_prompt
-        with caplog.at_level("WARNING"):  # partial preload: the skip warning keeps the Ambiguous wording
-            assert _build_preloaded_skills_prompt(["dup-demo", "xdup"])
-        assert f"Skipping {ambiguous}. Continuing with: xdup" in caplog.text and "Unknown" not in caplog.text
         parts = _load_cron_skill_parts({"id": "j"}, ["dup-demo", "xdup"])
         assert ambiguous in parts[0] and "LOCAL XDUP" in "\n".join(parts)
 
@@ -713,6 +663,27 @@ class TestSkillDirectoryHeader:
 
         assert msg is not None
         assert str(skill_dir) in msg
+
+    @pytest.mark.require_symlinks
+    def test_supporting_files_skip_a_support_dir_linked_out_of_the_skill(self, tmp_path):
+        """The activation message lists the skill's own support files, never the contents of a
+        place a support dir is linked to."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "notes.txt").write_text("outside")
+        skills = tmp_path / "skills"
+        skill_dir = _make_skill(skills, "linked-out")
+        (skill_dir / "scripts").symlink_to(outside, target_is_directory=True)
+        (skill_dir / "references").mkdir()
+        (skill_dir / "references" / "own.txt").write_text("own")
+
+        with patch("tools.skills_tool.SKILLS_DIR", skills):
+            scan_skill_commands()
+            msg = build_skill_invocation_message("/linked-out")
+
+        assert msg is not None
+        assert "- references/own.txt" in msg
+        assert "notes.txt" not in msg
 
 
 class TestTemplateVarSubstitution:
@@ -859,99 +830,3 @@ class TestStackedSkillCommands:
         assert loaded == ["skill-a"]
         assert missing == ["gone"]
         assert "gone" in msg
-
-
-
-class TestPreloadPayloadTrim:
-    """Preload/invocation copies drop the YAML frontmatter and list only supporting files the body
-    does not already name; the directory note and the parser anchors stay (t_a08b0435)."""
-
-    def test_preload_drops_frontmatter(self, tmp_path):
-        config_fm = (
-            "metadata:\n  hermes:\n    config:\n"
-            "      - key: trim.demo_path\n        description: Demo path\n        default: /tmp/demo\n"
-        )
-        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
-            _make_skill(tmp_path, "fm-skill", frontmatter_extra=config_fm,
-                        body="Step one.\n\n---\n\nStep two after a rule.")
-            scan_skill_commands()
-            msg = build_skill_invocation_message("/fm-skill", "go")
-
-        assert msg is not None
-        assert "description: Description for fm-skill." not in msg
-        assert "name: fm-skill" not in msg
-        body_start = msg.index("# fm-skill")
-        assert "---" not in msg[:body_start]
-        assert "Step one.\n\n---\n\nStep two after a rule." in msg  # body-internal rule kept
-        assert "[Skill config" in msg and "trim.demo_path = /tmp/demo" in msg
-
-    def test_strip_frontmatter_must_not_strip(self):
-        from agent.skill_utils import strip_frontmatter
-
-        assert strip_frontmatter("---\nname: x\n---\n\n# X\n\nbody") == "# X\n\nbody"
-        plain = "# X\n\nIntro\n\n---\n\nAfter the rule."
-        assert strip_frontmatter(plain) == plain
-        unclosed = "---\nname: x\n# never closed"
-        assert strip_frontmatter(unclosed) == unclosed
-
-    def test_preload_lists_only_unnamed_supporting_files(self, tmp_path):
-        from agent.skill_commands import (
-            _SKILL_DIR_NOTE, _SUPPORTING_FILES_LOAD_LINE, _SUPPORTING_FILES_NOTE, _build_skill_message,
-        )
-
-        skill_dir = tmp_path / "files-skill"
-        skill_dir.mkdir()
-        files = {"references": ["references/a.md"], "scripts": ["scripts/b.py"]}
-        one_named = _build_skill_message(
-            {"name": "files-skill", "content": "Read `references/a.md` first.", "linked_files": files},
-            skill_dir, "[note]")
-        assert _SUPPORTING_FILES_NOTE in one_named
-        listed = one_named.split(_SUPPORTING_FILES_NOTE, 1)[1]
-        assert "- scripts/b.py" in listed and "- references/a.md" not in listed
-        assert _SUPPORTING_FILES_LOAD_LINE in listed
-
-        both_named = _build_skill_message(
-            {"name": "files-skill", "content": "Read references/a.md, then run scripts/b.py.",
-             "linked_files": files},
-            skill_dir, "[note]")
-        assert _SUPPORTING_FILES_NOTE not in both_named
-        assert _SUPPORTING_FILES_LOAD_LINE not in both_named
-        for msg in (one_named, both_named):
-            assert f"[Skill directory: {skill_dir}]\n{_SKILL_DIR_NOTE}" in msg
-
-    @pytest.mark.parametrize("body", [
-        "see `references/api.md`", "(references/api.md)", "Read references/api.md.",
-        "references/api.md:12 has it",
-    ])
-    def test_names_path_matches(self, body):
-        from agent.skill_commands import _names_path
-
-        assert _names_path(body, "references/api.md")
-
-    @pytest.mark.parametrize("body", [
-        "references/api.md.bak", "references/api.mdx", "old-references/api.md",
-        "other/references/api.md", "references/api alone",
-    ])
-    def test_names_path_rejects(self, body):
-        from agent.skill_commands import _names_path
-
-        assert not _names_path(body, "references/api.md")
-
-    @pytest.mark.parametrize("content", ["No file named here.", "Load references/a.md when needed."])
-    def test_strip_and_describe_still_parse_trimmed_blocks(self, tmp_path, content):
-        """Zero listed files (body names the only one) and one listed file both still parse."""
-        from agent.skill_commands import (
-            _SUPPORTING_FILES_NOTE, _build_skill_message, auto_load_activation_note,
-            describe_skill_invocation, strip_auto_loaded_skill_blocks,
-        )
-
-        skill_dir = tmp_path / "trim-skill"
-        skill_dir.mkdir()
-        block = _build_skill_message(
-            {"name": "trim-skill", "content": f"---\nname: trim-skill\n---\n\n{content}",
-             "linked_files": {"references": ["references/a.md"]}},
-            skill_dir, auto_load_activation_note("trim-skill"))
-        assert (_SUPPORTING_FILES_NOTE in block) == ("references/a.md" not in content)
-        turn = f"{block}\n\nwhat is the status?"
-        assert strip_auto_loaded_skill_blocks(turn) == "what is the status?"
-        assert describe_skill_invocation(turn) == "what is the status?"

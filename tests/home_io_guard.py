@@ -43,47 +43,10 @@ _INTERPRETER_PREFIXES = tuple({
     # trips on its first traceback.
     Path(__file__).resolve().parent.parent,
 })
-# The default install checks the repo out INSIDE the home (install.sh:
-# INSTALL_DIR=$HERMES_HOME/hermes-agent), and kanban worktrees sit under it too.
-_CHECKOUT = Path(__file__).resolve().parent.parent
-# PurePath comparison folds case on Windows; ``os.path.normcase`` (identity on POSIX) reproduces
-# that for the check() fast path's string compares.
+# The same prefixes as plain strings for the check() fast path. PurePath comparison folds case on
+# Windows; ``os.path.normcase`` (identity on POSIX) reproduces that for string compares. Prefixes
+# resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
-
-
-def _linked_git_dir(checkout: Path) -> Path | None:
-    """The private git dir of a linked worktree (``<main>/.git/worktrees/<id>``), or None.
-
-    A linked worktree's ``.git`` is a file naming that dir; a main checkout's is a directory
-    (already inside the checkout) and an unpacked tarball has none.
-    """
-    try:
-        text = (checkout / ".git").read_text(encoding="utf-8-sig")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("gitdir:"):
-            return (checkout / line.removeprefix("gitdir:").strip()).resolve()
-    return None
-
-
-def checkout_exemptions(checkout: Path) -> tuple[tuple[str, ...], frozenset[str]]:
-    """What the running checkout itself may touch inside a guarded root: (prefixes, probe paths).
-
-    Prefixes: the checkout (test data, sources for tracebacks, its own .venv; without it every
-    run from a default install trips on its first traceback) and a linked worktree's git dir
-    (hermes_bootstrap probes the interrupted-update marker there on import). Probe paths are
-    read-only: ``<checkout>/../manifest.json`` is where every install asks whether a sealed
-    payload ships it (pm.environments._payload_manifest, pm.runtime._resident_runtime).
-    """
-    prefixes = {checkout}
-    git_dir = _linked_git_dir(checkout)
-    if git_dir is not None:
-        prefixes.add(git_dir)
-    probes = frozenset({_normcase(os.fspath(checkout.parent / "manifest.json"))})
-    return tuple(_normcase(os.fspath(p)) for p in prefixes), probes
-
-
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
 
@@ -102,14 +65,12 @@ def _contains(path: str, prefix: str) -> bool:
 
 
 class HomeIOGuard:
-    def __init__(self, roots, installed_apps=lambda: (), *, checkout: Path = _CHECKOUT):
+    def __init__(self, roots, installed_apps=lambda: ()):
         self.roots = roots
         # The machine's installed desktop app (``packaged_gui_app_paths()`` before any test ran):
         # deleting, replacing or writing into it is refused. Reads stay allowed: several update
         # paths only probe it.
         self.installed_apps = installed_apps
-        own_prefixes, self.probes = checkout_exemptions(checkout)
-        self.prefixes = _INTERPRETER_PREFIX_STRS + own_prefixes
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
 
@@ -137,12 +98,6 @@ class HomeIOGuard:
             # which is not I/O against the home.
             if metadata and (absolute == "/proc" or absolute.startswith("/proc" + os.sep)):
                 return
-            # The kernel names an unlinked file "<path> (deleted)" in /proc readlinks; psutil's
-            # exe()/open_files() stat that name to decide whether to strip the suffix. A process
-            # still running a replaced PM python/node under ~/.hermes/tools yields one on every
-            # process scan. Probing the name of an unlinked inode reads no Hermes state.
-            if metadata and absolute.endswith(" (deleted)"):
-                return
             resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
             # Resolving the root itself (get_default_hermes_root's relative_to
@@ -151,10 +106,8 @@ class HomeIOGuard:
                 return
             # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``, and command resolution
             # realpath()s the entry itself (is it a Hermes-managed bin dir?), which lstats each of
-            # its ancestors. A developer shell puts PM's tool store (~/.hermes/tools/...) on PATH
-            # and the PM environment of the main checkout puts ``<checkout>/.hermes/bin`` there,
-            # which a linked worktree's run inherits; probing either is command lookup, not
-            # reading Hermes state. CI has no such entries.
+            # its ancestors. A developer shell puts PM's tool store (~/.hermes/tools/...) on PATH;
+            # probing there is command lookup, not reading Hermes state. CI has no such entries.
             if metadata:
                 path = os.environ.get("PATH", "")
                 cwd = os.getcwd() if self._relative_path_entries(path) else None
@@ -163,9 +116,10 @@ class HomeIOGuard:
                     return
             # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
             # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
-            # realpath() walking up through its ancestors. Same for the running checkout.
-            if self._own_install(absolute, metadata=metadata, destructive=destructive):
-                return
+            # realpath() walking up through its ancestors.
+            for prefix in _INTERPRETER_PREFIX_STRS:
+                if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
+                    return
             # Check the lexical path first: resolving must not probe a protected
             # tree merely to decide that the original path was forbidden.
             for root in roots:
@@ -176,7 +130,7 @@ class HomeIOGuard:
             if metadata and resolved in roots:
                 return
             # A fixture symlink to the running interpreter resolves into its installation.
-            for prefix in self.prefixes:
+            for prefix in _INTERPRETER_PREFIX_STRS:
                 if _within(resolved, prefix):
                     return
             for root in roots:
@@ -184,13 +138,6 @@ class HomeIOGuard:
                     self.refuse(value)
         finally:
             self.checking.active = False
-
-    def _own_install(self, absolute, *, metadata, destructive):
-        """*absolute* is the interpreter's or the checkout's own file, or the read-only probe."""
-        if not destructive and absolute in self.probes:
-            return True
-        return any(_within(absolute, prefix) or (metadata and _contains(absolute, prefix))
-                   for prefix in self.prefixes)
 
     def _refuse_installed_app_change(self, value, absolute):
         """Fail on a change to an installed app (already normalized, literal and resolved);
@@ -242,6 +189,15 @@ class HomeIOGuard:
                 return original(*args, **kwargs)
 
             monkeypatch.setattr(module, name, guarded)
+            if module is os:
+                # shutil.copystat / copytree pick the stat/chmod/utime variant by identity (``fn in
+                # os.supports_follow_symlinks``); a wrapper absent from those sets degrades copystat to
+                # a no-op returning None and every ``copy2(follow_symlinks=False)`` dies on ``.st_mode``.
+                for attr in ("supports_dir_fd", "supports_effective_ids", "supports_fd",
+                             "supports_follow_symlinks"):
+                    capable = getattr(os, attr, None)
+                    if isinstance(capable, set) and original in capable:
+                        monkeypatch.setattr(os, attr, capable | {guarded})
 
         def open_writes(args, kwargs):
             mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")

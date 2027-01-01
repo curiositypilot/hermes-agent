@@ -9,7 +9,7 @@ all three, while an operator-driven stop still reaches it.
 import pytest
 from unittest.mock import MagicMock, patch
 
-from tools.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession, _CHECKPOINT_FIELDS
 
 
 def _make_session(sid="proc_test123", task_id="t1", persist=False) -> ProcessSession:
@@ -70,8 +70,9 @@ def test_agent_close_owned_loop_skips_persisted_sessions(registry, monkeypatch):
     must be skipped there too (#41225)."""
     from types import SimpleNamespace
 
+    from agent import client_lifecycle
     from agent.client_lifecycle import ClientLifecycleMixin
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     persisted = _make_session(sid="proc_persisted", task_id="turn-1", persist=True)
     volatile = _make_session(sid="proc_volatile", task_id="turn-1")
@@ -83,9 +84,8 @@ def test_agent_close_owned_loop_skips_persisted_sessions(registry, monkeypatch):
     monkeypatch.setattr(registry_module, "process_registry", registry)
     # _close_task_resources also runs cleanup_vm/cleanup_browser/release_computer_use;
     # stub them so the loop under test is the only thing that runs.
-    import run_agent as ra
-    monkeypatch.setattr(ra, "cleanup_vm", lambda *a, **k: None)
-    monkeypatch.setattr(ra, "cleanup_browser", lambda *a, **k: None)
+    monkeypatch.setattr(client_lifecycle, "cleanup_vm", lambda *a, **k: None)
+    monkeypatch.setattr(client_lifecycle, "cleanup_browser", lambda *a, **k: None)
     import tools.computer_use.tool as cu
     monkeypatch.setattr(cu, "release_computer_use_session", lambda *a, **k: None)
 
@@ -125,13 +125,13 @@ def test_spawn_local_stamps_persist_on_release(registry, monkeypatch, tmp_path):
     ProcessSession so every kill filter can see it (#41225)."""
     import os
 
-    from tools import terminal_tool_sudo
+    from terminal_backends import sudo as terminal_tool_sudo
 
     # Stay off the real hermes home: the spawn-path env sanitizer resolves the
     # real console-script install (_resolve_hermes_bin_dir), which the test
     # suite's HomeIOGuard forbids. None == "no managed install found".
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from tools.environments import local as local_env
+    from terminal_backends import local as local_env
     monkeypatch.setattr(local_env, "_resolve_hermes_bin_dir", lambda: None)
     monkeypatch.setattr(registry, "_track_started", lambda *a, **k: None)
     monkeypatch.setattr(terminal_tool_sudo, "_rewrite_compound_background", lambda c: c)
@@ -152,65 +152,3 @@ def test_checkpoint_carries_persist_on_release():
     """A crash-recovery checkpoint must carry the flag, or a persisted job
     resurrects as killable by the next session's release sweep (#41225)."""
     assert "persist_on_release" in _CHECKPOINT_FIELDS
-
-
-# The dispatcher reaps a finished Kanban run's scope, persisted jobs included
-# (intake t_1af94ae5): a persisted spawn inside a run scope must say so.
-
-def _spawn_result(monkeypatch, *, persist, in_scope, env_type="local"):
-    import json
-
-    import tools.terminal_tool as tt
-    import tools.terminal_tool_background as bg
-
-    class _Session:
-        id = "proc_bg"
-        pid = 4242
-
-    monkeypatch.setattr(bg, "_spawn", lambda *a, **k: _Session())
-    monkeypatch.setattr(bg, "_in_kanban_run_scope", lambda: in_scope)
-    monkeypatch.setattr(tt, "_resolve_command_cwd", lambda **k: "/tmp")
-    return json.loads(bg.spawn_background_process(
-        command="sleep 60", env=None, env_type=env_type, effective_task_id="t1", task_id="t1",
-        session_key="", workdir=None, cwd="/tmp", effective_pty=False, notify_on_complete=False,
-        watch_patterns=None, approval_note=None, pty_disabled_reason=None,
-        persist_on_release=persist))
-
-
-def test_persist_note_in_kanban_run_scope(monkeypatch):
-    result = _spawn_result(monkeypatch, persist=True, in_scope=True)
-    assert result["persist_on_release"] is True
-    assert "systemd-run" in result["persist_note"]
-
-
-@pytest.mark.parametrize("persist,in_scope,env_type", [
-    (True, False, "local"),   # persisted, but not a Kanban worker
-    (False, True, "local"),   # Kanban worker, nothing persisted
-    (True, True, "docker"),   # process lives in the container, not the run scope
-])
-def test_no_persist_note_outside_the_case(monkeypatch, persist, in_scope, env_type):
-    result = _spawn_result(monkeypatch, persist=persist, in_scope=in_scope, env_type=env_type)
-    assert "error" not in result or result["error"] is None
-    assert "persist_note" not in result
-
-
-@pytest.mark.parametrize("line,expected", [
-    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
-     "hermes-worker-kanban-t_8ca578ee-run-6604.scope\n", True),
-    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/probe-x.service\n", False),
-    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
-     "hermes-worker-kanban-t_8ca578ee-run-missing.scope\n", False),
-    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n", False),
-])
-def test_in_kanban_run_scope_matches_cgroup(tmp_path, line, expected):
-    from tools.terminal_tool_background import _in_kanban_run_scope
-
-    cgroup = tmp_path / "cgroup"
-    cgroup.write_text(line)
-    assert _in_kanban_run_scope(str(cgroup)) is expected
-
-
-def test_in_kanban_run_scope_missing_file_is_false(tmp_path):
-    from tools.terminal_tool_background import _in_kanban_run_scope
-
-    assert _in_kanban_run_scope(str(tmp_path / "absent")) is False

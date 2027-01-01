@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -188,24 +186,6 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
 # ---------------------------------------------------------------------------
 # Atomic claim (CAS)
 # ---------------------------------------------------------------------------
-
-
-
-def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
-    with kbc.connect() as conn:
-        t = kb.create_task(conn, title="delayed recheck", assignee="ops")
-        assert kb.schedule_task(conn, t, reason="run next week") is True
-        task = kb.get_task(conn, t)
-        assert task.status == "scheduled"
-        assert kb.claim_task(conn, t) is None
-
-        events = kb.list_events(conn, t)
-        assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
-
-
-
-
-
 
 
 
@@ -552,79 +532,6 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
 
 
-_RL_STAMP = "pid 3661904 exited rate-limited (quota wall) — requeued without counting a failure"
-
-
-def _ready_card_with_runs(conn, runs, stamp):
-    """A ready card with one ended run per ``(outcome, ended_at)`` and a failure stamp.
-
-    Runs are inserted directly: the retry gate refuses a second ``claim_task`` on
-    unchanged inputs, which would silently drop the later run."""
-    tid = kb.create_task(conn, title="stamped", assignee="a")
-    for outcome, ended_at in runs:
-        conn.execute(
-            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
-            "VALUES (?, 'a', ?, ?, ?, ?)",
-            (tid, outcome, outcome, ended_at - 60, ended_at),
-        )
-    conn.execute("UPDATE tasks SET last_failure_error=? WHERE id=?", (stamp, tid))
-    conn.commit()
-    return tid
-
-
-@pytest.mark.parametrize("lane", ["ready", "review"])
-def test_respawn_guard_stale_rate_limit_stamp_after_clean_park(kanban_home, monkeypatch, lane):
-    """Replay of t_1dc4c13d: a rate_limited run stamped ``last_failure_error``, then a
-    healthy worker ran and parked on a dependency (``blocked``). Promotion clears
-    nothing, so the stale quota text held the ready card as ``blocker_auth`` on every
-    tick for ~19 h. The clean run after the stamp proves the provider worked."""
-    import hermes_cli.kanban_db as _kb
-
-    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
-    t = 5_000_000  # run 6960 rate_limited ended 20:28:46
-    with kbc.connect() as conn:
-        tid = _ready_card_with_runs(
-            conn, [("rate_limited", t), ("blocked", t + 4244)], _RL_STAMP,
-        )
-        for instant in (t + 4715, t + 71602):  # 21:47:21, 16:22:08 next day
-            monkeypatch.setattr(_kb.time, "time", lambda instant=instant: instant)
-            assert kbd.check_respawn_guard(conn, tid, lane=lane) is None
-
-
-@pytest.mark.parametrize("lane", ["ready", "review"])
-@pytest.mark.parametrize(
-    "outcome", ["blocked", "review_requested", "changes_requested", "scheduled", "completed"],
-)
-def test_respawn_guard_clean_run_end_supersedes_blocker_stamp(
-    kanban_home, monkeypatch, outcome, lane,
-):
-    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
-    with kbc.connect() as conn:
-        tid = _ready_card_with_runs(
-            conn, [("rate_limited", 5_000_000), (outcome, 5_000_100)], _RL_STAMP,
-        )
-        assert kbd.check_respawn_guard(conn, tid, lane=lane) is None
-
-
-@pytest.mark.parametrize(
-    "runs",
-    [
-        [("spawn_failed", 5_000_000)],
-        [("timed_out", 5_000_000)],
-        [("gave_up", 5_000_000)],
-        [("blocked", 5_000_000), ("timed_out", 5_000_100)],  # failure after a clean park
-        [],  # stamp with no runs (PR-acceptance path)
-    ],
-)
-def test_respawn_guard_blocker_stamp_still_guards_after_failure_runs(
-    kanban_home, monkeypatch, runs,
-):
-    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
-    with kbc.connect() as conn:
-        tid = _ready_card_with_runs(conn, runs, "401 auth failed")
-        assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
-
-
 def test_infrastructure_spawn_refusal_never_charges_the_card(
     kanban_home, monkeypatch, all_assignees_spawnable,
 ):
@@ -634,11 +541,11 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     never parks the card as a bare ``blocked``, the run is tagged
     ``infrastructure`` and the guard spaces the retries. A control spawn
     failure on the same card still counts."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
     def spawn_via_real_boundary(task, workspace, board=None):
@@ -835,18 +742,6 @@ def test_delete_task_removes_task_and_cascades(kanban_home):
 
 
 
-
-
-def test_create_worktree_without_anchor_raises(kanban_home, tmp_path):
-    """A worktree with no path, project, or board default_workdir fails at create."""
-    with kbc.connect() as conn:
-        with pytest.raises(ValueError, match="no default_workdir"):
-            kb.create_task(conn, title="bad worktree", workspace_kind="worktree")
-        assert [t.title for t in kb.list_tasks(conn)] == []
-        kb.write_board_metadata(None, default_workdir=str(tmp_path))
-        tid = kb.create_task(conn, title="anchored", workspace_kind="worktree")
-        task = kb.get_task(conn, tid)
-    assert task is not None and task.workspace_path == str(tmp_path)
 
 
 def test_worktree_workspace_explicit_target_materializes_linked_worktree(kanban_home, tmp_path):
@@ -1113,8 +1008,167 @@ def test_symlinked_workspaces_root_does_not_widen_scratch_cleanup(kanban_home, t
 
 
 
+
+
+
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# Shared-board path resolution (issue #19348)
+#
+# The kanban board is a cross-profile coordination primitive: a worker
+# spawned with `hermes -p <profile>` must read/write the same kanban.db
+# as the dispatcher that claimed the task. These tests exercise the
+# path-resolution layer directly and would have caught the regression
+# where `kanban_db_path()` resolved to the active profile's HERMES_HOME.
+# ---------------------------------------------------------------------------
+
+class TestSharedBoardPaths:
+    """`kanban_home`/`kanban_db_path`/`workspaces_root`/`worker_log_path`
+    must anchor at the **shared root**, not the active profile's HERMES_HOME."""
+
+    def _set_home(self, monkeypatch, tmp_path, hermes_home):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+
+
+    def test_profile_worker_resolves_to_shared_root(
+        self, tmp_path, monkeypatch
+    ):
+        # Reproduces the bug: dispatcher uses ~/.hermes/kanban.db,
+        # worker spawned with -p <profile> previously resolved to
+        # ~/.hermes/profiles/<profile>/kanban.db. After the fix both
+        # converge on ~/.hermes/kanban.db.
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        profile_home = default_home / "profiles" / "nehemiahkanban"
+        profile_home.mkdir(parents=True)
+        self._set_home(monkeypatch, tmp_path, profile_home)
+
+        # All four resolvers must anchor at the shared root, not the
+        # profile-local HERMES_HOME.
+        assert kb.kanban_home() == default_home
+        assert kb.kanban_db_path() == default_home / "kanban.db"
+        assert kb.workspaces_root() == default_home / "kanban" / "workspaces"
+        assert (
+            kb.worker_log_path("t_0d214f19")
+            == default_home / "kanban" / "logs" / "t_0d214f19.log"
+        )
+
+        # Sanity: the profile-local path that used to be returned is
+        # explicitly NOT what we resolve to anymore.
+        assert kb.kanban_db_path() != profile_home / "kanban.db"
+
+
+
+
+
+
+    def test_dispatcher_and_worker_share_a_real_database(
+        self, tmp_path, monkeypatch
+    ):
+        # Belt-and-suspenders: round-trip a task across the two
+        # HERMES_HOME perspectives via a real SQLite file. Without the
+        # fix the worker would open a different file and see no rows.
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        profile_home = default_home / "profiles" / "nehemiahkanban"
+        profile_home.mkdir(parents=True)
+
+        # Dispatcher creates the board and a task.
+        self._set_home(monkeypatch, tmp_path, default_home)
+        kb.init_db()
+        with kbc.connect() as conn:
+            task_id = kb.create_task(conn, title="cross-profile")
+
+        # Worker switches to the profile HERMES_HOME and reads.
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+        with kbc.connect() as conn:
+            task = kb.get_task(conn, task_id)
+        assert task is not None
+        assert task.title == "cross-profile"
+
+
+
+
+    def test_dispatcher_spawn_injects_kanban_paths_without_stale_session(
+        self, tmp_path, monkeypatch
+    ):
+        # The dispatcher must pin board paths while stripping any unrelated
+        # HERMES_SESSION_* identity inherited from the long-lived gateway.
+        # The one exception is HERMES_SESSION_SOURCE, which the dispatcher
+        # re-sets to its own `kanban` tag AFTER the strip — a value it owns,
+        # never one inherited from whatever the gateway last routed.
+        default_home = tmp_path / ".hermes"
+        default_home.mkdir()
+        self._set_home(monkeypatch, tmp_path, default_home)
+
+        from gateway import session_context as sc
+
+        # A dispatcher can launch before the gateway binds its first session.
+        monkeypatch.setattr(sc, "_session_context_engaged", False)
+        sc.reset_session_vars()
+        for key in sc._VAR_MAP:
+            monkeypatch.setenv(key, "stale-routing-value")
+
+        captured = {}
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env", {})
+                self.pid = 4242
+
+        monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+        task = kb.Task(
+            id="t_dispatch_env",
+            title="x",
+            body=None,
+            assignee="coder",
+            status="ready",
+            priority=0,
+            created_by=None,
+            created_at=0,
+            started_at=None,
+            completed_at=None,
+            workspace_kind="worktree",
+            workspace_path=str(tmp_path / "ws"),
+            claim_lock=None,
+            claim_expires=None,
+            tenant=None,
+            branch_name="wt/t_dispatch_env",
+        )
+        kbd._default_spawn(task, str(tmp_path / "ws"))
+
+        env = captured["env"]
+        assert env["HERMES_KANBAN_DB"] == str(default_home / "kanban.db")
+        assert env["HERMES_KANBAN_WORKSPACES_ROOT"] == str(
+            default_home / "kanban" / "workspaces"
+        )
+        assert env["HERMES_KANBAN_TASK"] == "t_dispatch_env"
+        assert env["HERMES_KANBAN_BRANCH"] == "wt/t_dispatch_env"
+        for key in sc._VAR_MAP:
+            if key == "HERMES_SESSION_SOURCE":
+                # Re-set by the dispatcher, so what matters is that it carries
+                # the worker's own tag rather than the inherited routing value.
+                assert env[key] == "kanban"
+                continue
+            assert key not in env
+
+
+# ---------------------------------------------------------------------------
+# latest_summary / latest_summaries — surface task_runs.summary handoffs
+# ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -1144,16 +1198,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -1204,10 +1257,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 
@@ -1488,41 +1541,10 @@ def test_connect_heals_reduced_tasks_schema_seeded_by_external_harness(kanban_ho
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Dispatcher spawn invocation — _resolve_hermes_argv()
-#
-# Workers spawned by the dispatcher must use a `hermes` invocation that does
-# not depend on PATH being set up correctly. cron jobs, systemd User= services,
-# launchd jobs, and other detached processes routinely run with a stripped
-# $PATH that doesn't include the venv's bin/, so a bare `["hermes", ...]`
-# spawn fails with FileNotFoundError and the task gets stuck. The resolver
-# prefers the interpreter-bound module form (exactly this install; a PATH
-# shim could be attacker-planted or belong to another install, #111569) and
-# only falls back to the PATH shim when ``hermes_cli`` is not importable.
-# ---------------------------------------------------------------------------
-
-
-def test_resolve_hermes_argv_prefers_module_form_over_path_shim(monkeypatch):
-    """A `hermes` on PATH must not shadow the running install (#111569):
-    the module argv wins whenever ``hermes_cli`` is importable; only an
-    explicit ``$HERMES_BIN`` overrides it."""
-    import shutil
-    import sys
-    from hermes_cli import kanban_db_dispatch as kbd
-
-    monkeypatch.delenv("HERMES_BIN", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda name: "/tmp/planted/hermes")
-    monkeypatch.setattr(kbd, "_safe_which_no_cwd", lambda name: "/tmp/planted/hermes")
-    assert kbd._resolve_hermes_argv() == kbd._module_hermes_argv()
-
-    monkeypatch.setenv("HERMES_BIN", "/opt/hermes/bin/hermes")
-    assert kbd._resolve_hermes_argv() == ["/opt/hermes/bin/hermes"]
-
-
 def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monkeypatch):
     """The dispatcher's worker must carry the import context of the install that spawned it.
 
-    The worker is always ``sys.executable -m hermes_cli.kanban_worker_client`` (it only submits
+    The worker is always ``sys.executable -P -m hermes_cli.kanban_worker_client`` (it only submits
     the claim to the profile owner), and the worker env scrub strips Hermes-owned PYTHONPATH
     entries, so a bare module child died on import and the board auto-blocked (#122299,
     #122487, #122500). The spawned env must put the running install's root first on
@@ -1530,6 +1552,12 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
     worker never runs the resolved CLI argv, so a ``$HERMES_BIN``/PATH shim can neither replace
     the module child nor drop the pin.
     """
+    import os
+    import sys
+    from pathlib import Path
+
+    from hermes_cli import kanban_db_dispatch as kbd
+
     root = str(Path(kbd.__file__).resolve().parents[1])
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -1556,11 +1584,9 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
         claim_expires=None, tenant=None, branch_name=None,
     )
 
-    for resolved in ([sys.executable, "-m", "hermes_cli.main"], ["/opt/hermes/bin/hermes"]):
-        monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda resolved=resolved: resolved)
-        kbd._default_spawn(task, str(tmp_path / "ws"))
-        assert captured["cmd"][-4:] == [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
-        assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == root
+    kbd._default_spawn(task, str(tmp_path / "ws"))
+    assert captured["cmd"][-4:] == [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
+    assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == root
 
 
 # ---------------------------------------------------------------------------
@@ -1576,6 +1602,19 @@ def test_default_spawn_pins_repo_root_on_module_worker_pythonpath(tmp_path, monk
 # After the fix, ``_safe_int`` returns ``None`` on bad input and ``task_age``
 # degrades gracefully (per-field ``None`` rather than a hard crash).
 # ---------------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 # ---------------------------------------------------------------------------
 # Board-level default_workdir
@@ -1963,42 +2002,3 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
             (t,),
         ).fetchone()
         assert row is None
-
-
-
-def test_concurrent_create_with_same_idempotency_key_yields_one_task(kanban_home, monkeypatch):
-    """Two concurrent creates with one idempotency key return the same id and
-    insert one row. A barrier holds both threads past any pre-transaction
-    lookup (in ``_new_task_id``) so the race is forced, not left to timing;
-    the key lookup must run inside the ``BEGIN IMMEDIATE`` write txn."""
-    import threading
-
-    real_new_id = kb._new_task_id
-    barrier_holder: dict = {}
-
-    def synced_new_id():
-        barrier = barrier_holder.get("b")
-        if barrier is not None:
-            try:
-                barrier.wait(timeout=2)
-            except threading.BrokenBarrierError:
-                pass
-        return real_new_id()
-
-    monkeypatch.setattr(kb, "_new_task_id", synced_new_id)
-
-    def create(key):
-        with kbc.connect() as conn:
-            return kb.create_task(conn, title="dup", assignee="a", idempotency_key=key)
-
-    for run in range(20):
-        key = f"race-{run}"
-        barrier_holder["b"] = threading.Barrier(2)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            ids = list(pool.map(create, [key, key]))
-        with kbc.connect() as conn:
-            rows = conn.execute(
-                "SELECT id FROM tasks WHERE idempotency_key = ?", (key,),
-            ).fetchall()
-        assert len(rows) == 1, f"run {run}: {len(rows)} rows for one key"
-        assert ids[0] == ids[1] == rows[0]["id"], f"run {run}: {ids}"

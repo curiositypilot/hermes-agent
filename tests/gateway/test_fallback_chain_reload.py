@@ -11,7 +11,6 @@ full Feishu session path.
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 
 
@@ -48,51 +47,6 @@ def test_refresh_fallback_model_rereads_config(tmp_path, monkeypatch):
     assert runner._fallback_model == updated
 
 
-def test_apply_fallback_chain_skips_while_cooldown_holds_fallback():
-    """Do not clobber a live fallback activation during its cooldown window."""
-    from gateway.run import GatewayRunner
-
-    live = [{"provider": "deepseek", "model": "deepseek-v4-flash"}]
-    agent = SimpleNamespace(
-        _fallback_chain=live,
-        _fallback_model=live[0],
-        _fallback_index=1,
-        _fallback_activated=True,
-        _rate_limited_until=time.monotonic() + 30,
-    )
-    GatewayRunner._apply_fallback_chain_to_agent(
-        agent,
-        [{"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"}],
-    )
-
-    assert agent._fallback_chain == live
-    assert agent._fallback_index == 1
-    assert agent._fallback_activated is True
-
-
-def test_apply_fallback_chain_keeps_pinned_route_empty():
-    """A pinned Kanban route's empty chain survives the config re-apply (t_4b722398)."""
-    from gateway.run import GatewayRunner
-
-    agent = SimpleNamespace(
-        platform="cli",
-        _kanban_pinned_route=True,
-        _fallback_chain=[],
-        _fallback_model=None,
-        _fallback_index=0,
-        _fallback_activated=False,
-    )
-    GatewayRunner._apply_fallback_chain_to_agent(agent, [
-        {"provider": "anthropic", "model": "claude-sonnet-5-5"},
-        {"provider": "antigravity", "model": "claude-opus-4-6-thinking"},
-        {"provider": "antigravity", "model": "gemini-3.8-flash-tiered"},
-    ])
-
-    assert agent._fallback_chain == []
-    assert agent._fallback_model is None
-    assert agent._fallback_index == 0
-
-
 def test_load_fallback_model_static_unchanged_contract(tmp_path, monkeypatch):
     """_load_fallback_model remains a pure static reader used by refresh."""
     from gateway.run import GatewayRunner
@@ -112,77 +66,3 @@ def test_load_fallback_model_static_unchanged_contract(tmp_path, monkeypatch):
         {"provider": "deepseek", "model": "deepseek-v4-flash"},
         {"provider": "nous", "model": "Hermes-4"},
     ]
-
-
-def _channel_runner(tmp_path, monkeypatch, overrides, platform=None):
-    from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
-    from gateway.run import GatewayRunner
-
-    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
-    (tmp_path / "config.yaml").write_text(
-        "fallback_providers:\n"
-        "  - provider: openrouter\n"
-        "    model: global/fallback\n"
-    )
-    runner = object.__new__(GatewayRunner)
-    runner._fallback_model = None
-    runner.config = GatewayConfig(platforms={platform or Platform.WHATSAPP: PlatformConfig(
-        enabled=True,
-        channel_overrides={cid: ChannelOverride.from_dict(ov) for cid, ov in overrides.items()},
-    )})
-    return runner
-
-
-def _source(chat_id, platform=None, thread_id=None):
-    from gateway.config import Platform
-    from gateway.session import SessionSource
-    return SessionSource(platform=platform or Platform.WHATSAPP, chat_id=chat_id, user_id="u1", thread_id=thread_id)
-
-
-GLOBAL = [{"provider": "openrouter", "model": "global/fallback"}]
-TERRA = [{"provider": "openai-codex", "model": "gpt-6.1-terra"}]
-
-
-def test_channel_fallback_providers_replace_the_global_chain_for_that_chat_only(tmp_path, monkeypatch):
-    runner = _channel_runner(tmp_path, monkeypatch, {
-        "capped@g.us": {"model": "sonnet", "fallback_providers": [*TERRA, {"provider": "x"}]},
-        "plain@g.us": {"model": "sonnet"},
-        "off@g.us": {"fallback_providers": []},
-    })
-
-    # Normalised like the global key: the entry without a model is dropped.
-    assert runner._fallback_chain_for(_source("capped@g.us")) == TERRA
-    assert runner._fallback_chain_for(_source("plain@g.us")) == GLOBAL
-    assert runner._fallback_chain_for(_source("dm@s.whatsapp.net")) == GLOBAL
-    assert runner._fallback_chain_for(_source("off@g.us")) is None
-    # The profile-wide slot stays the global chain; a channel chain never leaks into other chats.
-    assert runner._fallback_model == GLOBAL
-
-
-def test_cached_agent_refresh_keeps_the_channel_chain(tmp_path, monkeypatch):
-    """The per-turn refresh of a reused agent must not swap a channel's chain for the global one."""
-    from gateway.run import GatewayRunner
-
-    runner = _channel_runner(tmp_path, monkeypatch, {"capped@g.us": {"fallback_providers": TERRA}})
-    agent = SimpleNamespace(_fallback_chain=list(TERRA), _fallback_model=TERRA[0], _fallback_index=0,
-                            _fallback_activated=False, _rate_limited_until=0)
-
-    GatewayRunner._apply_fallback_chain_to_agent(agent, runner._fallback_chain_for(_source("capped@g.us")))
-
-    assert agent._fallback_chain == TERRA
-    assert agent._fallback_model == TERRA[0]
-
-
-def test_telegram_topic_thread_key_disables_fallback(tmp_path, monkeypatch):
-    """A Telegram topic routed to a local model by its thread-id key gets no cloud fallback; a
-    sibling topic of the same group keeps the profile chain."""
-    from gateway.config import Platform
-
-    tg = Platform.TELEGRAM
-    runner = _channel_runner(tmp_path, monkeypatch, {
-        "1720": {"provider": "custom:local", "model": "local.gguf", "fallback_providers": []},
-        "4003": {"system_prompt": "visual analysis"},
-    }, platform=tg)
-
-    assert runner._fallback_chain_for(_source("-1003882011045", tg, thread_id="1720")) is None
-    assert runner._fallback_chain_for(_source("-1003882011045", tg, thread_id="4003")) == GLOBAL

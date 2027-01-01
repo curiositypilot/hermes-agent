@@ -1,35 +1,18 @@
-"""Matrix E2EE helpers for mautrix's OlmMachine: state-store shim and late-room-key wait."""
+"""Matrix E2EE helpers around mautrix's OlmMachine: its state-store shim, and re-sending missed room keys."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+from collections import defaultdict
 from contextlib import suppress
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Longest key delay seen live is 600 ms; mautrix's bridge code waits 3 s, then 22 s more.
-_LATE_ROOM_KEY_TIMEOUT_S = 10.0
-
-
-def _wait_for_late_room_keys(machine: Any, timeout: float = _LATE_ROOM_KEY_TIMEOUT_S) -> None:
-    """Make ``machine.decrypt_megolm_event`` wait up to *timeout* seconds for a missing room key.
-
-    mautrix stores to-device keys and decrypts room events in independent background tasks that
-    ``handle_sync`` does not return, and its DecryptionDispatcher drops an undecryptable event
-    without a retry. So a room's first message was lost whenever its key was stored later, even
-    from the same sync. The wait runs in that background task and does not block the sync loop.
-    """
-    decrypt = machine.decrypt_megolm_event
-
-    async def decrypt_when_key_arrives(evt: Any) -> Any:
-        session_id = getattr(evt.content, "session_id", None)
-        if session_id and not await machine.crypto_store.has_group_session(evt.room_id, session_id):
-            await machine.wait_for_session(evt.room_id, session_id, timeout=timeout)
-        # Also after a timeout: the original raises SessionNotFound, which mautrix logs.
-        return await decrypt(evt)
-
-    machine.decrypt_megolm_event = decrypt_when_key_arrives
+# Seconds between one-time-key claims for devices still missing a room's key.
+_RESHARE_INTERVAL = 60.0
 
 
 class _CryptoStateStore:
@@ -72,3 +55,108 @@ class _CryptoStateStore:
 
     async def find_shared_rooms(self, user_id: str) -> list:
         return list(self._joined_rooms)  # all joined rooms: correct for a single-user bot
+
+
+class MissedKeyShares:
+    """Re-send a room key to the devices its first share could not reach.
+
+    mautrix skips a device it cannot open an Olm session with (its one-time keys are used up), yet
+    records the Megolm session as shared, so that device can read nothing until the next rotation.
+    This remembers the skipped devices and retries them after later messages in the room.
+
+    Only devices picked by the original share are ever retried, with that session's own key.
+    mautrix drops the outbound session on any membership or device-list change, which ends the retry.
+    """
+
+    def __init__(self, olm: Any):
+        self._olm = olm
+        # room -> (session as first shared, {(user_id, device_id): identity}). The stored copy advances
+        # with each message; this one does not, so a late device can also read what it missed.
+        self._missed: dict[str, tuple[Any, dict]] = {}
+        self._next_claim: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+        self._find, olm._find_olm_sessions = olm._find_olm_sessions, self._find_and_track
+        self._share, olm.share_group_session = olm.share_group_session, self._share_and_report
+        self._encrypt, olm.encrypt_megolm_event = olm.encrypt_megolm_event, self._encrypt_and_retry
+
+    async def _find_and_track(self, session: Any, user_id: str, device_id: str, device: Any) -> Any:
+        """mautrix asks this per device, before and again after claiming one-time keys."""
+        from mautrix.crypto.encrypt_megolm import key_missing
+        result = await self._find(session, user_id, device_id, device)
+        if self._missed.get(session.room_id, (None,))[0] is not session:
+            self._missed[session.room_id] = (session, {})
+        devices = self._missed[session.room_id][1]
+        if result is key_missing:
+            devices[user_id, device_id] = device
+        else:
+            devices.pop((user_id, device_id), None)
+        return result
+
+    async def _share_and_report(self, room_id: str, users: list) -> None:
+        await self._share(room_id, users)
+        self._next_claim[room_id] = time.monotonic() + _RESHARE_INTERVAL
+        if devices := self._missed.get(room_id, (None, {}))[1]:
+            logger.warning(
+                "Matrix: the room key for %s did not reach %d device(s) with no one-time keys left: %s. They cannot "
+                "read new messages yet; retrying after later messages", room_id, len(devices), _names(devices))
+
+    async def _encrypt_and_retry(self, room_id: str, event_type: Any, content: Any) -> Any:
+        encrypted = await self._encrypt(room_id, event_type, content)
+        if self._missed.get(room_id, (None, {}))[1]:
+            from mautrix.util import background_task  # a slow homeserver must not delay the message
+            background_task.create(self._retry(room_id))
+        return encrypted
+
+    async def _retry(self, room_id: str) -> None:
+        """Only our own lock is held while the server answers: a first message in another room needs mautrix's."""
+        from mautrix.types import EventType
+        olm = self._olm
+        async with self._lock:
+            session, devices = self._missed[room_id]
+            if devices and time.monotonic() >= self._next_claim.get(room_id, 0):
+                self._next_claim[room_id] = time.monotonic() + _RESHARE_INTERVAL
+                wanted: dict = defaultdict(dict)
+                for (user_id, device_id), device in devices.items():
+                    wanted[user_id][device_id] = device
+                try:
+                    # Without mautrix's claim lock: an overlapping claim only gives a device a second, equally
+                    # valid Olm session.
+                    await olm._create_outbound_sessions_locked(wanted)
+                except Exception:  # raised when the only device asked for still has no key
+                    logger.debug("Matrix: no one-time keys yet for %s", room_id, exc_info=True)
+            async with olm._olm_lock:
+                current = await olm.crypto_store.get_outbound_group_session(room_id)
+                if current is None or current.id != session.id:
+                    devices.clear()
+                    return
+                members = await olm.client.state_store.get_members(room_id)
+                messages: dict = defaultdict(dict)
+                for key in list(devices):
+                    user_id, device_id = key
+                    device = await olm.crypto_store.get_device(user_id, device_id)  # re-read: trust may have changed
+                    if device is None or user_id not in members:
+                        del devices[key]
+                        continue
+                    result = await self._find(session, user_id, device_id, device)
+                    if isinstance(result, tuple):
+                        session.users_shared_with.discard(key)  # not until the server has taken it
+                        messages[user_id][device_id] = await olm._encrypt_olm_event(
+                            *result, EventType.ROOM_KEY, session.share_content)
+                    elif key in session.users_ignored:  # blocked or below the trust policy
+                        del devices[key]
+            if not messages:
+                return
+            try:
+                await olm.client.send_to_device(EventType.TO_DEVICE_ENCRYPTED, messages)
+            except Exception:
+                logger.warning("Matrix: room key retry for %s failed, will try again", room_id, exc_info=True)
+                return
+            reached = {(user_id, device_id) for user_id in messages for device_id in messages[user_id]}
+            session.users_shared_with |= reached
+            for key in reached:
+                devices.pop(key, None)
+            logger.info("Matrix: the room key for %s now reached %s", room_id, _names(reached))
+
+
+def _names(devices: Any) -> str:
+    return ", ".join(sorted(f"{user_id}/{device_id}" for user_id, device_id in devices))

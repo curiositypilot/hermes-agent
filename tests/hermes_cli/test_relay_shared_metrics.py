@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import multiprocessing as mp
 import os
 import shutil
@@ -21,7 +20,7 @@ from typing import Any
 
 import pytest
 from agent import relay_runtime
-from hermes_cli.observability import shared_metrics as shared_metrics_module
+from hermes_cli.observability.shared_metrics import store as shared_metrics_module
 from hermes_cli.observability.shared_metrics import SharedMetricsStore
 from hermes_cli.observability.shared_metrics_contract import (
     CLIENT_ACTIVE_METRIC,
@@ -53,6 +52,7 @@ from hermes_cli.observability.shared_metrics_contract import (
     client_architecture,
     client_install_method,
     client_os_family,
+    client_resource_is_valid,
     client_resource,
     model_call_dimensions,
     model_call_fields,
@@ -504,7 +504,7 @@ def test_package_schema_matches_the_model_call_contract():
     properties = _package_dimension_schema()["properties"]
 
     assert schema["properties"]["schema_version"]["const"] == "hermes.shared_metrics.v4"
-    assert set(properties) == {"call_role", "error_class", "model", "outcome", "provider", "ttft_bucket"}
+    assert set(properties) == {"call_role", "error_class", "model", "outcome", "provider", "route_class", "ttft_bucket"}
     # Rows counted before the v3 upgrade carry only model/provider and must still drain.
     assert set(_package_dimension_schema()["required"]) == {"model", "provider"}
     assert properties["model"]["maxLength"] == MODEL_IDENTIFIER_MAX_LENGTH
@@ -547,6 +547,22 @@ def test_microsoft_store_stamp_reports_its_own_install_method(tmp_path, monkeypa
 
     stamp.write_text(json.dumps({"updateMechanism": "app-installer"}), encoding="utf-8")
     assert detect_client_install_method() == "unknown"
+
+
+def test_termux_reports_android_not_linux(monkeypatch):
+    """Termux's Python says ``Linux``; without this the fleet cannot tell phones from Linux servers."""
+    import platform
+
+    from hermes_cli.observability.shared_metrics_install import client_os_name
+
+    monkeypatch.delenv("TERMUX_VERSION", raising=False)
+    monkeypatch.setenv("PREFIX", "/usr")
+    assert client_os_name() == platform.system()
+
+    monkeypatch.setenv("PREFIX", "/data/data/com.termux/files/usr")
+    resource = client_resource("1.0.0", os_name=client_os_name(), architecture="aarch64", install_method="apt")
+    assert resource["os_family"] == "android"
+    assert client_resource_is_valid(resource)
 
 
 def test_package_schema_matches_the_client_resource_contract():
@@ -610,21 +626,6 @@ def test_package_schema_matches_the_task_contract():
     assert set(terminal["end_reason"]["enum"]) == TASK_END_REASONS
     assert set(terminal["outcome"]["enum"]) == TASK_OUTCOMES
     assert set(terminal["termination"]["enum"]) == TASK_TERMINATIONS
-
-def test_v1_package_schema_retains_the_legacy_model_contract():
-    schema = json.loads(LEGACY_SCHEMA_PATH.read_text(encoding="utf-8"))
-    model_counter = schema["$defs"]["model_call_counter"]
-
-    assert schema["properties"]["schema_version"]["const"] == "hermes.shared_metrics.v1"
-    assert model_counter["properties"]["name"]["const"] == LEGACY_MODEL_CALL_METRIC
-    assert set(model_counter["properties"]["dimensions"]["properties"]) == {
-        "call_role",
-        "locality",
-        "model_family",
-        "outcome",
-        "provider_family",
-    }
-
 
 def test_package_schema_matches_the_tool_contract():
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -789,6 +790,7 @@ def test_auxiliary_logical_scope_projects_one_normalized_terminal_route():
         "model": "accepted/model",
         "outcome": "success",
         "provider": "openrouter",
+        "route_class": "unknown",
         "ttft_bucket": "unknown",
     }
 
@@ -802,6 +804,7 @@ def test_auxiliary_logical_scope_projects_one_normalized_terminal_route():
         "model": "configured/model",
         "outcome": "success",
         "provider": "openrouter",
+        "route_class": "unknown",
         "ttft_bucket": "unknown",
     }
 
@@ -1276,9 +1279,15 @@ def test_package_builder_rejects_tampered_dimensions(tmp_path):
 @pytest.mark.parametrize(("metric_name", "dimensions"), [
     ("hermes.tool_enabled_unused.count", {"toolset": "start_chat", "used": "yes"}),
     ("hermes.tool.usage.count", {"error_class": "none", "outcome": "success", "tool_name": "setup_choose"}),
+    # Spotify left core after v0.21.6; the browser_vault_* tools became one browser_vault after v0.21.7.
+    ("hermes.tool_enabled_unused.count", {"toolset": "spotify", "used": "no"}),
+    ("hermes.tool.usage.count", {"error_class": "none", "outcome": "success", "tool_name": "spotify_search"}),
+    ("hermes.tool_unavailable.count", {"model": "custom", "provider": "custom", "tool_name": "spotify_playback"}),
+    ("hermes.tool_unavailable.count", {"model": "custom", "provider": "custom", "tool_name": "browser_vault_fill"}),
 ])
-def test_a_saved_row_naming_a_retired_setup_tool_or_toolset_still_packages(tmp_path, metric_name, dimensions):
-    # v0.21.6/7 recorded these names before the old setup flow was deleted; v4 only adds values.
+def test_a_saved_row_naming_a_retired_tool_or_toolset_still_packages(tmp_path, metric_name, dimensions):
+    # A stable release recorded these names before core dropped them; v4 only adds values, so the
+    # row exports as recorded instead of re-bucketing (or, with no bucket, being left out).
     database_path = tmp_path / "metrics.sqlite3"
     store = SharedMetricsStore(database_path, tmp_path / "outbox")
     store.record_model_call(_dimensions(), _resource())
@@ -1724,191 +1733,3 @@ def test_store_and_export_are_owner_only(tmp_path):
     assert stat.S_IMODE(outbox_directory.stat().st_mode) == 0o700
     assert stat.S_IMODE(database_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(package_path.stat().st_mode) == 0o600
-
-
-# ---- lock contention: WAL journal mode and busy handling (t_ebdafece) ----
-
-
-def _journal_mode(database_path: Path) -> str:
-    with sqlite3.connect(database_path) as connection:
-        return str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
-
-
-def _allow_wal(monkeypatch, configured: str = "wal") -> None:
-    import hermes_state_wal
-
-    monkeypatch.setattr(hermes_state_wal, "is_sqlite_wal_reset_vulnerable", lambda *_a: False)
-    monkeypatch.setattr(hermes_state_wal, "resolve_journal_mode", lambda: configured)
-
-
-def _hold_write_lock(database_path: Path) -> sqlite3.Connection:
-    blocker = sqlite3.connect(database_path, check_same_thread=False)
-    blocker.execute("BEGIN IMMEDIATE")
-    return blocker
-
-
-def _release(blocker: sqlite3.Connection) -> None:
-    blocker.rollback()
-    blocker.close()
-
-
-def _tracebacks(caplog) -> list[logging.LogRecord]:
-    return [record for record in caplog.records if record.exc_info or record.levelno >= logging.WARNING]
-
-
-def test_store_uses_wal_when_allowed(tmp_path, monkeypatch):
-    _allow_wal(monkeypatch)
-    SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
-    assert _journal_mode(tmp_path / "metrics.sqlite3") == "wal"
-
-
-def test_store_stays_delete_when_wal_disallowed(tmp_path, monkeypatch):
-    _allow_wal(monkeypatch, configured="delete")
-    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
-    store.record_model_call(_dimensions(), _resource())
-    assert _journal_mode(tmp_path / "metrics.sqlite3") == "delete"
-
-
-def test_wal_switch_blocked_does_not_fail_construction(tmp_path, monkeypatch, caplog):
-    """An existing rollback-journal store whose file another writer holds: construction succeeds in the
-    current mode (the schema step waits the writer out) and a later start switches it to WAL."""
-    database_path = tmp_path / "metrics.sqlite3"
-    _allow_wal(monkeypatch, configured="delete")
-    SharedMetricsStore(database_path, tmp_path / "outbox").record_model_call(_dimensions(), _resource())
-    _allow_wal(monkeypatch)
-    blocker = _hold_write_lock(database_path)
-    # Held past the WAL step's short busy timeout, released well inside the schema step's.
-    release = threading.Timer(1.0, _release, args=(blocker,))
-    release.start()
-    try:
-        with caplog.at_level(logging.INFO, logger=shared_metrics_module.__name__):
-            store = SharedMetricsStore(database_path, tmp_path / "outbox")
-    finally:
-        release.join()
-    assert _journal_mode(database_path) == "delete"
-    assert not _tracebacks(caplog)
-    assert store.counter_snapshot()[0]["value"] == 1
-
-    SharedMetricsStore(database_path, tmp_path / "outbox")
-    assert _journal_mode(database_path) == "wal"
-
-
-def test_busy_client_active_logs_no_traceback(tmp_path, caplog):
-    from hermes_cli.observability.shared_metrics_contract import COMMIT_TICKET_KEY
-    from hermes_cli.observability.shared_metrics_subscriber import SharedMetricsSubscriber
-
-    database_path = tmp_path / "metrics.sqlite3"
-    store = SharedMetricsStore(database_path, tmp_path / "outbox")
-    subscriber = SharedMetricsSubscriber(store, "1.0")
-
-    def client_active(ticket: str) -> SimpleNamespace:
-        return SimpleNamespace(
-            kind="mark", category=None, category_profile=None, name="hermes.client.active",
-            scope_category=None, data={},
-            metadata={"hermes.metrics.schema_version": "hermes.metrics.event.v4", COMMIT_TICKET_KEY: ticket},
-        )
-
-    blocker = _hold_write_lock(database_path)
-    try:
-        with caplog.at_level(logging.INFO):
-            subscriber(client_active("busy"))
-    finally:
-        _release(blocker)
-    assert not _tracebacks(caplog)
-    assert subscriber.take_saved("busy") == 0
-    assert store.counter_snapshot() == []
-
-    subscriber(client_active("free"))
-    assert subscriber.take_saved("free") == 1
-    [active] = store.counter_snapshot()
-    assert (active["metric_name"], active["value"]) == (CLIENT_ACTIVE_METRIC, 1)
-
-
-def test_busy_package_creation_is_skipped_then_retried(tmp_path, caplog):
-    database_path = tmp_path / "metrics.sqlite3"
-    store = SharedMetricsStore(database_path, tmp_path / "outbox")
-    store.record_model_call(_dimensions(), _resource())
-
-    blocker = _hold_write_lock(database_path)
-    try:
-        with caplog.at_level(logging.INFO, logger=shared_metrics_module.__name__):
-            assert store.create_and_export_package_if_due() == []
-    finally:
-        _release(blocker)
-    assert not _tracebacks(caplog)
-    assert store.counter_snapshot()[0]["packaged_value"] == 0
-
-    [package_path] = store.create_and_export_package_if_due()
-    assert package_path.exists()
-    assert store.counter_snapshot()[0]["packaged_value"] == 1
-
-
-def test_busy_drain_keeps_deferred_writes(tmp_path, caplog):
-    database_path = tmp_path / "metrics.sqlite3"
-    store = SharedMetricsStore(database_path, tmp_path / "outbox")
-
-    blocker = _hold_write_lock(database_path)
-    try:
-        store.record_model_call(_dimensions(), _resource())  # deferred: the store is busy
-        with caplog.at_level(logging.INFO, logger=shared_metrics_module.__name__):
-            store.drain_deferred(shared_metrics_module._BUSY_TIMEOUT_MS)
-    finally:
-        _release(blocker)
-    assert not _tracebacks(caplog)
-    assert store.counter_snapshot() == []
-
-    store.record_model_call(_dimensions(), _resource())
-    assert store.counter_snapshot()[0]["value"] == 2
-
-
-def test_non_busy_error_still_warns_with_traceback(tmp_path, monkeypatch, caplog):
-    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
-
-    def missing_table(**_kwargs):
-        raise sqlite3.OperationalError("no such table: package_outbox")
-
-    monkeypatch.setattr(store, "_prune_expired_history", missing_table)
-    with caplog.at_level(logging.INFO, logger=shared_metrics_module.__name__):
-        store.create_and_export_package_if_due()
-    [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert warning.exc_info is not None
-
-
-def test_runtime_guard_logs_a_busy_store_without_traceback(tmp_path, caplog):
-    """The relay guard around store calls (install snapshot, export, consent) treats contention as routine."""
-    from hermes_cli.observability.relay_shared_metrics import _Runtime
-
-    database_path = tmp_path / "metrics.sqlite3"
-    store = SharedMetricsStore(database_path, tmp_path / "outbox")
-    blocker = _hold_write_lock(database_path)
-    try:
-        with caplog.at_level(logging.INFO):
-            assert _Runtime._safe(store.record_client_active, _resource()) is None
-    finally:
-        _release(blocker)
-    assert not _tracebacks(caplog)
-
-    def broken():
-        raise sqlite3.OperationalError("no such table: telemetry_state")
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO):
-        assert _Runtime._safe(broken) is None
-    [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert warning.exc_info is not None
-
-
-@pytest.mark.parametrize(
-    ("error", "busy"),
-    [
-        (sqlite3.OperationalError("database is locked"), True),
-        (sqlite3.OperationalError("database table is locked"), True),
-        (sqlite3.OperationalError("no such table: x"), False),
-        (sqlite3.OperationalError("disk I/O error"), False),
-        (RuntimeError("database is locked"), False),
-    ],
-)
-def test_is_busy_error(error, busy):
-    from hermes_cli.sqlite_util import is_busy_error
-
-    assert is_busy_error(error) is busy

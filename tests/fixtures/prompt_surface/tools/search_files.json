@@ -1,30 +1,30 @@
 {
-  "description": "Search file contents by regex, or find files by name glob. Use instead of grep/rg/find/ls in terminal; ripgrep-backed and faster.",
+  "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents.",
   "name": "search_files",
   "parameters": {
     "properties": {
       "context": {
         "default": 0,
-        "description": "Content search only: context lines before and after each match.",
+        "description": "Content search only: lines of context before and after each match.",
         "type": "integer"
       },
       "file_glob": {
-        "description": "Content search only: restrict to files matching a glob (e.g. '*.py').",
+        "description": "Content search only: filter files by pattern (e.g. '*.py').",
         "type": "string"
       },
       "limit": {
         "default": 50,
-        "description": "Max results.",
+        "description": "Maximum number of results.",
         "type": "integer"
       },
       "offset": {
         "default": 0,
-        "description": "Skip the first N results (pagination).",
+        "description": "Skip first N results for pagination.",
         "type": "integer"
       },
       "order": {
         "default": "discovery",
-        "description": "File search only. 'discovery' (default): fast bounded traversal order; 'modified': exact global newest-first, may scan the full tree.",
+        "description": "File search only: 'discovery' is fast bounded traversal order; 'modified' is exact global newest-first and may scan the full tree.",
         "enum": [
           "discovery",
           "modified"
@@ -33,7 +33,7 @@
       },
       "output_mode": {
         "default": "content",
-        "description": "Content search only. 'content': matching lines with line numbers; 'files_only': file paths; 'count': match counts per file.",
+        "description": "Content search only: 'content' shows matching lines with line numbers, 'files_only' lists file paths, 'count' shows match counts per file.",
         "enum": [
           "content",
           "files_only",
@@ -47,12 +47,12 @@
         "type": "string"
       },
       "pattern": {
-        "description": "Regex for content search; glob for file search (e.g. '*.py', '*config*').",
+        "description": "Regex for content search; glob (e.g. '*.py', '*config*') for file search.",
         "type": "string"
       },
       "target": {
         "default": "content",
-        "description": "'content': inside files; 'files': by file name.",
+        "description": "'content' searches inside files, 'files' finds files by name.",
         "enum": [
           "content",
           "files"

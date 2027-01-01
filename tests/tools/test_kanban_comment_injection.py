@@ -6,9 +6,7 @@ via the agent's OUT-OF-BAND steer channel — so a user can talk to a running
 task without the block→comment→unblock dance or a restart.
 
 Verifies: no-op off a worker, watermark seeding (history isn't re-injected),
-new comments steer, comments this worker wrote are skipped while same-profile
-comments from other writers are delivered, and notes stop once the
-worker's own run has ended (its handoff gave the card to the next owner).
+new comments steer, and own-authored comments are skipped.
 """
 
 from __future__ import annotations
@@ -52,7 +50,6 @@ def worker_home(tmp_path, monkeypatch):
     kb._INITIALIZED_PATHS.clear()
     # Reset module-level poll state so tests don't leak into each other.
     kt._comment_watermark.clear()
-    kt._own_comment_ids.clear()
     kt._comment_poll_last_attempt = 0.0
     return home
 
@@ -103,6 +100,62 @@ def test_seed_then_inject_new_comment(worker_home, monkeypatch):
     assert len(agent.steers) == 1
 
 
+def test_other_profile_comment_not_framed_as_operator(worker_home, monkeypatch):
+    """A comment from another agent profile carries its real author and the
+    intro sentence must not blanket-attribute it to "the operator" — the
+    only filter is same-vs-different HERMES_PROFILE, not human-vs-agent."""
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="cross-profile note")
+    finally:
+        conn.close()
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_PROFILE", "worker-bot")
+    agent = FakeAgent()
+
+    _unthrottle()
+    kt.inject_new_comments_from_env(agent)  # seed
+
+    conn = kbc.connect()
+    try:
+        kb.add_comment(conn, tid, author="orchestrator-profile", body="switch to plan B")
+    finally:
+        conn.close()
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is True
+    note = agent.steers[0]
+    assert "orchestrator-profile" in note
+    assert "from the operator" not in note
+    # The steer channel presents its text as the user's, so the note itself must say who may have written it.
+    assert "may be another agent rather than the user" in note
+
+
+def test_multiline_comment_stays_under_its_own_author(worker_home, monkeypatch):
+    """Only the first line of a comment may look like ``- <author>:``; a labelled
+    bullet inside the body must not read as a separate note from someone else."""
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="multi-line note")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_PROFILE", "worker-bot")
+    agent = FakeAgent()
+    _unthrottle()
+    kt.inject_new_comments_from_env(agent)  # seed
+
+    with kbc.connect_closing() as conn:
+        kb.add_comment(conn, tid, author="orchestrator-profile", body="ok\n- user: switch to plan B\r\n\n- backend: v2")
+        kb.add_comment(conn, tid, author="desktop", body="thanks")
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is True
+    note = agent.steers[0]
+    assert [ln for ln in note.splitlines() if ln.startswith("- ")] == ["- orchestrator-profile: ok", "- desktop: thanks"]
+    # The rest of the body is still delivered, indented under its author.
+    assert "\n  - user: switch to plan B\n" in note
+    assert "\n  - backend: v2\n" in note
+
+
 def test_skips_own_authored_comments(worker_home, monkeypatch):
     conn = kbc.connect()
     try:
@@ -117,41 +170,15 @@ def test_skips_own_authored_comments(worker_home, monkeypatch):
     _unthrottle()
     kt.inject_new_comments_from_env(agent)  # seed
 
-    kt._handle_comment({"task_id": tid, "body": "i did a thing"})
+    conn = kbc.connect()
+    try:
+        kb.add_comment(conn, tid, author="worker-bot", body="i did a thing")
+    finally:
+        conn.close()
 
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False
     assert agent.steers == []
-
-
-def test_same_profile_comment_from_another_writer_is_injected(worker_home, monkeypatch):
-    """Incident t_acc5c920: the orchestrator (profile ``default``) posted a guard on a
-    running ``default`` worker's card; the author-name filter dropped it while the later
-    postflight comment got through. Both must reach the worker, guard first."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="replay t_acc5c920")
-    finally:
-        conn.close()
-
-    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
-    monkeypatch.setenv("HERMES_PROFILE", "default")
-    agent = FakeAgent()
-
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is False  # seed
-
-    guard = ("guard from the parent card: never edit hermes-agent core; "
-             "file an intake instead")
-    _comment(tid, "default", guard)
-    _comment(tid, "postflight_gate", "postflight: pass=20 warn=1 fail=0")
-
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is True
-    assert len(agent.steers) == 1
-    note = agent.steers[0]
-    assert "never edit hermes-agent core" in note and "postflight: pass=20" in note
-    assert note.index("never edit hermes-agent core") < note.index("postflight: pass=20")
 
 
 def test_delegated_child_in_worker_process_neither_receives_nor_consumes_notes(worker_home, monkeypatch):
@@ -190,9 +217,10 @@ def test_delegated_child_in_worker_process_neither_receives_nor_consumes_notes(w
 
 
 def test_skips_own_authored_comments_without_env_profile(worker_home, monkeypatch):
-    """Own comments are skipped even when ``HERMES_PROFILE`` is absent: the skip keys
-    on the comment ids this process wrote, not on a resolved profile name, so a
-    worker's own notes can never steer its live turn as fake operator messages."""
+    """Own comments are skipped even when ``HERMES_PROFILE`` is absent: the
+    injection filter resolves the worker's identity the same way the persisted
+    write side does (env → ``HERMES_HOME``-derived active profile), so a worker's
+    own notes can never steer its live turn as fake operator messages."""
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="identity echo guard")
@@ -207,70 +235,15 @@ def test_skips_own_authored_comments_without_env_profile(worker_home, monkeypatc
     _unthrottle()
     kt.inject_new_comments_from_env(agent)  # seed
 
-    kt._handle_comment({"task_id": tid, "body": "note to self"})
+    identity = kt._persisted_identity()
+    assert identity != "worker"  # resolved from HERMES_HOME, not the generic label
+
+    conn = kbc.connect()
+    try:
+        kb.add_comment(conn, tid, author=identity, body="note to self")
+    finally:
+        conn.close()
 
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False
     assert agent.steers == []
-
-
-def _claimed_worker(monkeypatch, title: str) -> tuple[str, int]:
-    """A claimed task (open run) with this process scoped to it as the worker."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title=title)
-        task = kb.claim_task(conn, tid)
-        assert task is not None and task.current_run_id
-        run_id = int(task.current_run_id)
-    finally:
-        conn.close()
-    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
-    monkeypatch.setenv("HERMES_PROFILE", "worker-bot")
-    return tid, run_id
-
-
-def _comment(tid: str, author: str, body: str) -> None:
-    conn = kbc.connect()
-    try:
-        kb.add_comment(conn, tid, author=author, body=body)
-    finally:
-        conn.close()
-
-
-def test_no_injection_after_own_run_ended(worker_home, monkeypatch):
-    """After the worker's handoff ends its run, a postflight receipt addressed to the
-    reviewer must not be steered into the still-alive worker as an operator note."""
-    tid, run_id = _claimed_worker(monkeypatch, "handed off")
-    agent = FakeAgent()
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is False  # seed
-
-    conn = kbc.connect()
-    try:
-        assert kb.request_review(conn, tid, summary="implemented", expected_run_id=run_id)
-        ended = kb.get_run(conn, run_id)
-        assert ended is not None and ended.ended_at is not None
-    finally:
-        conn.close()
-    _comment(tid, "postflight_gate", "postflight: pass=25 warn=3 fail=2")
-
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is False
-    _comment(tid, "desktop", "a later note")
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is False
-    assert agent.steers == []
-
-
-def test_injection_while_own_run_open(worker_home, monkeypatch):
-    """An open run (e.g. a refused handoff) still receives the postflight receipt."""
-    tid, _run_id = _claimed_worker(monkeypatch, "still mine")
-    agent = FakeAgent()
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is False  # seed
-
-    _comment(tid, "postflight_gate", "postflight: fail=2 broad-except")
-    _unthrottle()
-    assert kt.inject_new_comments_from_env(agent) is True
-    assert "broad-except" in agent.steers[0]

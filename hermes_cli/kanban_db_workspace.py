@@ -14,27 +14,18 @@ import subprocess
 import time
 import unicodedata
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from typing import TYPE_CHECKING
 import contextlib
 
-from hermes_cli.worktree_ops import (
-    _cleanup_failed_worktree_add,
-    _worktreeexclude_entries,
-    ensure_worktrees_excluded,
-    release_lsp_clients,
-)
+from hermes_cli.kanban_constants import task_path_segment
+from hermes_cli.worktree_ops import release_lsp_clients, seed_first_commit
+from utils.git import run_git
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 
 _REMOVABLE_KINDS = ("scratch", "worktree")
-
-# Budget for one ``git worktree add``. A 92,000-file, 7.4 GB checkout took 54 s on a loaded box, so
-# the former 60 s killed real adds. Stays well under the 15 min claim TTL: a claim must not expire
-# while its own checkout still runs.
-_WORKTREE_ADD_TIMEOUT = 300
-_PARALLEL_CHECKOUT = ("-c", "checkout.workers=8", "-c", "checkout.thresholdForParallelism=100")
 
 
 def _path_key(path: Path | str | None) -> str:
@@ -63,46 +54,120 @@ _ACTIVE_CHILDREN_SQL = (
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
-def _run_in_own_group(
-    argv: list[str], *, timeout: float, input: Optional[str] = None, **popen_kwargs,
-) -> subprocess.CompletedProcess:
-    """Captured ``subprocess.run`` that kills the child's whole process group when it does not finish.
-
-    ``worktree add`` checks files out in child processes. ``subprocess.run`` kills only the parent
-    on a timeout, so they would keep writing into the tree being cleaned up.
-    """
-    from hermes_cli._subprocess_compat import kill_and_drain
-    if input is not None:
-        popen_kwargs["stdin"] = subprocess.PIPE
-    # detached-spawn: ok — awaited with a timeout that kills its group; an orphan only finishes one checkout
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **popen_kwargs)
-    try:
-        stdout, stderr = proc.communicate(input, timeout=timeout)
-    except BaseException:
-        kill_and_drain(proc, 30)
-        raise
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
-def _git(
-    repo_root: Path, *args: str, timeout: float, own_group: bool = False, stdin_text: Optional[str] = None,
-) -> subprocess.CompletedProcess:
-    """``git -C repo_root args``; never raises on a non-zero exit. ``own_group``: a timeout kills
-    git's children too (:func:`_run_in_own_group`).
+def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
+    """``git -C repo_root args``; never raises on a non-zero exit.
 
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
     """
-    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
-    argv = ["git", "-C", str(repo_root), *args]
-    env = noninteractive_repo_git_env(repo_root)
-    if env is None:
-        return subprocess.CompletedProcess(argv, 1, "", FILTER_DISCOVERY_FAILED)
-    spawn = {"text": True, "encoding": "utf-8", "errors": "replace", "env": env}
-    spawn |= {"stdin": subprocess.DEVNULL} if stdin_text is None else {"input": stdin_text}
-    if own_group:
-        return _run_in_own_group(argv, timeout=timeout, **spawn)
-    return subprocess.run(argv, capture_output=True, timeout=timeout, check=False, **spawn)
+    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, workspace_git
+    guarded = workspace_git(repo_root, worktree_add=args[:2] == ("worktree", "add"))
+    if guarded is None:
+        return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
+    return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
+
+
+_RUNNING_PATHS_SQL = (
+    "SELECT id, status, claim_lock, claim_expires, worker_pid, worker_started_at, workspace_path "
+    "FROM tasks WHERE id != ? AND status = 'running' AND workspace_path IS NOT NULL"
+)
+_ENDED_RUN_PATHS_SQL = (
+    "SELECT t.id, t.workspace_path, r.claim_lock, r.worker_pid, r.worker_started_at "
+    "FROM task_runs r JOIN tasks t ON t.id = r.task_id WHERE r.ended_at > ? "
+    "AND r.worker_pid IS NOT NULL AND r.worker_started_at IS NOT NULL AND t.workspace_path IS NOT NULL"
+)
+
+
+def _dir_key(raw: str) -> Optional[str]:
+    """Comparable identity of a stored directory; None when unusable (``~nobody/x``), which the claim
+    leaves to the spawn step: it fails that card alone instead of the whole tick."""
+    try:
+        return _path_key(Path(raw).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _worktree_runs_in(path: Path, task_id: str, branch: str) -> bool:
+    """Whether :func:`_resolve_worktree_workspace` would run a ``worktree`` card in its stored path
+    itself: its own checkout on a retry, a fresh ``worktree add`` there, or another branch's checkout
+    with no repo around it to fall back to. A repo root anchors ``<repo>/.worktrees/<id>``."""
+    if _is_linked_worktree_checkout(path):
+        root = _repo_root_for_worktree_target(path.parent)
+        return (root is None or _git_current_branch(path) == branch
+                or _dir_key(str(root / ".worktrees" / task_id)) == _dir_key(str(path)))
+    return _path_key(_git_toplevel(path)) != _path_key(path.resolve(strict=False))
+
+
+def _runs_in_stored_path(own: sqlite3.Row, task_id: str) -> bool:
+    return own["workspace_kind"] != "worktree" or _worktree_runs_in(
+        Path(own["workspace_path"]).expanduser(), task_id, (own["branch_name"] or "").strip() or f"wt/{task_id}")
+
+
+def workspace_holder(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Id of the task whose worker is in ``task_id``'s directory, else None.
+
+    A ``running`` row holds its directory until the board releases it: the crash sweep opens every
+    dispatch tick, so a dead sibling is back in ``ready`` before the next claim. Without a sweep the
+    hold still ends once the claim has expired and no live worker backs it. A run that ended (done,
+    review, blocked, reclaimed; this task's own included) holds it while its worker is still exiting,
+    for at most twice the reaper's grace, so a process nobody can kill never blocks it for good.
+    A path-less task gets a per-id directory and never collides; git is asked only on a path match."""
+    own = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
+    if own is None or not own["workspace_path"] or (key := _dir_key(own["workspace_path"])) is None:
+        return None
+    now = int(time.time())
+    for row in conn.execute(_RUNNING_PATHS_SQL, (task_id,)).fetchall():
+        if _dir_key(row["workspace_path"]) == key and (
+                (_kb._to_epoch(row["claim_expires"]) or 0) > now or _kb._claim_is_live(row)):
+            return row["id"] if _runs_in_stored_path(own, task_id) else None
+    for row in conn.execute(_ENDED_RUN_PATHS_SQL, (now - 2 * _kbd.TERMINAL_WORKER_REAP_GRACE_SECONDS,)).fetchall():
+        if (_dir_key(row["workspace_path"]) == key and row["worker_pid"] != os.getpid()
+                and str(row["claim_lock"] or "").startswith(_kb._host_prefix())
+                and _kbd._worker_alive(row["worker_pid"], row["worker_started_at"])):
+            return row["id"] if _runs_in_stored_path(own, task_id) else None
+    return None
+
+
+def stored_dir(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Comparable identity of the directory stored on the card, None without a usable one."""
+    own = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
+    return _dir_key(own["workspace_path"]) if own is not None and own["workspace_path"] else None
+
+
+def preview_busy(conn: sqlite3.Connection, task_id: str, taken: set[str]) -> bool:
+    """:func:`workspace_holder` for a dry run, which claims nothing: *taken* carries the directories
+    of the cards it already listed, and gains this one's when the card would start."""
+    if workspace_holder(conn, task_id) is not None:
+        return True
+    key = stored_dir(conn, task_id)
+    if key is None or not _runs_in_stored_path(conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone(), task_id):
+        return False
+    busy = key in taken
+    taken.add(key)
+    return busy
+
+
+def add_workspace_waits(conn: sqlite3.Connection, contexts: dict[str, dict]) -> dict[str, dict]:
+    """Give each ready card that waits for its directory a ``waiting_for`` id, so diagnostics do not call it stranded."""
+    for row in conn.execute("SELECT id FROM tasks WHERE status = 'ready' AND workspace_path IS NOT NULL").fetchall():
+        if row["id"] in contexts and (holder := workspace_holder(conn, row["id"])) is not None:
+            contexts[row["id"]]["waiting_for"] = holder
+    return contexts
+
+
+def refuse_busy_workspace_claim(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True (claim refused, card stays where it is) while another worker is in
+    ``task_id``'s directory; the next tick retries. One ``claim_rejected`` event per holder,
+    not one per tick. Caller holds the txn."""
+    holder = workspace_holder(conn, task_id)
+    if holder is None:
+        return False
+    payload = {"reason": "workspace_busy", "holder": holder}
+    last = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if last is None or last["kind"] != "claim_rejected" or last["payload"] != _kb._json_or_null(payload):
+        _kb._append_event(conn, task_id, "claim_rejected", payload)
+    return True
 
 
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -139,16 +204,24 @@ def _conn_uses_path(
         rows = conn.execute(_OTHER_LIVE_PATHS_SQL, (task_id,)).fetchall()
     else:
         rows = conn.execute(_ANY_LIVE_PATHS_SQL).fetchall()
+    # A board's default directory can be shared by hundreds of tasks. Keep the
+    # first few hundred successful resolutions for this scan only. SQL DISTINCT
+    # can spill unique paths to disk before we even check the first match.
+    checked: set[str] = set()
     for row in rows:
         other = row["workspace_path"]
-        if not other:
+        if not other or other in checked:
             continue
         try:
             other_key = _path_key(Path(other).expanduser().resolve(strict=False))
         except OSError:
             continue
-        if other_key == key:
+        # Recursive cleanup also removes a live task's directory below this one.
+        # Use path components so a sibling such as work-2 does not pin work.
+        if Path(other_key).is_relative_to(key):
             return True
+        if len(checked) < 256:
+            checked.add(other)
     return False
 
 
@@ -202,7 +275,8 @@ def _workspace_in_use_by_other(
 
     ``gc``, completion and deferred parent cleanup used to ``rmtree`` a shared
     ``workspace_path`` as soon as one of its tasks went terminal. Compare the
-    resolved path: a row may store ``~`` or a symlinked spelling.
+    resolved paths for equality or a live descendant: a row may store
+    ``~`` or a symlinked spelling.
 
     The connection covers one board. A ready task on a named board can point
     at the same directory. If that set of databases cannot be read, refuse
@@ -289,8 +363,8 @@ def _lexical_path(path: Path | str) -> Path:
     return Path(_path_key(os.path.abspath(path)))
 
 
-def _managed_scratch_match(p: Path) -> Optional[tuple[Path, Optional[str]]]:
-    """The resolved managed root that holds *p* and its board, or None when *p* is not managed scratch storage.
+def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
+    """Return whether *p* is managed scratch storage and the matching board.
 
     *p* must be strictly below a managed root both after resolving symlinks
     AND lexically (as spelled, without resolving). Resolved containment alone
@@ -307,7 +381,7 @@ def _managed_scratch_match(p: Path) -> Optional[tuple[Path, Optional[str]]]:
     try:
         p_abs = p.resolve(strict=False)
     except OSError:
-        return None
+        return False, None
     p_lex = _lexical_path(p)
     # (resolved root, lexical spellings of the root, board)
     roots: list[tuple[Path, tuple[Path, ...], Optional[str]]] = []
@@ -358,16 +432,10 @@ def _managed_scratch_match(p: Path) -> Optional[tuple[Path, Optional[str]]]:
             if p_abs.is_relative_to(root) and any(
                 p_lex != lex and p_lex.is_relative_to(lex) for lex in lexical_roots
             ):
-                return root, board
+                return True, board
         except ValueError:
             continue
-    return None
-
-
-def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
-    """Return whether *p* is managed scratch storage and the matching board."""
-    match = _managed_scratch_match(p)
-    return (True, match[1]) if match else (False, None)
+    return False, None
 
 
 def _scratch_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[Path]:
@@ -379,6 +447,62 @@ def _scratch_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[Path]
     if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
         return None
     return Path(row["workspace_path"]).expanduser()
+
+
+def _anchor_relative_artifacts(
+    conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], caller_cwd: Optional[str] = None,
+) -> Optional[dict]:
+    """``metadata`` with relative ``artifacts`` made absolute under the task's own workspace, whatever
+    directory the completing process runs in. An entry that leaves the workspace (``..``, a symlink)
+    stays as declared, so staging and the notifier refuse it; URLs are not paths.
+
+    ``caller_cwd`` is the folder the worker stands in, when the entry point knows it. Inside the
+    workspace, a file that exists only relative to it is the one meant. If the workspace root holds a
+    different file of that name, raise: cleanup deletes whichever one is not picked."""
+    if not isinstance(metadata, dict):
+        return metadata
+    declared = metadata.get("artifacts")
+    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not isinstance(declared, (list, tuple)) or not row or not row["workspace_path"]:
+        return metadata
+    workspace = Path(row["workspace_path"]).expanduser()
+    root = workspace.resolve()
+    stands_in = Path(caller_cwd).expanduser().resolve() if caller_cwd else root
+    bases = [workspace]
+    if stands_in != root and stands_in.is_relative_to(root):
+        bases.append(workspace / stands_in.relative_to(root))
+    anchored: dict[Any, Any] = {}  # resolved file -> entry: one file listed under two names is sent once
+    for item in declared:
+        key: Any = str(item)
+        if isinstance(item, str) and item.strip() and "://" not in item:
+            path = Path(item.strip()).expanduser()
+            inside = [p for p in (base / path for base in bases) if p.resolve().is_relative_to(root)]
+            files = {p.resolve(): p for p in inside if p.is_file()}
+            if len(files) > 1:
+                raise _kb.ArtifactPreservationError(
+                    f"{item!r} could be either of two files: {' or '.join(map(str, files.values()))}. "
+                    "List the full path of the one you mean")
+            if inside:
+                chosen = next(iter(files.values()), inside[0])
+                item, key = str(chosen), chosen.resolve()
+        anchored.setdefault(key, item)
+    return {**metadata, "artifacts": list(anchored.values())}
+
+
+def _artifact_event_fields(metadata: Any, deliver_files: bool = True) -> dict[str, Any]:
+    """Handoff event fields for the declared files; ``missing_artifacts`` names those that cannot be
+    delivered because no such file was found, so the notifier and ``kanban show`` can say so.
+    ``deliver_files=False`` (a chat member who may not name host files wrote the handoff) declares none
+    and marks the event, so the notifier attaches nothing its text names either."""
+    if not deliver_files:
+        return {"deliver_files": False}
+    declared = _kb._cleaned_artifact_paths(metadata)
+    missing = [
+        item for item in declared
+        if "://" not in item and not (Path(item).expanduser().is_absolute() and Path(item).expanduser().is_file())
+    ]
+    fields = {"artifacts": declared, "missing_artifacts": missing}
+    return {key: paths for key, paths in fields.items() if paths}
 
 
 def _is_managed_scratch_path(p: Path) -> bool:
@@ -395,59 +519,6 @@ def _is_managed_scratch_path(p: Path) -> bool:
     See #28818.
     """
     return _managed_scratch_path_info(p)[0]
-
-
-def _rmtree_below(root: Path, target: Path) -> None:
-    """Delete *target*, strictly below *root*, without following a link in any folder between them.
-
-    A worker can swap a folder in its workspace for a link at any moment, so a path that was checked and is
-    then deleted by name may lead elsewhere. Each folder is opened from the one above it instead. Raises
-    OSError when one of them is a link or gone; errors inside *target* are ignored.
-    """
-    *middle, name = target.relative_to(root).parts
-    if not shutil.rmtree.avoids_symlink_attacks:  # Windows: no dir_fd, so only a last look before the delete
-        if target.parent.resolve() != target.parent:
-            raise OSError(f"{target.parent} leads through a link")
-        shutil.rmtree(target, ignore_errors=True)
-        return
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
-    try:
-        for part in middle:
-            below = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = below
-        shutil.rmtree(name, ignore_errors=True, dir_fd=fd)
-    finally:
-        os.close(fd)
-
-
-def remove_managed_scratch(conn: sqlite3.Connection, task_id: str, path: Path | str) -> bool:
-    """Delete the scratch folder *path* of a finished card; True when it is gone.
-
-    Kept: a path outside the managed roots, a link, and a folder another live card uses. The path is
-    resolved once; the shared-use check and the delete both take that value.
-    """
-    spelled = Path(path)
-    if spelled.is_symlink() or not spelled.is_dir():
-        return False
-    match = _managed_scratch_match(spelled)
-    if match is None:
-        return False
-    root = match[0]
-    # The last part stays as spelled: rmtree refuses it when it is a link.
-    target = spelled.parent.resolve() / spelled.name
-    if spelled.name == ".." or target == root or not target.is_relative_to(root):
-        return False
-    if _defer_shared_workspace_cleanup(conn, task_id, target):
-        return False
-    release_lsp_clients(str(target))
-    try:
-        _rmtree_below(root, target)
-    except OSError as exc:
-        _kb._log.warning("Keeping scratch workspace %s of task %s: %s", target, task_id, exc)
-        return False
-    return not os.path.lexists(target)
 
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
@@ -493,7 +564,9 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # See #28818. Containment runs first so an unmanaged dir that is
             # never removed does not pay for (or log) the shared-use scan.
             if _is_managed_scratch_path(wp):
-                if remove_managed_scratch(conn, task_id, wp):
+                if not _defer_shared_workspace_cleanup(conn, task_id, path):
+                    release_lsp_clients(str(wp))
+                    shutil.rmtree(wp, ignore_errors=True)
                     _kb._log.debug("Removed scratch workspace: %s", wp)
             else:
                 _kb._log.warning(
@@ -522,7 +595,7 @@ def _cleanup_worktree_workspace(
     it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
     branches are kept. Best-effort."""
     try:
-        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
+        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty, removal_blocked
     except Exception:
         return  # CLI safety predicates unavailable — preserve
     try:
@@ -540,6 +613,12 @@ def _cleanup_worktree_workspace(
                 "Preserving worktree for task %s: dirty or unpushed work at %s",
                 task_id, wp,
             )
+            return
+        # Git's dirty guard ignores ignored paths: a stopped subagent's nested worktree under
+        # ``.worktrees/`` (or any embedded repository) would be deleted with this tree.
+        blocked = removal_blocked(str(wp))
+        if blocked:
+            _kb._log.info("Preserving worktree for task %s at %s: %s", task_id, wp, blocked[1])
             return
         # Windows cannot delete a directory while this process has its current
         # directory inside it. Completed workers normally run from their own
@@ -613,65 +692,17 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
                     continue
                 _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"])
                 continue
-            if remove_managed_scratch(conn, parent_id, ws_path):
-                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, ws_path)
+            wp = Path(ws_path)
+            if not wp.is_dir():
+                continue
+            if _is_managed_scratch_path(wp):
+                if _defer_shared_workspace_cleanup(conn, parent_id, ws_path):
+                    continue
+                release_lsp_clients(str(wp))
+                shutil.rmtree(wp, ignore_errors=True)
+                _kb._log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:
         pass  # best-effort
-
-
-def _is_cards_own_scratch_folder(resolved: Path, task_id: str) -> bool:
-    """True iff *resolved* is exactly ``<workspaces root>/<task_id>``.
-
-    Compared as plain paths: *resolved* must not be resolved again, or a worker that swaps a folder for a
-    link between two lookups gets a path checked that is not the one deleted.
-    """
-    root = resolved.parent
-    kanban = _kb.kanban_home().resolve() / "kanban"
-    roots = [kanban / "workspaces"]
-    if root.parent.parent == kanban / "boards":
-        roots.append(root.parent / "workspaces")
-    override = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
-    if override:
-        configured = Path(override).expanduser()
-        roots.append(configured.parent.resolve() / configured.name)
-    return resolved.name == task_id and root in roots
-
-
-def _remove_finished_scratch(conn: sqlite3.Connection, task_id: str) -> None:
-    row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
-    if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
-        return
-    if not _is_terminal_task(conn, task_id) or _has_active_children(conn, task_id):
-        return
-    # A worker can edit card rows and swap folders for links while this runs: resolve once, delete that value,
-    # and only the card's own folder. A finished card that used another folder leaves it to `hermes kanban gc`.
-    wp = Path(row["workspace_path"]).expanduser().resolve()
-    if not _is_cards_own_scratch_folder(wp, task_id):
-        return
-    if not wp.is_dir() or not _is_managed_scratch_path(wp) or _workspace_in_use_by_other(conn, task_id, wp):
-        return
-    release_lsp_clients(str(wp))
-    _rmtree_below(wp.parent, wp)
-    _kb._log.debug("Removed scratch workspace of %s after its run: %s", task_id, wp)
-
-
-def cleanup_scratch_after_run(conn: sqlite3.Connection, task_id: str) -> None:
-    """Host side, once a run's worker is gone: remove the finished scratch folders of the card and its parents.
-
-    A sandboxed worker's own :func:`_cleanup_workspace` cannot do it: other cards' folders are read-only
-    there, and its own is a mount point that can only be emptied. Scratch only: worktree cleanup runs git
-    in a folder the worker could write, which the host must not do for a sandboxed card. Never raises.
-    """
-    try:
-        parents = [r[0] for r in conn.execute("SELECT parent_id FROM task_links WHERE child_id = ?", (task_id,))]
-    except sqlite3.Error as exc:
-        _kb._log.warning("Cannot read the parents of task %s for scratch cleanup: %s", task_id, exc)
-        parents = []
-    for card in (task_id, *parents):
-        try:
-            _remove_finished_scratch(conn, card)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # Value/Runtime: a row that is no path
-            _kb._log.warning("Scratch cleanup of task %s after a run of %s failed: %s", card, task_id, exc)
 
 
 def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
@@ -805,19 +836,6 @@ def _is_linked_worktree_checkout(path: Path) -> bool:
     )
 
 
-def _is_half_made_worktree(path: Path) -> bool:
-    """True when *path* is a linked worktree whose ``git worktree add`` never finished.
-
-    Git locks the admin entry first and writes the index last, so "locked, no index" is a killed
-    checkout: ``git status`` there shows every file as a staged deletion. The lock text is not
-    matched (git may translate it), and a tree with an index may hold work, so it never counts.
-    """
-    if not (path / ".git").is_file():
-        return False  # git would answer for the enclosing repo, not for *path*
-    admin = _git_abs_path(path, "--git-dir")
-    return admin is not None and (admin / "locked").exists() and not (admin / "index").exists()
-
-
 def _nearest_existing_path(path: Path) -> Path:
     current = path
     while not current.exists() and current != current.parent:
@@ -826,6 +844,16 @@ def _nearest_existing_path(path: Path) -> Path:
 
 
 def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
+    """The repo owning a worktree under *path*: the nearest ancestor, as written, that is a
+    repo root. Read lexically so a symlinked ``.worktrees`` (worktrees kept on another volume)
+    never moves the anchor to wherever the link points; the resolved walk is kept for a path
+    that reaches its repo only through a link (``~/wt -> <repo>/.worktrees``)."""
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() or not (candidate / ".git").exists():
+            continue
+        root = _git_toplevel(candidate)
+        if root is not None and _path_key(root) == _path_key(candidate.resolve(strict=False)):
+            return root
     current = _nearest_existing_path(path).resolve(strict=False)
     while True:
         repo_root = _git_toplevel(current)
@@ -836,190 +864,42 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
-def main_repo_root(path: Optional[str]) -> Optional[str]:
-    """Main checkout of the git repo holding *path*, or ``None`` if not a git checkout.
-
-    A linked worktree resolves to its main repo (the parent of the shared
-    ``.git``), so a worktree anchor never points at another task's checkout.
-    *path* may not exist yet (an unmaterialized ``<repo>/.worktrees/<id>``):
-    the nearest existing ancestor answers. A relative *path* answers ``None``:
-    git would resolve it against the process CWD, not the card's repo.
-    """
-    if not path or not str(path).strip():
-        return None
-    candidate = Path(str(path).strip()).expanduser()
-    if not candidate.is_absolute():
-        return None
-    start = _nearest_existing_path(candidate)
-    common = _git_common_dir(start)
-    if common is None:
-        return None
-    if common.name == ".git":
-        return str(common.parent)
-    # Submodule or bare-backed checkout: only a main checkout's toplevel is safe.
-    if _is_linked_worktree_checkout(start):
-        return None
-    toplevel = _git_toplevel(start)
-    return str(toplevel) if toplevel is not None else None
-
-
-def _has_entries(path: Path) -> bool:
-    """False for a missing path or an empty directory."""
-    return path.exists() and not (path.is_dir() and next(path.iterdir(), None) is None)
-
-
-def _fill_sparse_worktree(
-    repo_root: Path, target: Path, branch_name: str, excluded: list[str], deadline: float,
-) -> None:
-    """Check out everything but *excluded* in the empty, locked worktree *target*, then unlock it.
-
-    ``read-tree`` writes the index last, so until then a killed build is "locked, no index" and
-    :func:`_is_half_made_worktree` sees it. A failure removes the tree and raises: falling back to
-    a full checkout would hide it.
-    """
-    patterns = "".join(["/*\n", *(f"!/{entry}/\n" for entry in excluded)])
-    try:
-        for args, stdin_text in (
-            (("sparse-checkout", "set", "--no-cone", "--stdin"), patterns),
-            ((*_PARALLEL_CHECKOUT, "read-tree", "-m", "-u", "HEAD"), None),
-            (("worktree", "unlock", str(target)), None),
-        ):
-            # The unlock only removes a file: a checkout that just made the deadline is not thrown away.
-            timeout = 30 if "unlock" in args else max(deadline - time.monotonic(), 0)
-            result = _git(target, *args, timeout=timeout, own_group=True, stdin_text=stdin_text)
-            if result.returncode != 0:
-                stderr = (result.stderr or result.stdout or "").strip()
-                raise RuntimeError(
-                    f"sparse git worktree build failed for {target} on branch {branch_name} "
-                    f"(git {' '.join(args)}): {stderr}"
-                )
-    except Exception:
-        _cleanup_failed_worktree_add(str(repo_root), target, None)
-        raise
-
-
-def sparse_excluded_dirs(tree: Path) -> list[str]:
-    """Directories the sparse worktree *tree* leaves out (``[]`` for a full or missing tree).
-
-    Read from the tree's own patterns, not ``.worktreeexclude``: that file may have changed since,
-    and ``git sparse-checkout add /<dir>/`` brings a directory back by appending ``/<dir>/``.
-    """
-    if not (tree / ".git").is_file():
-        return []  # git would answer for the enclosing repo, not for *tree*
-    if _kb._git_out(tree, "config", "--type=bool", "core.sparseCheckout") != "true":
-        return []
-    admin = _git_abs_path(tree, "--git-dir")
-    if admin is None:
-        return []
-    excluded: dict[str, None] = {}
-    for line in (admin / "info" / "sparse-checkout").read_text(encoding="utf-8-sig").splitlines():
-        directory = line.removeprefix("!").strip("/")
-        if line.startswith("!/") and line.endswith("/") and "*" not in line:
-            excluded[directory] = None
-        elif line.startswith("/"):
-            excluded.pop(directory, None)
-    return list(excluded)
-
-
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
-    """Materialize ``target`` as a linked git worktree under ``repo_root``.
-
-    A finished worktree is reused as it is; a half-made one is rebuilt. A failed add is cleaned up
-    before the error is raised, so the retry starts clean. The branch always stays: it may hold an
-    earlier run's commits, and the retry checks it out again.
-
-    A new branch leaves out the directories in ``<repo_root>/.worktreeexclude``. An existing branch
-    gets the full checkout: it may hold commits in one of them.
-    """
+    """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
-    managed = _path_key(target.parent.resolve(strict=False)) == _path_key((repo_root / ".worktrees").resolve(strict=False))
-    # Git answers for the enclosing repo in a plain directory, so one under ``.worktrees`` (say, the
-    # rest of a cleanup that could not finish) would pass as a checkout and put the worker on main's.
-    leftover = managed and not (target / ".git").exists()
-    if (
-        not leftover and target.exists()
-        and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common)
-    ):
-        if not _is_half_made_worktree(target):
-            return
-        _kb._log.warning("Rebuilding half-made worktree %s (its checkout never finished)", target)
-        _cleanup_failed_worktree_add(str(repo_root), target, None)
+    if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
+        return
+    # A parent redirected into another checkout (``.worktrees`` linked into a second repo) would
+    # plant this worktree inside that repo; a link to storage outside any repo is fine (#67609).
+    owner = _git_toplevel(_nearest_existing_path(target.parent))
+    if owner is not None and _path_key(owner) != _path_key(repo_root):
+        raise ValueError(
+            f"worktree target {target} lands in a different git repo ({owner}) than {repo_root}: "
+            "its parent is redirected there (a symlinked .worktrees?). Point it at a folder "
+            "outside any git repo, or inside this one."
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
-    if managed:
-        ensure_worktrees_excluded(repo_root)
-    excluded: list[str] = []
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
-        excluded = _worktreeexclude_entries(repo_root)
-        args = ["worktree", "add", *(["--no-checkout", "--lock"] if excluded else []),
-                "-b", branch_name, str(target), "HEAD"]
-    # Whatever is in ``target`` before the add belongs to someone else and must survive its failure.
-    was_free = not _has_entries(target)
-    deadline = time.monotonic() + _WORKTREE_ADD_TIMEOUT
-    try:
-        result = _git(repo_root, *_PARALLEL_CHECKOUT, *args, timeout=_WORKTREE_ADD_TIMEOUT, own_group=True)
-    except subprocess.TimeoutExpired:
-        if was_free:
-            _cleanup_failed_worktree_add(str(repo_root), target, None)
-        raise
+        if seed_first_commit(repo_root):
+            _kb._log.warning("%s had no commits: added an empty first one; its files are not committed, so the "
+                             "worktree starts without them", repo_root)
+        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
+    result = _git(repo_root, *args, timeout=60)
     if result.returncode != 0:
-        # Nothing in ``target``: git refused before creating anything. Cleaning up then would unlock
-        # and prune an existing entry, e.g. a worktree locked because its disk is not mounted.
-        if was_free and _has_entries(target):
-            _cleanup_failed_worktree_add(str(repo_root), target, None)
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
-    if excluded:
-        _fill_sparse_worktree(repo_root, target, branch_name, excluded, deadline)
 
 
 def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
     """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree."""
-    target = repo_root / ".worktrees" / task_id
+    target = repo_root / ".worktrees" / task_path_segment(task_id)
     _ensure_git_worktree(repo_root, target, branch_name)
     return target, branch_name
-
-
-def _resolve_created_workspace_path(
-    board: Optional[str],
-    workspace_kind: str,
-    workspace_path: Optional[str],
-    project_repo: Optional[str],
-) -> Optional[str]:
-    """Path to persist, or raise if a worktree has nothing to anchor on.
-
-    Dir and worktree tasks with no path and no project repo inherit the board
-    ``default_workdir``. Scratch must not: cleanup would then target the user's
-    tree. A blank path counts as missing.
-
-    A worktree that still has no path, no project repo, and no board default
-    cannot be materialized at dispatch. ``create_task`` rejects it here so the
-    dispatcher does not burn spawn retries into ``gave_up``. The spawn-time
-    ``ValueError`` in ``_resolve_worktree_workspace`` stays for rows already
-    stored or written by a direct DB edit.
-    """
-    path = str(workspace_path).strip() if workspace_path is not None else ""
-    if path:
-        return workspace_path
-    board_default = ""
-    if not project_repo and workspace_kind in {"dir", "worktree"}:
-        raw = _kb._board_meta_for(board).get("default_workdir")
-        board_default = str(raw).strip() if raw else ""
-        if board_default:
-            return board_default
-    if workspace_kind == "worktree" and not project_repo:
-        slug = board if board else _kb.get_current_board()
-        raise ValueError(
-            "cannot create a task with workspace_kind=worktree but no "
-            f"workspace_path, and board {slug!r} has no default_workdir set. "
-            "Set a board default workdir (a git repo), link a project, or "
-            "create the task with --workspace worktree:<absolute-repo-path>."
-        )
-    return None
 
 
 def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> tuple[Path, str]:
@@ -1033,8 +913,6 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         board_slug = board if board else _kb.get_current_board()
         board_default = (_kb.read_board_metadata(board_slug).get("default_workdir") or "").strip()
         if not board_default:
-            # create_task rejects this shape. Kept for rows stored before that
-            # check and for a direct DB edit that bypasses it.
             raise ValueError(
                 f"task {task.id} has workspace_kind=worktree but no workspace_path, "
                 f"and board {board_slug!r} has no default_workdir set. Set a board "
@@ -1063,13 +941,12 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         )
     requested_resolved = requested.resolve(strict=False)
 
-    # Its git toplevel is itself, so a half-made tree must skip both branches below; the
-    # ``_ensure_git_worktree`` at the end rebuilds it in place.
-    half_made = _is_half_made_worktree(requested)
-    if not half_made and requested.exists() and _is_linked_worktree_checkout(requested):
+    if requested.exists() and _is_linked_worktree_checkout(requested):
         actual_branch = _git_current_branch(requested)
+        # Hand back the path as written: a symlinked ``.worktrees`` must not swap the card's
+        # ``<repo>/.worktrees/<id>`` for its link target (dispatch persists what we return).
         if actual_branch == branch_name:
-            return requested_resolved, actual_branch
+            return requested, actual_branch
         # The requested path is an existing checkout of a DIFFERENT task's
         # branch (decompose children inherit the root's workspace_path
         # verbatim, so siblings all point here). Reusing it would run this task
@@ -1077,15 +954,15 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         # unsafe under concurrency — so fall back to our own worktree.
         fallback_root = _repo_root_for_worktree_target(requested.parent)
         if fallback_root is not None:
-            fallback = fallback_root / ".worktrees" / task.id
+            fallback = fallback_root / ".worktrees" / task_path_segment(task.id)
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
                 _ensure_git_worktree(fallback_root, fallback, branch_name)
-                return fallback.resolve(strict=False), branch_name
+                return fallback, branch_name
         # No repo to anchor a fallback on (or the occupied path IS this task's
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
-        return requested_resolved, actual_branch or branch_name
+        return requested, actual_branch or branch_name
 
-    repo_root = None if half_made else _git_toplevel(requested)
+    repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
         return _anchored_worktree(repo_root, task.id, branch_name)
 
@@ -1114,7 +991,7 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     if kind == "worktree":
         return _resolve_worktree_workspace(task, board=board)[0]
     if kind == "scratch" and not task.workspace_path:
-        p = _kb.workspaces_root(board=board) / task.id
+        p = _kb.workspaces_root(board=board) / task_path_segment(task.id)
     elif kind == "scratch":
         # Legacy explicit-path scratch tasks get the same absolute-path guard
         # as dir: — same threat model.
@@ -1140,18 +1017,20 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     return p
 
 
-def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str) -> None:
-    from hermes_cli.kanban_host_seal import resealing
+def _set_task_column(conn: sqlite3.Connection, task_id: str, column: str, value: str) -> None:
+    with _kb.write_txn(conn):
+        conn.execute(f"UPDATE tasks SET {column} = ? WHERE id = ?", (value, task_id))
 
-    with _kb.write_txn(conn), resealing(conn, task_id):
-        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(path), task_id))
+
+def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str) -> None:
+    _set_task_column(conn, task_id, "workspace_path", str(path))
 
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
-    with _kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET branch_name = ? WHERE id = ?", (str(branch_name), task_id))
+    _set_task_column(conn, task_id, "branch_name", str(branch_name))
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_db_dispatch as _kbd

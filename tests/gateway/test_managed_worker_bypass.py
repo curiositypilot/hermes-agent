@@ -19,7 +19,7 @@ def test_bypass_policy_routes_to_managed_worker_and_bootstrap_carries_flags(tmp_
     from gateway import session_managed_worker as smw
     from gateway.session_policy import build_policy
     from agent.managed_worker import validate_bootstrap
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     safe = _policy(tmp_path, safe_mode=True)
     config_only = _policy(tmp_path, ignore_user_config=True)
@@ -37,7 +37,7 @@ def test_bypass_policy_routes_to_managed_worker_and_bootstrap_carries_flags(tmp_
     monkeypatch.setattr('gateway.session_policy.launch_key', lambda authority, policy: None)
     row = {'payload': {'text': 'SAFE_PROBE'}}
     scope = {'profile_id': str(tmp_path), 'session_id': 'sid', 'execution_id': 'x', 'generation': 1,
-             'pid': os.getpid(), 'ns_pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
+             'pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
     frame = smw._bootstrap(authority, ref, row, safe, scope)
     assert frame['safe_mode'] is True and frame['ignore_user_config'] is True
     assert isinstance(frame['policy']['config_json'], str)

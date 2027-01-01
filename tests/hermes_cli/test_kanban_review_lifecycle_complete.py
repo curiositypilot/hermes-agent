@@ -453,8 +453,6 @@ def test_respawn_guards_compare_mixed_int_and_iso_times_by_value(conn) -> None:
         old_pr, guarded = card("old pr"), card("guarded")
         comment(old_pr, iso(90 * 86400))
         comment(guarded, now - 60)
-        conn.execute("INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) VALUES (?, 'reclaimed', 'reclaimed', ?, ?)",
-                     (guarded, now - 7200, now - 7100))
         conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES "
                      "(?, 'assigned', '{\"assignee\": \"ops\", \"from\": \"dev\"}', ?)", (guarded, iso(7200)))
     assert kbd.check_respawn_guard(conn, old_pr) is None
@@ -642,56 +640,6 @@ def test_parked_review_approval_without_evidence_still_creates_audit_run(conn) -
         "source_status": "review",
         "approval": "manual",
     }
-
-
-def test_legacy_review_child_deadlock_is_reported_immediately(conn):
-    implementation_id = kb.create_task(
-        conn,
-        title="Implement export",
-        assignee="builder",
-    )
-    reviewer_id = kb.create_task(
-        conn,
-        title="Review export",
-        assignee="reviewer",
-        parents=[implementation_id],
-    )
-    implementation = kb.claim_task(conn, implementation_id, claimer="builder:1")
-    assert implementation is not None
-    assert kb.block_task(
-        conn,
-        implementation_id,
-        reason="review-required: implementation ready for independent review",
-        expected_run_id=implementation.current_run_id,
-    )
-    reviewer_task = kb.get_task(conn, reviewer_id)
-    assert reviewer_task is not None
-    assert reviewer_task.status == "todo"
-    assert kb.recompute_ready(conn) == 0
-
-    task = kb.get_task(conn, implementation_id)
-    diagnostics = kd.compute_task_diagnostics(
-        task,
-        kb.list_events(conn, implementation_id),
-        kb.list_runs(conn, implementation_id),
-        graph={
-            "children": [
-                {
-                    "id": reviewer_id,
-                    "title": "Review export",
-                    "status": "todo",
-                }
-            ]
-        },
-    )
-
-    deadlocks = [d for d in diagnostics if d.kind == "review_dependency_deadlock"]
-    assert len(deadlocks) == 1
-    deadlock = deadlocks[0]
-    assert deadlock.severity == "error"
-    assert deadlock.data["blocked_parent_id"] == implementation_id
-    assert deadlock.data["waiting_child_ids"] == [reviewer_id]
-    assert any(action.kind == "cli_hint" for action in deadlock.actions)
 
 
 def test_hard_block_with_waiting_child_is_not_mislabeled_as_review_deadlock(conn):

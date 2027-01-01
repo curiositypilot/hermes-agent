@@ -25,13 +25,6 @@ class RecordingAdapter:
         event._gateway_accepted = True
 
 
-class DisconnectedAdapters(dict):
-    """Expose a platform during collection, then simulate disconnect on get()."""
-
-    def get(self, key, default=None):
-        return None
-
-
 async def _run_one_notifier_tick(monkeypatch, runner):
     real_sleep = asyncio.sleep
 
@@ -54,32 +47,6 @@ def _make_runner(adapter):
     # singleton lock. Tests for startup or non-owner gateways clear this.
     runner._kanban_dispatcher_lock_handle = object()
     return runner
-
-
-def _create_completed_subscription(summary="done once"):
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="notify once", assignee="worker")
-        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
-        kb.complete_task(conn, tid, summary=summary)
-        return tid
-    finally:
-        conn.close()
-
-
-def _unseen_terminal_events(tid):
-    conn = kbc.connect()
-    try:
-        _, events = kbn.unseen_events_for_sub(
-            conn,
-            task_id=tid,
-            platform="telegram",
-            chat_id="chat-1",
-            kinds=["completed", "blocked", "gave_up", "crashed", "timed_out"],
-        )
-        return events
-    finally:
-        conn.close()
 
 
 def test_kanban_notifier_replays_telegram_dm_topic_delivery_metadata(tmp_path, monkeypatch):
@@ -266,31 +233,6 @@ def test_legacy_subscription_requires_confirmed_dispatcher_lock_owner(
     finally:
         _release_singleton_lock(loser_handle)
         _release_singleton_lock(winner_handle)
-
-
-class FailingAdapter:
-    """Adapter whose send() always raises, simulating a transient send error."""
-
-    def __init__(self):
-        self.attempts = 0
-
-    async def send(self, chat_id, text, metadata=None):
-        self.attempts += 1
-        raise RuntimeError("simulated send failure")
-
-
-class ReportedFailureAdapter:
-    """Adapter that REPORTS failure via SendResult(success=False) instead of
-    raising — the exact contract the Telegram adapter uses for 'Not connected'
-    and degraded-send paths."""
-
-    def __init__(self):
-        self.attempts = 0
-
-    async def send(self, chat_id, text, metadata=None):
-        self.attempts += 1
-        from gateway.platforms.base import SendResult
-        return SendResult(success=False, error="Not connected")
 
 
 def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
@@ -694,7 +636,6 @@ def _wake_text(adapter):
 
 def _review_handoff_task(
     *,
-    delivery_mode="notify+wake",
     summary="PR ready: https://example.invalid/pr/7\nfull details below",
 ):
     conn = kbc.connect()
@@ -711,7 +652,7 @@ def _review_handoff_task(
             platform="telegram",
             chat_id="chat-1",
             chat_type="dm",
-            delivery_mode=delivery_mode,
+            delivery_mode="notify+wake",
         )
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
@@ -778,149 +719,3 @@ def test_block_loop_detected_wakes_the_origin_session(tmp_path, monkeypatch):
 
     assert len(adapter.sent) == 1
     assert tid in _wake_text(adapter)
-
-
-def test_review_requested_does_not_wake_a_notify_only_subscription(
-    tmp_path, monkeypatch,
-):
-    """delivery_mode still decides whether a wake-worthy kind wakes at all."""
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-notify.db"))
-    kb.init_db()
-    _review_handoff_task(delivery_mode="notify")
-
-    adapter = RecordingAdapter()
-    runner = _make_runner(adapter)
-    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
-
-    assert len(adapter.sent) == 1
-    assert adapter.handled == [], (
-        "notify-only subscriptions must not be woken by a review handoff"
-    )
-
-
-
-# ---------------------------------------------------------------------------
-# t_0bb86854 — with ``cron.failure_route`` set, Kanban error events go to a card,
-# not the chat: gave_up is routed (old ping on router failure), crashed/timed_out
-# are skipped; every other kind pings exactly as before.
-# ---------------------------------------------------------------------------
-
-
-def _routed_tick(tmp_path, monkeypatch, events, *, configured=True, router_result=None, router=None):
-    """One notifier tick over ``events`` [(kind, payload)] with the router patched.
-
-    Returns ``(adapter, router_calls, tid, last_event_id, last_ping_event_id)``.
-    """
-    from cron import failure_route
-
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "routed.db"))
-    kb.init_db()
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="routed errors", assignee="worker")
-        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
-        for kind, payload in events:
-            kb._append_event(conn, tid, kind, payload)
-        last_event_id = conn.execute(
-            "SELECT MAX(id) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0]
-    finally:
-        conn.close()
-
-    calls = []
-
-    def fake_route_event(payload, cfg=None):
-        calls.append(payload)
-        return router(payload, cfg) if router else router_result
-
-    monkeypatch.setattr(failure_route, "route_configured", lambda cfg=None: configured)
-    monkeypatch.setattr(failure_route, "route_event", fake_route_event)
-
-    adapter = RecordingAdapter()
-    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
-
-    conn = kbc.connect()
-    try:
-        last_ping = kbn.list_notify_subs(conn, tid)[0]["last_ping_event_id"]
-    finally:
-        conn.close()
-    return adapter, calls, tid, last_event_id, last_ping
-
-
-_GAVE_UP = ("gave_up", {"failures": 2, "error": "RuntimeError: provider 500"})
-
-
-def test_gave_up_routed_to_card_sends_no_ping(tmp_path, monkeypatch):
-    adapter, calls, tid, last_event_id, last_ping = _routed_tick(
-        tmp_path, monkeypatch, [_GAVE_UP], router_result={"card": "t_abc", "action": "filed_intake"})
-
-    assert adapter.sent == []
-    assert len(calls) == 1
-    assert calls[0]["source"] == "kanban" and calls[0]["job_id"] == tid
-    assert calls[0]["job_name"] == "routed errors"
-    assert "gave up after 2 attempts" in calls[0]["text"] and "provider 500" in calls[0]["text"]
-    # Recorded as pinged, so the cursor never resends it.
-    assert last_ping == last_event_id
-
-
-def test_gave_up_router_failure_falls_back_to_old_ping(tmp_path, monkeypatch):
-    adapter, calls, _tid, last_event_id, last_ping = _routed_tick(
-        tmp_path, monkeypatch, [_GAVE_UP], router_result=None)
-
-    assert len(calls) == 1
-    assert len(adapter.sent) == 1
-    assert "is now blocked" in adapter.sent[0]["text"]
-    assert last_ping == last_event_id
-
-
-def test_crashed_and_timed_out_skipped_when_route_configured(tmp_path, monkeypatch):
-    events = [("crashed", None), ("timed_out", {"limit_seconds": 600})]
-    adapter, calls, _tid, last_event_id, last_ping = _routed_tick(tmp_path, monkeypatch, events)
-
-    assert adapter.sent == []
-    assert calls == []  # retries in flight: not routed, only skipped
-    assert last_ping == last_event_id
-
-
-def test_crashed_and_timed_out_ping_when_route_not_configured(tmp_path, monkeypatch):
-    events = [("crashed", None), ("timed_out", {"limit_seconds": 600}), _GAVE_UP]
-    adapter, calls, *_ = _routed_tick(tmp_path, monkeypatch, events, configured=False)
-
-    texts = [s["text"].lower() for s in adapter.sent]
-    assert len(texts) == 3
-    assert "stopped unexpectedly" in texts[0]
-    assert "10-minute limit" in texts[1]
-    assert "is now blocked" in texts[2]
-    assert calls == []
-
-
-def test_non_error_kinds_ping_unchanged_with_route_configured(tmp_path, monkeypatch):
-    events = [
-        ("completed", {"summary": "all done"}),
-        ("blocked", {"reason": "needs a decision"}),
-        ("review_requested", {"summary": "please look"}),
-    ]
-    adapter, calls, *_ = _routed_tick(
-        tmp_path, monkeypatch, events, router_result={"card": "t_abc"})
-
-    assert calls == []
-    assert len(adapter.sent) == 3
-    assert "needs a decision" in adapter.sent[1]["text"]
-
-
-def test_gave_up_router_crash_still_sends_old_ping(tmp_path, monkeypatch):
-    """A bug inside the router call must not cost the ping or count as a send failure."""
-    from cron import failure_route
-
-    real_route_event = failure_route.route_event
-
-    def _bug(_cfg):
-        raise KeyError("router bug")
-
-    monkeypatch.setattr(failure_route, "_route_config", _bug)
-    adapter, calls, _tid, last_event_id, last_ping = _routed_tick(
-        tmp_path, monkeypatch, [_GAVE_UP], router=real_route_event)
-
-    assert len(calls) == 1
-    assert len(adapter.sent) == 1
-    assert "is now blocked" in adapter.sent[0]["text"]
-    assert last_ping == last_event_id

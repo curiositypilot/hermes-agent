@@ -64,16 +64,6 @@ def _run_tool(pi, tool_name, args, create=None, result="OK", **ids):
     pi._on_post_tool_call(tool_name=tool_name, args=args, result=result, tool_call_id=call_id, **ids)
 
 
-def _backdate_tracked(dg, *paths, days=1):
-    """Age tracked.json entries (all, or those for *paths*) past the ``test`` 24h floor."""
-    wanted = {str(Path(p).resolve()) for p in paths}
-    tracked = dg.load_tracked()
-    for item in tracked:
-        if not wanted or item["path"] in wanted:
-            item["timestamp"] = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-    dg.save_tracked(tracked)
-
-
 def _load_plugin_init():
     """Import the plugin's __init__.py (which depends on the library)."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -182,18 +172,6 @@ class TestIsSafePath:
 
 
 class TestGuessCategory:
-    def test_test_prefix(self, _isolate_env):
-        dg = _load_lib()
-        p = _isolate_env / "test_foo.py"
-        p.write_text("x")
-        assert dg.guess_category(p) == "test"
-
-    def test_tmp_prefix(self, _isolate_env):
-        dg = _load_lib()
-        p = _isolate_env / "tmp_foo.log"
-        p.write_text("x")
-        assert dg.guess_category(p) == "test"
-
     def test_dot_test_suffix(self, _isolate_env):
         dg = _load_lib()
         p = _isolate_env / "mything.test.js"
@@ -234,14 +212,6 @@ class TestGuessCategory:
         p.write_text("x")
         assert dg.guess_category(p) is None
 
-    def test_scripts_tree_never_tracked(self, _isolate_env):
-        """$HERMES_HOME/scripts is user-authored; test_*/tmp_* there is not disposable (#107343)."""
-        dg = _load_lib()
-        p = _isolate_env / "scripts" / "test_result_gate.py"
-        p.parent.mkdir()
-        p.write_text("x")
-        assert dg.guess_category(p) is None
-
 
 class TestProfileUserTreesNeverCleaned:
     """``workspace/`` (and the other per-profile user trees) hold project files, so
@@ -253,8 +223,7 @@ class TestProfileUserTreesNeverCleaned:
 
     def test_session_end_hook_leaves_workspace_files_alone(self, _isolate_env):
         """End-to-end: write_file into a project tree, then session end. A scratch file at
-        the HERMES_HOME root is still classified ``test`` but same-day AUTO_QUICK
-        must not unlink it (24h floor)."""
+        the HERMES_HOME root is the control: it is still tracked and removed."""
         pi = _load_plugin_init()
         dg = _load_lib()
         keep = _isolate_env / "workspace" / "proj" / "tests" / "test_parse.py"
@@ -265,9 +234,9 @@ class TestProfileUserTreesNeverCleaned:
                       create=lambda p=p: p.write_text("x"), task_id="t_ws", session_id="s_ws")
         assert dg.guess_category(keep) is None
         assert dg.guess_category(scratch) == "test"
-        pi._on_session_end(session_id="s_ws", task_id="t_ws", completed=True, interrupted=False)
+        pi._on_session_end(session_id="s_ws", completed=True, interrupted=False)
         assert keep.exists(), "session-end cleanup must not touch workspace project files"
-        assert scratch.exists(), "same-day root-level test_* still needs the 24h floor"
+        assert not scratch.exists(), "root-level scratch files are still cleaned up"
 
     def test_empty_dir_sweep_skips_workspace(self, _isolate_env):
         """Empty dirs inside a project tree are meaningful (``data/``, ``.artifacts/``)
@@ -329,13 +298,12 @@ class TestProtectedDirsNeverRmtreed:
         _run_tool(pi, "write_file", {"path": str(scratch), "content": "x"},
                   create=lambda: scratch.write_text("x"), task_id="t1", session_id="s_kb")
 
-        pi._on_session_end(session_id="s_kb", task_id="t1", completed=True, interrupted=False)
+        pi._on_session_end(session_id="s_kb", completed=True, interrupted=False)
 
         assert att.exists(), "kanban attachments are task-managed, never auto-deleted"
         assert new_att.exists(), "kanban files a call created are never tracked or deleted"
-        assert scratch.exists(), "same-day root-level test_* still needs the 24h floor"
-        remaining = dg.load_tracked()
-        assert remaining and Path(remaining[0]["path"]) == scratch.resolve()
+        assert not scratch.exists(), "root-level scratch files are still cleaned up (control)"
+        assert dg.load_tracked() == []
 
 
 class TestGitWorktreeFilesNeverCleaned:
@@ -371,9 +339,8 @@ class TestGitWorktreeFilesNeverCleaned:
         scratch = _isolate_env / "test_scratch.py"
         scratch.write_text("x")
         assert dg.guess_category(scratch) == "test"
-        old_ts = (datetime.now(UTC) - timedelta(days=1)).isoformat()
         dg.save_tracked([{"path": str(scratch), "category": "test",
-                          "timestamp": old_ts, "size": 1}])
+                          "timestamp": datetime.now(UTC).isoformat(), "size": 1}])
         result = dg.quick()
         assert not scratch.exists()
         assert result["deleted"] == 1
@@ -391,14 +358,12 @@ class TestGitWorktreeFilesNeverCleaned:
 
         dg = _load_lib()
         subprocess.run(["git", "init", "-q", str(_isolate_env)], check=True)
-        # tools/, not scripts/: scripts/ is never tracked by name (#107343), which would hide
-        # what this test pins, the git-tracked check.
-        (dg.get_hermes_home() / "tools").mkdir()
-        tracked = _isolate_env / "tools" / "test_committed.py"
+        (dg.get_hermes_home() / "scripts").mkdir()
+        tracked = _isolate_env / "scripts" / "test_committed.py"
         tracked.write_text("x")
         scratch = _isolate_env / "test_untracked.py"
         scratch.write_text("x")
-        subprocess.run(["git", "-C", str(_isolate_env), "add", "tools/test_committed.py"],
+        subprocess.run(["git", "-C", str(_isolate_env), "add", "scripts/test_committed.py"],
                        check=True)
 
         assert dg._inside_git_worktree(tracked) is True
@@ -413,8 +378,8 @@ class TestGitWorktreeFilesNeverCleaned:
 
         # A stale pre-fix entry is dropped by quick()'s re-validation, not deleted, while
         # untracked scratch beside it in the same repo is still cleaned.
-        day_old = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-        dg.save_tracked([{"path": str(p), "category": "test", "timestamp": day_old, "size": 1}
+        now = datetime.now(UTC).isoformat()
+        dg.save_tracked([{"path": str(p), "category": "test", "timestamp": now, "size": 1}
                          for p in (tracked, scratch)])
         result = dg.quick()
         assert tracked.exists(), "a git-tracked test file must never be auto-deleted"
@@ -429,9 +394,9 @@ class TestGitWorktreeFilesNeverCleaned:
 
         # HERMES_HOME nested in an enclosing repo (a ~/.git dotfiles repo) that tracks it.
         outer = _isolate_env.parent / "outer"
-        (outer / ".hermes" / "tools").mkdir(parents=True)
+        (outer / ".hermes" / "scripts").mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(outer)], check=True)
-        nested = outer / ".hermes" / "tools" / "test_x.py"
+        nested = outer / ".hermes" / "scripts" / "test_x.py"
         nested.write_text("x")
         subprocess.run(["git", "-C", str(outer), "add", "."], check=True)
         monkeypatch.setenv("HERMES_HOME", str(outer / ".hermes"))
@@ -523,20 +488,77 @@ class TestStaleCronEntryMigration:
 
 
 class TestTrackForgetQuick:
-    def test_track_then_quick_deletes_test(self, _isolate_env):
+    @pytest.mark.platforms("posix")
+    def test_cleanup_still_covers_and_protects_a_home_moved_behind_a_link(self, _isolate_env, tmp_path):
         dg = _load_lib()
-        p = _isolate_env / "test_a.py"
-        p.write_text("x")
-        assert dg.track(str(p), "test", silent=True) is True
-        # Same-day test files are not auto-deleted (24h floor).
-        summary = dg.quick()
-        assert summary["deleted"] == 0
-        assert p.exists()
-        _backdate_tracked(dg, p)
-        summary = dg.quick()
-        assert summary["deleted"] == 1
-        assert not p.exists()
+        job, snapshots = _isolate_env / "cache" / "job", _isolate_env / "cache" / "terminal"
+        jobs_json = _isolate_env / "cron" / "jobs.json"
+        for folder in (job, snapshots, jobs_json.parent):
+            folder.mkdir(parents=True)
+        for file in (job / "old.bin", job / "notes.md", snapshots / "snap.sh", jobs_json):
+            file.write_text("{}", encoding="utf-8")
+        for path, category in ((job / "old.bin", "temp"), (job / "notes.md", "research"),
+                               (snapshots, "temp"), (jobs_json, "temp")):
+            assert dg.track(str(path), category, silent=True)
+        dg.save_tracked([{**item, "timestamp": "2020-01-01T00:00:00+00:00"} for item in dg.load_tracked()])
 
+        moved = tmp_path / "big-disk"
+        _isolate_env.rename(moved)
+        _isolate_env.symlink_to(moved, target_is_directory=True)
+
+        _auto, prompt = dg.dry_run()
+        assert [item["path"] for item in prompt] == [str(job / "notes.md")]
+        summary = dg.quick()
+
+        assert (summary["deleted"], summary["errors"]) == (1, [])
+        assert [item["path"] for item in dg.load_tracked()] == [str(job / "notes.md")]
+        assert not (moved / "cache" / "job" / "old.bin").exists()
+        assert (moved / "cache" / "terminal" / "snap.sh").exists()
+        assert (moved / "cron" / "jobs.json").exists()
+
+    @pytest.mark.platforms("posix")
+    @pytest.mark.parametrize("destination", ["project", ".hermes/projects/job"], ids=["outside-home", "inside-home"])
+    def test_cleanup_rechecks_a_tracked_path_whose_parent_became_a_link(self, _isolate_env, tmp_path, destination):
+        dg = _load_lib()
+        folder = _isolate_env / "cache" / "job"
+        folder.mkdir(parents=True)
+        for name, category in (("old.bin", "temp"), ("notes.md", "research")):
+            (folder / name).write_text("scratch", encoding="utf-8")
+            assert dg.track(str(folder / name), category, silent=True)
+        tracked = [{**item, "timestamp": "2020-01-01T00:00:00+00:00"} for item in dg.load_tracked()]
+        dg.save_tracked(tracked)
+        assert [len(group) for group in dg.dry_run()] == [1, 1]
+
+        moved = tmp_path / destination
+        moved.parent.mkdir(exist_ok=True)
+        folder.rename(moved)
+        folder.symlink_to(moved, target_is_directory=True)
+
+        assert dg.dry_run() == ([], [])
+        summary = dg.quick()
+
+        assert (summary["deleted"], summary["errors"]) == (0, [])
+        assert sorted(p.name for p in moved.iterdir()) == ["notes.md", "old.bin"]
+        assert dg.load_tracked() == []
+
+    @pytest.mark.platforms("posix")
+    def test_cleanup_rechecks_tracked_tmp_paths(self, _isolate_env):
+        dg = _load_lib()
+        temporary = Path(tempfile.mkdtemp(prefix="hermes-disk-cleanup-", dir="/tmp"))
+        try:
+            for name in ("ordinary", "linked"):
+                (temporary / name).mkdir()
+                (temporary / name / "old.bin").write_text("scratch", encoding="utf-8")
+                assert dg.track(str(temporary / name / "old.bin"), "temp", silent=True)
+            dg.save_tracked([{**item, "timestamp": "2020-01-01T00:00:00+00:00"} for item in dg.load_tracked()])
+            (temporary / "linked").rename(temporary / "kept")
+            (temporary / "linked").symlink_to(temporary / "kept", target_is_directory=True)
+
+            assert dg.quick()["deleted"] == 1
+            assert not (temporary / "ordinary" / "old.bin").exists()
+            assert (temporary / "kept" / "old.bin").exists()
+        finally:
+            shutil.rmtree(temporary)
 
     def test_forget_removes_entry(self, _isolate_env):
         dg = _load_lib()
@@ -577,10 +599,7 @@ class TestDryRun:
         dg.track(str(test_f), "test", silent=True)
         dg.track(str(big), "other", silent=True)
         auto, _prompt = dg.dry_run()
-        # same-day test is under the 24h floor → neither bucket
-        assert not any(i["path"] == str(test_f) for i in auto)
-        _backdate_tracked(dg, test_f)
-        auto, _prompt = dg.dry_run()
+        # test → auto, other → neither (doesn't hit any rule)
         assert any(i["path"] == str(test_f) for i in auto)
 
 
@@ -589,17 +608,6 @@ class TestDryRun:
 # ---------------------------------------------------------------------------
 
 class TestPostToolCallHook:
-    def test_write_file_test_pattern_tracked(self, _isolate_env):
-        pi = _load_plugin_init()
-        p = _isolate_env / "test_created.py"
-        _run_tool(pi, "write_file", {"path": str(p), "content": "x"},
-                  create=lambda: p.write_text("x"), task_id="t1", session_id="s1")
-        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
-        data = json.loads(tracked_file.read_text())
-        assert len(data) == 1
-        assert data[0]["category"] == "test"
-
-
     def test_terminal_command_picks_up_paths(self, _isolate_env):
         pi = _load_plugin_init()
         p = _isolate_env / "tmp_created.log"
@@ -608,19 +616,6 @@ class TestPostToolCallHook:
         tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
         data = json.loads(tracked_file.read_text())
         assert any(Path(i["path"]) == p.resolve() for i in data)
-
-    def test_ignores_unrelated_tool(self, _isolate_env):
-        pi = _load_plugin_init()
-        pi._on_post_tool_call(
-            tool_name="read_file",
-            args={"path": str(_isolate_env / "test_x.py")},
-            result="contents",
-            task_id="t4", session_id="s4",
-        )
-        # read_file should never trigger tracking.
-        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
-        assert not tracked_file.exists() or tracked_file.read_text().strip() == "[]"
-
 
     def test_paths_the_call_did_not_create_are_never_tracked(self, _isolate_env):
         """'test' items are deleted at age 0 when the turn ends (rmtree for dirs), so only what a
@@ -649,11 +644,9 @@ class TestPostToolCallHook:
     def test_a_call_never_uses_another_sessions_snapshot(self, _isolate_env):
         """tool_call_id is not unique: llama.cpp sends one constant id for every call. Session A
         patching the user's test_user.py must not consume session B's snapshot of a new file under
-        that id, or the user's file reads as created and is deleted when the turn ends. A's turn
-        end leaves B's live file alone (a gateway chat or a subagent ending must not delete it);
-        B's own turn end cleans it up once it is past the 24h floor."""
+        that id, or the user's file reads as created and is deleted when the turn ends; B's own
+        created file is still tracked and cleaned up."""
         pi = _load_plugin_init()
-        dg = _load_lib()
         user_file = _isolate_env / "test_user.py"
         user_file.write_text("keep")
         new_file = _isolate_env / "test_new.py"
@@ -665,158 +658,10 @@ class TestPostToolCallHook:
         new_file.write_text("x")
         pi._on_post_tool_call(tool_name="patch", args={"path": str(user_file)}, result="OK", **a)
         pi._on_post_tool_call(tool_name="write_file", args={"path": str(new_file)}, result="OK", **b)
-        pi._on_session_end(session_id="sA", task_id="sA", completed=True, interrupted=False)
+        pi._on_session_end(session_id="sA", completed=True, interrupted=False)
 
         assert user_file.read_text() == "keep"
-        assert new_file.exists(), "A's turn end deleted B's live file"
-        _backdate_tracked(dg, new_file)
-        pi._on_session_end(session_id="sB", task_id="sB", completed=True, interrupted=False)
         assert not new_file.exists()
-
-
-class TestOnSessionEndHook:
-    def test_runs_quick_when_test_files_tracked(self, _isolate_env):
-        pi = _load_plugin_init()
-        p = _isolate_env / "test_cleanup.py"
-        _run_tool(pi, "write_file", {"path": str(p), "content": "x"},
-                  create=lambda: p.write_text("x"), task_id="", session_id="s1")
-        assert p.exists()
-        pi._on_session_end(session_id="s1", completed=True, interrupted=False)
-        assert p.exists(), "same-day test file must survive session-end AUTO_QUICK"
-
-    def test_turn_end_keeps_a_file_another_process_tracked(self, _isolate_env):
-        """tracked.json is shared by every process on the profile (gateway + CLI): a turn end
-        deletes its own run's files, never another process's live one; orphans age out."""
-        pi = _load_plugin_init()
-        dg = _load_lib()
-        live, orphan = _isolate_env / "test_gateway.py", _isolate_env / "test_crashed.py"
-        for p in (live, orphan):
-            p.write_text("x")
-            dg.track(str(p), "test", silent=True)
-        tracked = dg.load_tracked()
-        tracked[1]["timestamp"] = (datetime.now(UTC) - timedelta(days=8)).isoformat()
-        dg.save_tracked(tracked)
-        mine = _isolate_env / "test_cli.py"
-        _run_tool(pi, "write_file", {"path": str(mine), "content": "x"},
-                  create=lambda: mine.write_text("x"), task_id="tC", session_id="sC")
-        _backdate_tracked(dg, mine)
-
-        pi._on_session_end(session_id="sC", task_id="tC", completed=True, interrupted=False)
-
-        assert not mine.exists()
-        assert live.exists(), "the CLI's turn end deleted the gateway's live test file"
-        assert not orphan.exists(), "a crashed process's file still ages out"
-
-    @pytest.mark.platforms("posix")
-    def test_turn_end_deletes_its_file_written_through_a_symlink(self, _isolate_env):
-        """tracked.json holds resolved paths (macOS /tmp is /private/tmp): the run's own file
-        must still match them at its turn end."""
-        pi = _load_plugin_init()
-        dg = _load_lib()
-        (_isolate_env / "real").mkdir()
-        (_isolate_env / "link").symlink_to(_isolate_env / "real", target_is_directory=True)
-        p = _isolate_env / "link" / "test_x.py"
-        _run_tool(pi, "write_file", {"path": str(p), "content": "x"},
-                  create=lambda: p.write_text("x"), task_id="t1", session_id="s1")
-        _backdate_tracked(dg, p)
-        pi._on_session_end(session_id="s1", task_id="t1", completed=True, interrupted=False)
-        assert not p.exists()
-
-
-class TestScriptsTreeNeverCleaned:
-    """Regression for #107343 — operator scripts under $HERMES_HOME/scripts
-    (including test_*.py and tmp_*.sh) must never be tracked or auto-deleted."""
-
-    def test_session_end_leaves_scripts_alone(self, _isolate_env):
-        pi = _load_plugin_init()
-        dg = _load_lib()
-        keep = _isolate_env / "scripts" / "test_result_gate.py"
-        keep.parent.mkdir()
-        keep.write_text("x")
-        assert dg.guess_category(keep) is None
-        # Post-fix the hook never tracks scripts/ files, so arm AUTO_QUICK with a
-        # same-day control file elsewhere in HERMES_HOME (it survives the 24h floor).
-        control = _isolate_env / "test_control_scratch.py"
-        _run_tool(pi, "write_file", {"path": str(control), "content": "x"},
-                  create=lambda: control.write_text("x"), task_id="t_sc", session_id="s_sc")
-        # A stale pre-fix tracked.json entry must be dropped, not deleted.
-        old_ts = (datetime.now(UTC) - timedelta(days=2)).isoformat()
-        dg.save_tracked([{"path": str(keep), "category": "test",
-                          "timestamp": old_ts, "size": 1}])
-        pi._on_session_end(session_id="s_sc", task_id="t_sc", completed=True, interrupted=False)
-        assert keep.exists(), "scripts/ is user-authored, never AUTO_QUICK-deleted"
-        assert dg.load_tracked() == []
-
-    def test_quick_drops_stale_scripts_entry_instead_of_deleting(self, _isolate_env):
-        dg = _load_lib()
-        p = _isolate_env / "scripts" / "tmp_guard_cron.sh"
-        p.parent.mkdir()
-        p.write_text("x")
-        old_ts = (datetime.now(UTC) - timedelta(days=2)).isoformat()
-        dg.save_tracked([{"path": str(p), "category": "test",
-                          "timestamp": old_ts, "size": 1}])
-        result = dg.quick()
-        assert p.exists()
-        assert result["deleted"] == 0
-        assert dg.load_tracked() == []
-
-
-class TestReplay:
-    def test_replay_t_f25f713c_untracked_script_test_survives_session_end(self, _isolate_env):
-        """Live loss: HERMES_HOME is a git checkout, a worker's write_file created a new,
-        still-untracked scripts/tests/test_mw_olx_retry.py, and the plugin tracked it as
-        ``test`` and deleted it at that worker's own session end, before review saw it."""
-        import subprocess
-
-        pi = _load_plugin_init()
-        dg = _load_lib()
-        git = ["git", "-C", str(_isolate_env), "-c", "user.name=t", "-c", "user.email=t@t"]
-        subprocess.run(["git", "init", "-q", str(_isolate_env)], check=True)
-        (_isolate_env / "README.md").write_text("home\n")
-        subprocess.run([*git, "add", "README.md"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
-        new_test = _isolate_env / "scripts" / "tests" / "test_mw_olx_retry.py"
-        new_test.parent.mkdir(parents=True)
-
-        _run_tool(pi, "write_file", {"path": str(new_test), "content": "def test_x(): pass\n"},
-                  create=lambda: new_test.write_text("def test_x(): pass\n"),
-                  task_id="t_10a924ef", session_id="s_impl")
-        pi._on_session_end(session_id="s_impl", task_id="t_10a924ef",
-                           completed=True, interrupted=False)
-
-        assert new_test.exists(), "the worker's new untracked test was deleted at its session end"
-        assert all(Path(i["path"]) != new_test.resolve() for i in dg.load_tracked())
-
-
-class TestTestCategoryAgeFloor:
-    """Same-day category=test files must survive AUTO_QUICK; age>=1 day still deletes."""
-
-    def test_same_day_test_file_survives_quick(self, _isolate_env):
-        dg = _load_lib()
-        p = _isolate_env / "foo" / "test_y.py"
-        p.parent.mkdir()
-        p.write_text("x")
-        assert dg.guess_category(p) == "test"
-        dg.save_tracked([{"path": str(p), "category": "test",
-                          "timestamp": datetime.now(UTC).isoformat(), "size": 1}])
-        result = dg.quick()
-        assert p.exists()
-        assert result["deleted"] == 0
-        remaining = dg.load_tracked()
-        assert remaining and Path(remaining[0]["path"]) == p.resolve()
-
-    def test_day_old_test_file_is_deleted(self, _isolate_env):
-        dg = _load_lib()
-        p = _isolate_env / "foo" / "test_stale.py"
-        p.parent.mkdir()
-        p.write_text("x")
-        old_ts = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-        dg.save_tracked([{"path": str(p), "category": "test",
-                          "timestamp": old_ts, "size": 1}])
-        result = dg.quick()
-        assert not p.exists()
-        assert result["deleted"] == 1
-
 
 
 # ---------------------------------------------------------------------------
@@ -879,3 +724,71 @@ class TestBundledDiscovery:
         mgr.discover_and_load()
         assert "memory" not in mgr._plugins
         assert "context_engine" not in mgr._plugins
+
+
+@pytest.mark.parametrize("move", ("delete", "rename"))
+def test_deleted_or_renamed_profile_home_is_not_recreated(tmp_path, monkeypatch, move):
+    from tests.fixtures.dead_profile_home import dead_named_home
+
+    home = dead_named_home(tmp_path / "dead", move)
+    pi = _load_plugin_init()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    with pytest.raises(FileNotFoundError, match="Named profile home does not exist"):
+        pi.dg.save_tracked([])
+    for sub in ("forget /x", "quick", "deep"):
+        assert "Profile 'b' no longer exists" in pi._handle_slash(sub)
+    assert pi._handle_slash("track /x test").startswith("Not tracked")
+    pi._recent_test_tracks["s_dead"] = {"x"}
+    pi._on_session_end(session_id="s_dead")  # caught: the cleanup is skipped
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("sub", ("quick", "deep"))
+def test_profile_deleted_mid_cleanup_reply_admits_removed_files(tmp_path, monkeypatch, sub):
+    """The home goes away after quick() removed a file but before save_tracked(): the reply
+    must not claim disk-cleanup did nothing."""
+    from hermes_constants import mark_named_profile_deleted
+
+    home = tmp_path / ".hermes" / "profiles" / "b"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    pi = _load_plugin_init()
+    victim = home / "test_scratch.py"
+    victim.write_text("x", encoding="utf-8")
+    pi.dg.save_tracked([{"path": str(victim), "category": "test",
+                         "timestamp": datetime.now(UTC).isoformat(), "size": 1}])
+
+    removed_first = []
+
+    def _delete_home_mid_run(_home):
+        removed_first.append(not victim.exists())
+        mark_named_profile_deleted(home)
+        shutil.rmtree(home)
+        return 0
+
+    monkeypatch.setattr(pi.dg, "_sweep_empty_dirs", _delete_home_mid_run)
+    reply = pi._handle_slash(sub)
+    assert removed_first == [True], "quick() removed the tracked file before the home vanished"
+    assert "Profile 'b' no longer exists" in reply
+    assert "did nothing" not in reply
+    assert "files it already removed stay removed" in reply
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("named", (True, False))
+def test_unrelated_file_not_found_on_a_live_home_still_raises(tmp_path, monkeypatch, named):
+    """Only a dead named home turns FileNotFoundError into the "no longer exists" reply."""
+    home = tmp_path / ".hermes" / "profiles" / "b" if named else tmp_path / ".hermes"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    pi = _load_plugin_init()
+
+    def _vanished():
+        raise FileNotFoundError("tracked file vanished")
+
+    monkeypatch.setattr(pi.dg, "quick", _vanished)
+    with pytest.raises(FileNotFoundError, match="tracked file vanished"):
+        pi._handle_slash("quick")

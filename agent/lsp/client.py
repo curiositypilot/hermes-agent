@@ -6,26 +6,14 @@ describes, so a slow server's leftovers never masquerade as a verdict on the
 current content ("ghost diagnostics").  Whole-document sync is always sent, every
 ``open_file`` also fires ``didChangeWatchedFiles`` (clangd/eslint only re-scan on
 it), and ``ContentModified`` (-32801) errors are retried with exponential backoff.
-
-A server that reports ``experimental/serverStatus`` (rust-analyzer) answers diagnostics with ``[]``
-while it is still loading its workspace -- a false "clean".  Nothing it publishes or answers while it
-reports ``quiescent: false`` counts as a verdict; the pull is re-sent once it reports quiescent.
-
-rust-analyzer also has a second, slower producer: flycheck (``cargo check`` on didSave) pushes the
-rustc-only errors (borrow check, lifetimes) seconds after the native verdict, under ``$/progress``
-tokens named ``check_progress_prefix``.  A verdict on a saved version waits for that check to end
-(:meth:`LSPClient._await_check_settled`, capped at ``CHECK_WAIT``).  Check diagnostics describe the
-file on DISK, so they count only for a synced version that was saved and still equals the disk.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
-import math
 import os
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
@@ -34,7 +22,6 @@ from urllib.parse import quote, unquote
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.process_identity import own_process_groups, register_child, release_process_group_once_empty
 
-from agent.lsp import eventlog
 from agent.lsp.protocol import (
     ERROR_CONTENT_MODIFIED, ERROR_METHOD_NOT_FOUND, LSPProtocolError, LSPRequestError, classify_message,
     encode_message, make_error_response, make_notification, make_request, make_response, read_message,
@@ -53,14 +40,6 @@ DIAGNOSTICS_FULL_WAIT = 10.0
 DIAGNOSTICS_REQUEST_TIMEOUT = 3.0
 PUSH_DEBOUNCE = 0.15
 SHUTDOWN_GRACE = 1.0  # seconds after `exit` before SIGTERM, and between SIGTERM and SIGKILL
-# Save-triggered check (rust-analyzer flycheck): no prefixed ``begin`` within CHECK_START_GRACE of the
-# latest of the save, quiescence and the last check end = no check coming.  The whole hold is capped at
-# CHECK_WAIT from the moment the native verdict is fresh; at expiry the native verdict stands.
-CHECK_START_GRACE = 2.0
-CHECK_WAIT = 60.0
-# ``source`` of the check's diagnostics, and of the native ones a check duplicate is matched against.
-CHECK_SOURCES = frozenset({"rustc", "clippy"})
-NATIVE_SOURCE = "rust-analyzer"
 # Retry policy for transient ContentModified errors: 0.5, 1.0, 2.0s.
 MAX_CONTENT_MODIFIED_RETRIES = 3
 RETRY_BASE_DELAY = 0.5
@@ -93,7 +72,6 @@ _CLIENT_CAPABILITIES: dict[str, Any] = {
         "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
     },
     "general": {"positionEncodings": ["utf-16"]},
-    "experimental": {"serverStatusNotification": True},  # rust-analyzer's quiescence report
 }
 
 
@@ -112,14 +90,28 @@ def _folder(root: str) -> dict[str, str]:
     return {"name": os.path.basename(root.rstrip(os.sep)) or root, "uri": file_uri(root)}
 
 
+def _windows_drive_path(raw: str, *, upper: bool = False) -> str:
+    """``/c:/foo`` → ``c:/foo`` for a DECODED ``file://`` URI body; anything else unchanged.
+
+    *upper* also upper-cases the drive. Servers that normalize URIs through vscode-uri send
+    ``/c%3A/...``: encoded colon, drive lowercased whatever the client opened. Document keys keep the
+    case the file was opened with, normally ``C:``.
+    """
+    if raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+        return (raw[1].upper() if upper else raw[1]) + raw[2:]
+    return raw
+
+
 def uri_to_path(uri: str) -> str:
     """Inverse of :func:`file_uri`."""
     if not uri.startswith("file://"):
         return uri
-    raw = uri[len("file://"):]
-    if os.name == "nt" and raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
-        raw = raw[1:]  # strip leading slash before drive letter
-    return os.path.normpath(unquote(raw))
+    body = uri[len("file://"):]
+    raw = unquote(body)
+    if os.name == "nt":
+        # A literal colon is our own URI echoed back: keep its drive case, or a file opened as ``c:`` misses.
+        raw = _windows_drive_path(raw, upper=body[2:5].lower() == "%3a")
+    return os.path.normpath(raw)
 
 
 def _end_position(text: str) -> dict[str, int]:
@@ -147,18 +139,6 @@ class _DocState:
     push_version: int = -1
     pull_version: int = -1
     seed_seen: bool = False
-    # Save-triggered check state (clients with a ``check_progress_prefix``): the version a didSave was
-    # sent at, the client's check-begin counter and loop time then, the check diagnostics last pushed for
-    # the file (``disk_check``: they describe the disk) and their copy at that save (the pre-edit disk's
-    # check, a baseline), and whether the disk differed from the synced text when the check settled.
-    saved_version: int = -1
-    save_check_begins: int = 0
-    saved_at: float = 0.0
-    disk_check: list[dict[str, Any]] = field(default_factory=list)
-    disk_check_text: Optional[str] = None  # the disk when ``disk_check`` arrived (None: unknown / no diags)
-    pre_save_check: list[dict[str, Any]] = field(default_factory=list)
-    pre_save_check_text: Optional[str] = None
-    check_disk_differs: bool = False
 
     def fresh_push(self, version: Optional[int] = None) -> bool:
         return self.push_version >= (self.version if version is None else version)
@@ -186,8 +166,7 @@ class LSPClient:
     def __init__(self, *, server_id: str, workspace_root: str, command: list[str],
                  env: Optional[dict[str, str]] = None, cwd: Optional[str] = None,
                  initialization_options: Optional[dict[str, Any]] = None,
-                 seed_diagnostics_on_first_push: bool = False, await_quiescence: bool = False,
-                 check_progress_prefix: str = "") -> None:
+                 seed_diagnostics_on_first_push: bool = False) -> None:
         self.server_id = server_id
         self.workspace_root = workspace_root
         # Roots this server serves.  Single-root servers only ever hold ``workspace_root``;
@@ -198,22 +177,6 @@ class LSPClient:
         self._cwd = cwd or workspace_root
         self._init_options = initialization_options or {}
         self._seed_first_push = seed_diagnostics_on_first_push
-        # Last ``experimental/serverStatus`` quiescent flag; None = the server never reported one.
-        # ``await_quiescence`` starts it False, so a server known to report it (rust-analyzer) gives no
-        # verdict before its first report: its empty answer can arrive before it says it is loading.
-        self._quiescent: Optional[bool] = False if await_quiescence else None
-        self._settled = asyncio.Event()
-        if not await_quiescence:
-            self._settled.set()
-        self._quiescent_since = 0.0  # loop time of the last quiescent=true report
-        # Save-triggered check (``$/progress`` tokens with this prefix): active tokens, a begin counter
-        # (a save records it; a higher value = a check begun since), the loop time of the last end, and
-        # an event set on every begin/end.
-        self._check_prefix = check_progress_prefix
-        self._checks_active: set[str] = set()
-        self._check_begins = 0
-        self._check_last_end = 0.0
-        self._check_event = asyncio.Event()
 
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._stderr_task: Optional[asyncio.Task] = None
@@ -235,18 +198,10 @@ class LSPClient:
             "workspace/workspaceFolders": self._handle_workspace_folders,
             "workspace/diagnostic/refresh": self._handle_null,
         }
-        # Server → client notifications; others (showMessage, logMessage) are dropped.
+        # Server → client notifications; others (showMessage, $/progress) are dropped.
         self._notification_handlers: dict[str, Callable[[Any], None]] = {
             "textDocument/publishDiagnostics": self._handle_publish_diagnostics,
-            "$/progress": self._handle_progress,
-            "experimental/serverStatus": self._handle_server_status,
         }
-        # Work-done progress the server has begun and not ended (indexing, project loading): navigation
-        # waits for it before a workspace-wide query.  ``_folder_since`` = when each root was attached.
-        self._progress_open: set = set()
-        self._progress_idle = asyncio.Event()
-        self._progress_idle.set()
-        self._folder_since: dict[str, float] = {}
 
         self._docs: dict[str, _DocState] = {}  # keyed by absolute path (NOT URI)
         self._state: str = "stopped"
@@ -289,7 +244,6 @@ class LSPClient:
             if not self._connection_is_open():
                 raise LSPProtocolError("server connection closed during initialization")
             self._state = "running"
-            self._folder_since[self.workspace_root] = asyncio.get_running_loop().time()
         except BaseException as e:
             self._state = "error"
             # Reap the server now so the failure report can name the exit status (a Node heap
@@ -310,8 +264,8 @@ class LSPClient:
             # CancelledError is a BaseException on supported Python versions, and cleanup
             # must outlive that cancellation or the spawned server escapes all tracking.
             await asyncio.shield(self._cleanup_process())
-            # Attach the details to the ORIGINAL exception rather than re-instantiating its
-            # type: LSPRequestError's ctor is (code, message, data), so ``type(e)(text)``
+            # Attach the details to the ORIGINAL exception rather than re-instantiating its type,
+            # because LSPRequestError's ctor is (code, message, data), so ``type(e)(text)``
             # would surface as a TypeError instead of the LSP error the caller logs.
             details = self.failure_details()
             if details and isinstance(e, Exception):
@@ -320,13 +274,14 @@ class LSPClient:
 
     async def _spawn(self) -> None:
         from agent.delegation_context import delegated_child_subprocess_env
-        from tools.environments.local import hermes_subprocess_env
+        from terminal_backends.local import hermes_subprocess_env
         cmd = self._command
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
-            cmd = ["cmd.exe", "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
+            from hermes_platform.resolver.windows_system import system_tool
+            cmd = [system_tool("cmd"), "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
         try:
             # start_new_session=True gives the server its own process group; otherwise it inherits
-            # the gateway's pgid and mcp_tool's orphan sweeper can killpg() the TUI parent with it.
+            # the gateway's pgid and tools.mcp's orphan sweeper can killpg() the TUI parent with it.
             # windows_hide_flags() suppresses the console window a .cmd shim would flash from a
             # console-less host (CREATE_NO_WINDOW; 0 on POSIX).
             # Language servers are third-party binaries a write_file can start: they get the
@@ -442,7 +397,6 @@ class LSPClient:
         if root in self.workspace_folders:
             return
         self.workspace_folders.append(root)
-        self._folder_since[root] = asyncio.get_running_loop().time()
         await self._send_notification(
             "workspace/didChangeWorkspaceFolders", {"event": {"added": [_folder(root)], "removed": []}},
         )
@@ -453,7 +407,6 @@ class LSPClient:
         if root not in self.workspace_folders:
             return
         self.workspace_folders.remove(root)
-        self._folder_since.pop(root, None)
         await self._send_notification(
             "workspace/didChangeWorkspaceFolders", {"event": {"added": [], "removed": [_folder(root)]}},
         )
@@ -555,8 +508,28 @@ class LSPClient:
             raise LSPProtocolError(f"send failed for {method!r}: {e}") from e
         try:
             return await fut
+        except asyncio.CancelledError:
+            # The caller abandoned the request (wait_for timeout, or the pull/push race in
+            # wait_for_diagnostics cancelling the loser). Without $/cancelRequest the server
+            # keeps computing it and blocks the requests queued behind it. Written without
+            # drain: awaiting inside a cancelled task is unreliable.
+            self._notify_cancel_nowait(req_id)
+            raise
         finally:
             self._pending.pop(req_id, None)
+
+    def _notify_cancel_nowait(self, req_id: int) -> None:
+        """Best-effort ``$/cancelRequest``; a late answer to ``req_id`` is dropped by
+        ``_dispatch_response`` because the id is no longer pending."""
+        # LSP allows no notification but ``exit`` after ``shutdown``, and none before InitializeResult.
+        if self._stopping or self._state != "running":
+            return
+        if self._proc is None or self._proc.stdin is None or self._proc.stdin.is_closing():
+            return
+        try:
+            self._proc.stdin.write(encode_message(make_notification("$/cancelRequest", {"id": req_id})))
+        except _WRITE_ERRORS:
+            pass
 
     async def _send_request_with_retry(self, method: str, params: Any, *, timeout: float) -> Any:
         """Send a request, retrying ``ContentModified`` (-32801) with backoff; other errors propagate."""
@@ -567,11 +540,6 @@ class LSPClient:
                 if e.code != ERROR_CONTENT_MODIFIED or attempt >= MAX_CONTENT_MODIFIED_RETRIES:
                     raise
                 await asyncio.sleep(RETRY_BASE_DELAY * (2 ** attempt))
-
-    async def request(self, method: str, params: Any, *, timeout: float) -> Any:
-        """A client → server request (navigation: definition, references, hover, symbols); the
-        result, ``ContentModified`` retried.  Raises on error, timeout or a closed connection."""
-        return await self._send_request_with_retry(method, params, timeout=timeout)
 
     async def _send_notification(self, method: str, params: Any) -> None:
         self._require_open(method)
@@ -656,15 +624,9 @@ class LSPClient:
         is_seed = self._seed_first_push and not doc.seed_seen
         doc.seed_seen = True
         doc.push = diagnostics if isinstance(diagnostics, list) else []
-        if self._check_prefix:
-            doc.disk_check = [d for d in doc.push if _is_check_diag(d)]
-            doc.disk_check_text = _read_disk(uri_to_path(params["uri"])) if doc.disk_check else None
         if is_seed:
             # First push is baseline data only: it predates any didChange we sent,
             # so it's stored WITHOUT a freshness tag and never satisfies a waiter.
-            return
-        if self._quiescent is False:
-            doc.push_version = -1  # published mid-load: not a verdict on any version
             return
         # Tag with the echoed version when provided; otherwise credit the current
         # version (a push observed after our change describes it or newer).  doc.version
@@ -674,67 +636,6 @@ class LSPClient:
         # compare ``_push_counter`` to detect a genuinely new push.
         self._push_counter += 1
         self._push_event.set()
-
-    def _handle_progress(self, params: Any) -> None:
-        """Track work-done progress: ``begin`` opens a token, ``end`` closes it."""
-        if not isinstance(params, dict) or not isinstance(params.get("value"), dict):
-            return
-        token, kind = params.get("token"), params["value"].get("kind")
-        if not isinstance(token, (str, int)):
-            return
-        if kind == "begin":
-            self._progress_open.add(token)
-            self._progress_idle.clear()
-        elif kind == "end":
-            self._progress_open.discard(token)
-            if not self._progress_open:
-                self._progress_idle.set()
-        if self._check_prefix and isinstance(token, str) and token.startswith(self._check_prefix):
-            self._track_check(token, kind)
-
-    def _track_check(self, token: str, kind: Any) -> None:
-        if kind == "begin":
-            self._checks_active.add(token)
-            self._check_begins += 1
-        elif kind == "end":
-            self._checks_active.discard(token)
-            self._check_last_end = asyncio.get_running_loop().time()
-        else:
-            return
-        self._check_event.set()
-
-    async def wait_progress_idle(self, timeout: float) -> bool:
-        """Wait until no server work-done progress is open (indexing finished); True iff idle in time."""
-        try:
-            await asyncio.wait_for(self._progress_idle.wait(), timeout=timeout)
-        except TimeoutError:
-            return False
-        return True
-
-    def folder_age(self, path: str) -> float:
-        """Seconds since the workspace folder holding ``path`` was attached (the client's start for its
-        own root): a server enumerates a fresh root's files first, and answers workspace-wide queries
-        from only the files it knows until then."""
-        owners = [f for f in self._folder_since if path == f or path.startswith(f.rstrip(os.sep) + os.sep)]
-        since = self._folder_since.get(max(owners, key=len) if owners else self.workspace_root)
-        return math.inf if since is None else asyncio.get_running_loop().time() - since
-
-    def _handle_server_status(self, params: Any) -> None:
-        if not isinstance(params, dict) or "quiescent" not in params:
-            return
-        was_quiescent, self._quiescent = self._quiescent, bool(params["quiescent"])
-        if self._quiescent and not was_quiescent:
-            self._quiescent_since = asyncio.get_running_loop().time()
-        (self._settled.set if self._quiescent else self._settled.clear)()
-
-    async def wait_settled(self, timeout: float) -> bool:
-        """Wait until a server that reports quiescence (rust-analyzer) says it is loaded; immediate for
-        the rest.  True iff settled in time (navigation before that answers from a half-read workspace)."""
-        try:
-            await asyncio.wait_for(self._settled.wait(), timeout=timeout)
-        except TimeoutError:
-            return False
-        return True
 
     # ---- public file-sync API ----
 
@@ -763,11 +664,9 @@ class LSPClient:
             "workspace/didChangeWatchedFiles", {"changes": [{"uri": uri, "type": 1 if doc is None else 2}]}
         )
         if doc is None:
-            # Fresh state: anything a pre-open push stashed under this path (relatedDocuments spillover) is
-            # discarded, except the check diagnostics it carried: they describe the disk (a baseline).
-            stash = self._docs.pop(abs_path, None)
-            self._docs[abs_path] = _DocState(version=0, text=text, disk_check=stash.disk_check if stash else [],
-                                             disk_check_text=stash.disk_check_text if stash else None)
+            # Fresh state: anything a pre-open push stashed under this path (relatedDocuments spillover) is discarded.
+            self._docs.pop(abs_path, None)
+            self._docs[abs_path] = _DocState(version=0, text=text)
             await self._send_notification(
                 "textDocument/didOpen",
                 {"textDocument": {"uri": uri, "languageId": language_id, "version": 0, "text": text}},
@@ -802,30 +701,11 @@ class LSPClient:
                 await self._send_notification("textDocument/didClose", {"textDocument": {"uri": file_uri(old_path)}})
 
     async def save_file(self, path: str) -> None:
-        """Send didSave for ``path``.  Some linters re-scan only on save; rust-analyzer starts its
-        check, which the verdict on this version then waits for (:meth:`_await_check_settled`)."""
+        """Send didSave for ``path``.  Some linters re-scan only on save."""
         if self.is_running:
-            await self._send_notification("textDocument/didSave", {"textDocument": {"uri": self._record_save(path)}})
-
-    def _record_save(self, path: str) -> str:
-        """Start a save epoch for ``path`` (see ``_DocState``); return its URI."""
-        abs_path = os.path.abspath(path)
-        doc = self._docs.get(abs_path)
-        if doc is not None and doc.version >= 0:
-            doc.saved_version, doc.save_check_begins = doc.version, self._check_begins
-            doc.saved_at = asyncio.get_running_loop().time()
-            doc.pre_save_check, doc.pre_save_check_text = list(doc.disk_check), doc.disk_check_text
-            doc.check_disk_differs = False
-        return file_uri(abs_path)
-
-    def pre_save_check_diagnostics(self, path: str, text: str) -> list[dict[str, Any]]:
-        """The check diagnostics last pushed for ``path`` before its latest didSave, when the disk then
-        held ``text`` (the pre-edit content): a baseline the unsaved baseline sync cannot get.  [] when
-        that check read other bytes (a write landed mid-check: its errors may be the edit's own)."""
-        doc = self._docs.get(os.path.abspath(path))
-        if doc is None or doc.pre_save_check_text is None or doc.pre_save_check_text != as_disk_read(text):
-            return []
-        return list(doc.pre_save_check)
+            await self._send_notification(
+                "textDocument/didSave", {"textDocument": {"uri": file_uri(os.path.abspath(path))}}
+            )
 
     # ---- diagnostics: pull + wait ----
 
@@ -836,7 +716,6 @@ class LSPClient:
         abs_path = os.path.abspath(path)
         doc = self._docs.get(abs_path)
         sent_version = doc.version if doc else -1
-        settled_at_send = self._quiescent is not False
         try:
             result = await self._send_request_with_retry(
                 "textDocument/diagnostic", {"textDocument": {"uri": file_uri(abs_path)}},
@@ -849,10 +728,8 @@ class LSPClient:
             return
         if not isinstance(result, dict):
             return
-        if not (settled_at_send and self._quiescent is not False):
-            return  # asked or answered mid-load: rust-analyzer answers [] before reading the crate graph
         related = result.get("relatedDocuments")
-        reports = [(abs_path, result, sent_version)]
+        reports: list[tuple[str, Any, Optional[int]]] = [(abs_path, result, sent_version)]
         if isinstance(related, dict):
             # Related docs get the same send-anchored tagging: fresh only if unchanged since.
             reports += [(uri_to_path(uri), sub, None) for uri, sub in related.items()]
@@ -864,27 +741,23 @@ class LSPClient:
                 d.pull_version = d.version if tag is None else tag
 
     async def wait_for_diagnostics(self, path: str, version: int, *, mode: str = "document",
-                                   timeout: Optional[float] = None,
-                                   on_check_wait: Optional[Callable[[float], None]] = None) -> bool:
+                                   timeout: Optional[float] = None) -> bool:
         """Wait for fresh diagnostics for ``path`` at ``version``; True iff fresh data arrived in budget.
 
         ``mode`` is ``"document"`` (5s) or ``"full"`` (10s); ``timeout`` overrides the budget (how
         ``lsp.wait_timeout`` reaches the loop).  Callers must treat False as "no data", NOT "no errors" —
         the stores may still hold stale entries.  Never throws for servers lacking pull support.
-        A fresh native verdict on a saved version then waits for the save-triggered check (rust-analyzer's
-        cargo check), up to ``CHECK_WAIT`` beyond ``timeout``; ``on_check_wait`` is called with that hold's
-        ``time.monotonic()`` deadline when it starts (the turn end waits for the verdict that long).
         """
         if not (timeout is not None and timeout > 0):
             timeout = DIAGNOSTICS_FULL_WAIT if mode == "full" else DIAGNOSTICS_DOCUMENT_WAIT
-        now = asyncio.get_running_loop().time
+        now = asyncio.get_event_loop().time
         deadline = now() + timeout
         abs_path = os.path.abspath(path)
         # Document pull + push wait run concurrently.  A pull that settles without a fresh verdict
         # (push-only servers such as typescript-language-server reject it at once) is NOT re-sent:
         # re-sending it spun this loop hundreds of thousands of times per wait.  The push wait alone
         # then runs to the deadline.
-        pull = asyncio.create_task(self._pull_once_settled(abs_path)) if self._pull_supported else None
+        pull = asyncio.create_task(self._pull_document_diagnostics(abs_path)) if self._pull_supported else None
         push = asyncio.create_task(self._wait_for_fresh_push(abs_path, version, timeout))
         try:
             while True:
@@ -892,7 +765,7 @@ class LSPClient:
                     raise LSPProtocolError("server connection closed while waiting for diagnostics")
                 doc = self._docs.get(abs_path)
                 if doc and doc.fresh(version):
-                    break
+                    return True
                 remaining = deadline - now()
                 live = {t for t in (pull, push) if t is not None and not t.done()}
                 if remaining <= 0 or not live:
@@ -903,59 +776,6 @@ class LSPClient:
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
-        await self._await_check_settled(path, version, on_check_wait)
-        return True
-
-    async def _await_check_settled(self, path: str, version: int,
-                                   on_hold: Optional[Callable[[float], None]] = None) -> None:
-        """Hold a native verdict on a saved ``version`` until the check that save started has ended:
-        a prefixed check begun since the save, none still active, then ``PUSH_DEBOUNCE`` of quiet.  No
-        begin within ``CHECK_START_GRACE`` of the latest of the save, quiescence and the last check end
-        = none coming.  Capped at ``CHECK_WAIT``; the native verdict stands either way.  Returns at once
-        without a check prefix or when ``version`` was not saved (a snapshot or baseline sync)."""
-        abs_path, doc = self._saved_doc(path, version)
-        if doc is None:
-            return
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + CHECK_WAIT
-        if on_hold is not None:
-            on_hold(time.monotonic() + CHECK_WAIT)
-        while self._connection_is_open():
-            now = loop.time()
-            if self._check_begins > doc.save_check_begins and not self._checks_active:
-                while loop.time() < deadline and await self._await_push(PUSH_DEBOUNCE):
-                    pass  # the check's last push may trail its end
-                break
-            if now >= deadline:
-                eventlog.log_check_wait_expired(self.server_id, abs_path, CHECK_WAIT)
-                break
-            wake = deadline
-            if not self._checks_active:  # nothing begun since the save, nothing running
-                start_by = max(doc.saved_at, self._quiescent_since, self._check_last_end) + CHECK_START_GRACE
-                if now >= start_by:
-                    break
-                wake = min(wake, start_by)
-            self._check_event.clear()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._check_event.wait(), timeout=wake - now)
-        doc.check_disk_differs = _disk_differs(abs_path, doc.text)
-
-    def _saved_doc(self, path: str, version: int) -> tuple[str, Optional[_DocState]]:
-        """``path``'s absolute form and its state when a check may follow ``version`` (a check prefix,
-        and ``version`` was saved), else None."""
-        abs_path = os.path.abspath(path)
-        doc = self._docs.get(abs_path)
-        ok = self._check_prefix and doc is not None and doc.saved_version == version
-        return abs_path, doc if ok else None
-
-    async def _pull_once_settled(self, path: str) -> None:
-        """Pull once the server is not loading; pull again when it started loading mid-request
-        (that answer was dropped).  The caller's deadline cancels a server that never settles."""
-        while True:
-            await self._settled.wait()
-            await self._pull_document_diagnostics(path)
-            if self._quiescent is not False:
-                return
 
     async def _await_push(self, timeout: float) -> bool:
         """Block until the next publishDiagnostics or ``timeout``; True iff a push woke us."""
@@ -1026,41 +846,7 @@ class LSPClient:
             return []
         push = doc.push if not fresh_only or doc.fresh_push() else []
         pull = doc.pull if not fresh_only or doc.fresh_pull() else []
-        merged = _dedupe(push, pull)
-        return _check_filtered(doc, merged) if self._check_prefix else merged
-
-
-def _is_check_diag(d: Any) -> bool:
-    return isinstance(d, dict) and d.get("source") in CHECK_SOURCES
-
-
-def _code_at_start(d: dict[str, Any]) -> tuple[str, int, int]:
-    start = (d.get("range") or {}).get("start") or {}
-    return str(d.get("code")), start.get("line", 0), start.get("character", 0)
-
-
-def _check_filtered(doc: _DocState, diags: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Check diagnostics describe the file on disk: keep them only for a synced version that was saved
-    and still matched the disk when the check settled (another writer's errors, or a baseline sync's
-    unsaved text, are not this text's).  Drop a check diagnostic duplicating a native one (same code
-    at the same start: rustc and rust-analyzer both report E0308)."""
-    if doc.saved_version != doc.version or doc.check_disk_differs:
-        return [d for d in diags if not _is_check_diag(d)]
-    native = {_code_at_start(d) for d in diags if d.get("source") == NATIVE_SOURCE}
-    return [d for d in diags if not (_is_check_diag(d) and _code_at_start(d) in native)]
-
-
-def _read_disk(abs_path: str) -> Optional[str]:
-    """The file as ``open_file`` reads it; None when unreadable."""
-    try:
-        return Path(abs_path).read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return None
-
-
-def _disk_differs(abs_path: str, synced: str) -> bool:
-    """True when the file on disk is not the synced text (or cannot be read)."""
-    return _read_disk(abs_path) != synced
+        return _dedupe(push, pull)
 
 
 def _dedupe(*lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1074,9 +860,9 @@ def _dedupe(*lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _diagnostic_key(d: dict[str, Any]) -> str:
-    """Content-equality key: severity + code + source + message + range.  Shared with the manager's
-    cross-edit delta filter (``_diag_key``) so both layers agree on identity.  Range is included so an
-    identical error at a second site still surfaces as new (the manager line-shifts its baseline first)."""
+    """Content-equality key: severity + code + source + message + range.  Shared with the edit check's
+    cross-edit delta filter (``agent.lsp.edit_check``) so both layers agree on identity.  Range is included
+    so an identical error at a second site still surfaces as new (the check line-shifts its baseline first)."""
     rng = d.get("range") or {}
     start = rng.get("start") or {}
     end = rng.get("end") or {}
@@ -1088,5 +874,4 @@ def _diagnostic_key(d: dict[str, Any]) -> str:
     ])
 
 
-__all__ = ["CHECK_START_GRACE", "CHECK_WAIT", "DIAGNOSTICS_DOCUMENT_WAIT", "DIAGNOSTICS_FULL_WAIT", "INITIALIZE_TIMEOUT",
-           "LSPClient", "file_uri", "uri_to_path"]
+__all__ = ["DIAGNOSTICS_DOCUMENT_WAIT", "DIAGNOSTICS_FULL_WAIT", "INITIALIZE_TIMEOUT", "LSPClient", "file_uri", "uri_to_path"]

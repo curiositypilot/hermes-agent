@@ -61,21 +61,9 @@ def _redact(line, scrub):
     return redact_sensitive_text(line, force=True)
 
 
-def append_worker_note(path, pid, text):
-    """One owner-written line about this worker (its Kanban sandbox launch or exemption), in the
-    worker's own ``[pid N]`` form and redacted like its output. Never raises: the worker exists."""
-    try:
-        _append(path, f'[pid {pid}] ' + _redact(text if text.endswith('\n') else text + '\n', list))
-    except (OSError, ValueError) as exc:
-        logger.warning('managed worker log %s not written (%s)', path, type(exc).__name__)
-
-
-def drain_worker_stderr(stream, path, pid, scrub, tail=None):
+def drain_worker_stderr(stream, path, pid, scrub):
     """Thread body: read ``stream`` to EOF; ``scrub()`` returns this worker's exact secrets
-    (launch key, assignment secret) known so far. Never stops reading on a write failure.
-
-    ``tail`` (a bounded ``deque``) also receives each non-blank redacted line, so the owner can
-    name the cause of a worker that dies before its hello frame (that cause exists only here)."""
+    (launch key, assignment secret) known so far. Never stops reading on a write failure."""
     skipping = False
     warned = False
     try:
@@ -90,10 +78,7 @@ def drain_worker_stderr(stream, path, pid, scrub, tail=None):
             skipping = not whole
             try:
                 line = _redact(chunk.decode('utf-8', 'replace'), scrub)
-                kept = line if whole else line[:KEPT_LINE_CHARS] + ' [truncated]\n'
-                if tail is not None and kept.strip():
-                    tail.append(kept.rstrip('\r\n'))  # before the disk write, which may fail
-                _append(path, f'[pid {pid}] ' + kept)
+                _append(path, f'[pid {pid}] ' + (line if whole else line[:KEPT_LINE_CHARS] + ' [truncated]\n'))
             except (OSError, ValueError) as exc:
                 # Keep draining regardless: a child blocked on a full stderr pipe would wedge.
                 if not warned:

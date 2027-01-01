@@ -30,7 +30,8 @@ def cron_overview_lines() -> list[str]:
     from hermes_cli.cron import _next_run_row
     out += [f"  {_t('cron.current_jobs')}", "  " + "-" * 63]
     for job in jobs:
-        out.append(f"    {job['job_id'][:12]:<12} | {job['schedule']:<15} | {job.get('repeat', '?'):<8}")
+        paused = f" | {_t('cron.paused_tag')}" if job.get("state") == "paused" else ""
+        out.append(f"    {job['job_id'][:12]:<12} | {job['schedule']:<15} | {job.get('repeat', '?'):<8}{paused}")
         if job.get("skills"):
             out.append(f"      {_t('cron.skills', skills=', '.join(job['skills']))}")
         out.append(f"      {job.get('prompt_preview', '')}")
@@ -51,9 +52,11 @@ def cron_list_lines(*, include_disabled: bool = False) -> list[str]:
     from hermes_cli.cron import _next_run_row
     out = ["", _t("cron.list_header"), "-" * 80]
     for job in jobs:
+        # A pinned zone is part of what the expression means (`0 9 * * 1-5` is 09:00 THERE).
+        schedule = f"{job['schedule']} [{job['timezone']}]" if job.get("timezone") else job["schedule"]
         out += [f"  {_t('cron.id', job_id=job['job_id'])}", f"  {_t('cron.name', name=job['name'])}",
                 f"  {_t('cron.state', state=job.get('state', '?'))}",
-                f"  {_t('cron.schedule_repeat', schedule=job['schedule'], repeat=job.get('repeat', '?'))}",
+                f"  {_t('cron.schedule_repeat', schedule=schedule, repeat=job.get('repeat', '?'))}",
                 "  {}: {}".format(*_next_run_row(job)) if job.get("next_run_at") else f"  {_t('cron.next_run_na')}"]
         if job.get("skills"):
             out.append(f"  {_t('cron.skills', skills=', '.join(job['skills']))}")
@@ -73,7 +76,7 @@ def cron_list_lines(*, include_disabled: bool = False) -> list[str]:
 
 # /cron flag tables: flag -> opts key. Order-sensitive in _parse_cron_flags: bool flags never
 # consume a value; --repeat is int-validated separately.
-_CRON_BOOL_FLAGS = {"--clear-skills": "clear_skills", "--all": "all", "--inline": "inline"}
+_CRON_BOOL_FLAGS = {"--clear-skills": "clear_skills", "--all": "all"}
 _CRON_LIST_FLAGS = {"--skill": "skills", "--add-skill": "add_skills", "--remove-skill": "remove_skills"}
 _CRON_VALUE_FLAGS = {"--name": "name", "--deliver": "deliver", "--prompt": "prompt", "--schedule": "schedule"}
 
@@ -93,7 +96,7 @@ def _parse_cron_flags(tokens):
     opts = {
         "name": None, "deliver": None, "repeat": None, "prompt": None, "schedule": None,
         "skills": [], "add_skills": [], "remove_skills": [],
-        "clear_skills": False, "all": False, "inline": False, "positionals": []}
+        "clear_skills": False, "all": False, "positionals": []}
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -179,24 +182,20 @@ def _job_action_lines(subcommand: str, opts: dict) -> list[str]:
         return [_t("cron.usage_action", subcommand=subcommand)]
     job_id = positionals[0]
     action = "remove" if subcommand in {"remove", "rm", "delete"} else subcommand
-    prefix: list[str] = []
-    if action == "run":  # same route as `hermes cron run`: a chat-thread run dies with the chat
-        from hermes_cli.cron import chat_run_handoff
-        handled, prefix = chat_run_handoff(job_id, opts["inline"])
-        if handled:
-            return prefix
     result = _cron(action=action, job_id=job_id, reason="paused from /cron" if action == "pause" else None)
     if not result.get("success"):
-        return [*prefix, _t(f"cron.{action}_failed", error=result.get("error"))]
+        return [_t(f"cron.{action}_failed", error=result.get("error"))]
     if action == "remove":
         removed = result.get("removed_job", {})
+        from cron.session_notes import note_undo_removal
+        note_undo_removal(str(removed.get("id") or job_id), str(removed.get("name") or ""))
         return [_t("cron.removed", name=removed.get("name", job_id), job_id=job_id)]
     job = result["job"]
     if action == "run" and job.get("execution_skipped"):
         # A refused run-now (claim lost, paused, gone) must not read as accepted.
-        return [*prefix, _t("cron.did_not_run", name=job["name"], job_id=job_id, reason=job["execution_skipped"])]
+        return [_t("cron.did_not_run", name=job["name"], job_id=job_id, reason=job["execution_skipped"])]
     # One full template per action verb (cron.paused / cron.resumed / cron.triggered).
-    out = [*prefix, _t({"pause": "cron.paused", "resume": "cron.resumed", "run": "cron.triggered"}[action],
+    out = [_t({"pause": "cron.paused", "resume": "cron.resumed", "run": "cron.triggered"}[action],
               name=job["name"], job_id=job_id)]
     if action == "resume":
         out.append(f"  {_t('cron.next_run', value=job.get('next_run_at'))}")

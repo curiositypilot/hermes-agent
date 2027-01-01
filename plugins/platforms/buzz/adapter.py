@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 from gateway.platforms.base import (
     BasePlatformAdapter, CachedMedia, SendResult, cache_media_bytes_async,
 )
-from gateway.platforms.helpers import cancel_task
+from gateway.platforms.helpers import cancel_task, authorization_ready
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
 from plugins.platforms.buzz.buzz_cursors import _SEEN_CAP, BuzzCursorMixin
@@ -107,16 +107,8 @@ _PROFILE_NAME_TTL = 300.0
 # Inbound attachments download only after the gates pass and must match their declared NIP-94 size + SHA-256.
 _MAX_INBOUND_ATTACHMENTS = 4
 _MAX_INBOUND_ATTACHMENT_BYTES = 20 * 1024 * 1024
+_ATTACHMENT_DOWNLOAD_TIMEOUT = 30.0
 _MAX_ATTACHMENT_FILENAME_BYTES = 120
-_SAFE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
-
-
-def _is_buzz_voice_note(filename: str, mime_type: str) -> bool:
-    """The Buzz clients' own voice-note rule (block/buzz ``audio.ts``, buzz-app ``audioAttachment.ts``): a
-    ``voice-note-*`` upload that is audio, or the ``video/mp4`` envelope both clients re-package it into."""
-    name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
-    return name.startswith("voice-note-") and (mime.startswith("audio/") or (mime == "video/mp4" and name.endswith(".mp4")))
 
 
 def _safe_attachment_filename(value: str) -> str:
@@ -153,10 +145,7 @@ _WS_AUTH_TIMEOUT = 20.0
 # The library keepalive (ping_interval/ping_timeout below) should catch a dead relay first, but a relay-side
 # close the transport never surfaces (observed as a CLOSE_WAIT socket with the loop parked on recv, #98097)
 # leaves the gateway "connected" while inbound stops; this timeout forces the normal reconnect path instead.
-# Ping/pong frames never reach the frame iterator, so an idle but healthy relay looks the same: when the window
-# expires the watchdog probes with a ping first and reconnects only when no pong comes back in time.
 _WS_READ_IDLE_TIMEOUT = 300.0
-_WS_PING_PROBE_TIMEOUT = 20.0
 _WS_MAX_MESSAGE_BYTES = 2_000_000
 _WS_MEMBERSHIP_KIND = 44100  # Buzz channel-membership event — live DM discovery
 _WS_MEMBERSHIP_SUB_ID = "hermes-buzz-membership"
@@ -164,11 +153,8 @@ _WS_MEMBERSHIP_SUB_ID = "hermes-buzz-membership"
 _DEFAULT_CREDENTIALS_DIR = Path("~/.config/buzz").expanduser()
 # Buzz-hosted media is private to the community: same-relay URLs must be authenticated + localised for vision.
 _MEDIA_URL_PATTERN = r"https?://[^\s<>\[\]()]+/media/[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?(?:\?[^\s<>\[\]()]*)?"
-# Image ``![alt](url)`` and link ``[name](url)`` forms, URL plain or ``<url>`` (buzz-app writes the angle form).
 _MARKDOWN_MEDIA_RE = re.compile(
-    rf"!?\[(?P<alt>[^\]\n]*)\]\(\s*(?:<(?P<angle_url>{_MEDIA_URL_PATTERN})>|(?P<url>{_MEDIA_URL_PATTERN}))"
-    rf"(?:\s+[\"'][^\"']*[\"'])?\s*\)",
-    re.IGNORECASE,
+    rf"!\[(?P<alt>[^\]]*)\]\(\s*(?P<url>{_MEDIA_URL_PATTERN})(?:\s+[\"'][^\"']*[\"'])?\s*\)", re.IGNORECASE
 )
 _BARE_MEDIA_RE = re.compile(_MEDIA_URL_PATTERN, re.IGNORECASE)
 _MEDIA_PATH_RE = re.compile(r"^/media/(?P<sha>[0-9a-f]{64})(?P<ext>\.[a-z0-9]{1,10})?/?$", re.IGNORECASE)
@@ -206,15 +192,11 @@ def _find_relay_media_refs(text: str, relay_url: str) -> tuple[list[str], list[t
     replacements: list[tuple[int, int, str]] = []
     markdown_spans: list[tuple[int, int]] = []
     for match in _MARKDOWN_MEDIA_RE.finditer(text):
-        url = match.group("angle_url") or match.group("url")
+        url = match.group("url")
         if not _is_relay_media_url(url, relay_url):
             continue
         markdown_spans.append(match.span())
-        label = match.group("alt").strip()
-        # A voice note's transcript stands in for it; its filename would only be noise next to it.
-        if _is_buzz_voice_note(label, mimetypes.guess_type(label)[0] or ""):
-            label = ""
-        replacements.append((*match.span(), label))
+        replacements.append((*match.span(), match.group("alt").strip()))
         if url not in urls:
             urls.append(url)
     for match in _BARE_MEDIA_RE.finditer(text):
@@ -413,7 +395,7 @@ async def _exec_buzz(
     input_text: Optional[str] = None, timeout: float = _CLI_TIMEOUT,
 ) -> tuple[int, str, str]:
     """Run the buzz CLI (argv, never a shell) -> ``(rc, stdout, stderr)``. Key travels via env only."""
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
     env = hermes_subprocess_env()  # a third-party CLI: its own key only, never Hermes' credentials
     env["HOME"] = env["HERMES_REAL_HOME"]  # its own config and credentials file live under the user's HOME
     env["BUZZ_RELAY_URL"] = relay_url
@@ -1168,20 +1150,21 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 backoff = min(backoff * 2, 30.0)
 
     async def _ws_read_loop(self, websocket, subscriptions: dict[str, Optional[str]]) -> None:
-        """Read frames until the relay closes; a close or a silent read raises ConnectionError to reconnect."""
+        """Read frames until the relay closes; a close or an idle read raises ConnectionError to reconnect."""
         frame_iter = websocket.__aiter__()
         while True:
             read_task = asyncio.ensure_future(frame_iter.__anext__())
             try:
-                # wait_for() cancels and then waits for its awaitable to acknowledge the cancellation. A transport
-                # receive stuck below asyncio can ignore that forever (#112049), so the read is bounded by wait().
-                while not (await asyncio.wait({read_task}, timeout=_WS_READ_IDLE_TIMEOUT))[0]:
-                    if not await self._ws_answers_ping(websocket):
-                        raise ConnectionError(
-                            f"no WebSocket frame for {_WS_READ_IDLE_TIMEOUT:.0f}s; assuming the connection went silent"
-                        )
-                    # Pongs arrive through the same library reader as data frames: the read is alive, keep it.
-                    logger.debug("Buzz: WebSocket idle for %.0fs; relay answered ping", _WS_READ_IDLE_TIMEOUT)
+                done, _ = await asyncio.wait(
+                    {read_task}, timeout=_WS_READ_IDLE_TIMEOUT, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    # wait_for() cancels and then waits for its awaitable to acknowledge the cancellation.
+                    # A transport receive stuck below asyncio can ignore that cancellation forever, leaving the
+                    # adapter healthy-looking. Detach the read instead so the outer loop can close and reconnect.
+                    raise ConnectionError(
+                        f"no WebSocket frame for {_WS_READ_IDLE_TIMEOUT:.0f}s; assuming the connection went silent"
+                    )
                 raw = read_task.result()
             except StopAsyncIteration:
                 # A clean relay close is still a disconnect: raising sends it through the same
@@ -1189,7 +1172,6 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 raise ConnectionError("relay closed the WebSocket") from None
             finally:
                 if not read_task.done():
-                    # Detach the read instead of awaiting its cancellation so the outer loop can reconnect.
                     read_task.cancel()
                     read_task.add_done_callback(_consume_ws_read_task)
             try:
@@ -1199,27 +1181,6 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 continue
             if isinstance(message, list) and message:
                 await self._handle_ws_message(websocket, subscriptions, message)
-
-    @staticmethod
-    async def _ws_answers_ping(websocket) -> bool:
-        """True when the relay answers a ping within _WS_PING_PROBE_TIMEOUT; any failure counts as silent."""
-        ping = getattr(websocket, "ping", None)
-        if ping is None:
-            return False
-
-        async def probe() -> None:
-            pong_waiter = await ping()
-            await pong_waiter
-
-        probe_task = asyncio.ensure_future(probe())
-        # Same cancellation-hostage reasoning as the read: bound with wait(), detach on timeout.
-        try:
-            await asyncio.wait({probe_task}, timeout=_WS_PING_PROBE_TIMEOUT)
-        finally:
-            if not probe_task.done():
-                probe_task.cancel()
-                probe_task.add_done_callback(_consume_ws_read_task)
-        return probe_task.done() and not probe_task.cancelled() and probe_task.exception() is None
 
     async def _handle_ws_message(self, websocket, subscriptions: dict[str, Optional[str]], message: list) -> None:
         """Route one parsed relay frame (EVENT / CLOSED / NOTICE)."""
@@ -1402,7 +1363,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
                 size = int(fields.get("size", ""))
                 parsed = urlsplit(url)
                 parsed_hostname = parsed.hostname
-                parsed.port  # access validates malformed/non-numeric ports
+                _ = parsed.port  # access validates malformed/non-numeric ports
             except (TypeError, ValueError):
                 rejected += 1
                 continue
@@ -1429,12 +1390,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         return f"[{rejected if rejected <= 999 else '999+'} Buzz attachment(s) rejected as malformed or over limits.]"
 
     async def _download_attachment(self, metadata: dict) -> Optional[CachedMedia]:
-        """Download, integrity-check, and cache one authorized Buzz attachment.
-
-        The relay refuses anonymous media GET (401), so this signs through ``buzz media get`` like
-        ``_localize_inbound_media`` (port of NousResearch/hermes-agent#143275). ``_exec_buzz`` bounds
-        the CLI run and kills it on timeout, so no outer deadline here (a cancel would orphan the child).
-        """
+        """Download, integrity-check, and cache one authorized Buzz attachment."""
         url = metadata["url"]
         try:
             parsed_url = urlsplit(url)
@@ -1444,47 +1400,46 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         if parsed_url is None or parsed_url.scheme != "https" or origin not in self._attachment_origins:
             logger.warning("Buzz: refusing attachment from untrusted origin %s:%s", origin[0] or "<missing>", origin[1])
             return None
-        suffix = Path(metadata["filename"]).suffix
-        temp_name = f"buzz_{metadata['sha256'][:12]}{suffix if _SAFE_EXT_RE.fullmatch(suffix) else ''}"
+        import httpx
         try:
-            with tempfile.TemporaryDirectory(prefix="hermes-buzz-attach-") as temp_dir:
-                download_path = Path(temp_dir) / temp_name
-                code, _out, _err = await self._run_cli(["media", "get", "-o", str(download_path), url])
-                if code != 0 or not download_path.is_file():
-                    logger.warning("Buzz: attachment download failed (buzz media get exit %d)", code)
+            timeout = httpx.Timeout(_ATTACHMENT_DOWNLOAD_TIMEOUT)
+            async with (
+                asyncio.timeout(_ATTACHMENT_DOWNLOAD_TIMEOUT),
+                httpx.AsyncClient(follow_redirects=False, timeout=timeout, headers={"Accept-Encoding": "identity"}) as client,
+                client.stream("GET", url) as response,
+            ):
+                if response.status_code != 200:
+                    logger.warning("Buzz: attachment download returned HTTP %s", response.status_code)
                     return None
-                if download_path.stat().st_size != metadata["size"]:
-                    logger.warning("Buzz: attachment size does not match imeta")
-                    return None
-                data = await asyncio.to_thread(download_path.read_bytes)
-        except (OSError, ValueError) as exc:
+                if content_length := response.headers.get("content-length"):
+                    try:
+                        declared_response_size = int(content_length)
+                    except ValueError:
+                        return None
+                    if declared_response_size != metadata["size"]:
+                        logger.warning("Buzz: attachment Content-Length does not match imeta size")
+                        return None
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    data.extend(chunk)
+                    if len(data) > metadata["size"]:
+                        logger.warning("Buzz: attachment exceeded its declared size")
+                        return None
+        except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
             logger.warning("Buzz: attachment download failed: %s", exc)
             return None
         for bad, what in ((len(data) != metadata["size"], "size"), (hashlib.sha256(data).hexdigest() != metadata["sha256"], "SHA-256")):
             if bad:
                 logger.warning("Buzz: attachment %s does not match imeta", what)
                 return None
-        filename, mime_type = metadata["filename"], metadata["mime_type"]
-        if _is_buzz_voice_note(filename, mime_type) and not mime_type.lower().startswith("audio/"):
-            # The clients wrap a voice note in a video/mp4 envelope; cache it as audio so STT gets it.
-            filename, mime_type = f"{Path(filename).stem}.m4a", "audio/mp4"
         try:
-            return await cache_media_bytes_async(data, filename=filename, mime_type=mime_type)
+            return await cache_media_bytes_async(bytes(data), filename=metadata["filename"], mime_type=metadata["mime_type"])
         except (OSError, ValueError) as exc:
             logger.warning("Buzz: attachment cache write failed: %s", exc)
             return None
 
-    async def _cache_inbound_attachments(
-        self, metadata_items: list[dict], downloaded: Optional[list[dict]] = None,
-    ) -> list[CachedMedia]:
-        """Cache each attachment; append the metadata of every cached one to *downloaded* when given."""
-        cached: list[CachedMedia] = []
-        for metadata in metadata_items:
-            if (attachment := await self._download_attachment(metadata)) is not None:
-                cached.append(attachment)
-                if downloaded is not None:
-                    downloaded.append(metadata)
-        return cached
+    async def _cache_inbound_attachments(self, metadata_items: list[dict]) -> list[CachedMedia]:
+        return [a for m in metadata_items if (a := await self._download_attachment(m)) is not None]
 
     async def _handle_event(self, channel_id: str, state: dict, event: dict) -> None:
         """De-dupe, filter, and dispatch a single ``messages get`` event."""
@@ -1530,17 +1485,14 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Attachment fetch spends credentials: only the gateway's explicit ``True`` permits it (else fail closed).
         # The message still dispatches so GatewayRunner can apply denial/pairing.
         chat_type = "dm" if is_dm else "group"
-        fetch_allowed = bool(attachment_metadata) and self._is_sender_authorized(pubkey, chat_type, channel_id) is True
-        downloaded: list[dict] = []
-        attachments = await self._cache_inbound_attachments(attachment_metadata, downloaded) if fetch_allowed else []
+        fetch_allowed = bool(attachment_metadata) and await authorization_ready(self) and self._is_sender_authorized(pubkey, chat_type, channel_id) is True
+        attachments = await self._cache_inbound_attachments(attachment_metadata) if fetch_allowed else []
         if rejected_attachments:
             dispatch_text = f"{dispatch_text}\n{self._attachment_rejection_note(rejected_attachments)}".strip()
         if fetch_allowed and (failed := len(attachment_metadata) - len(attachments)):
             dispatch_text = f"{dispatch_text}\n[{failed} Buzz attachment(s) could not be downloaded or failed integrity checks.]".strip()
         message_type = MessageType.TEXT
-        if downloaded and all(_is_buzz_voice_note(m["filename"], m["mime_type"]) for m in downloaded):
-            message_type = MessageType.VOICE
-        elif attachments:
+        if attachments:
             # Mixed kinds use document semantics so an audio member is not mistaken for a voice note (STT).
             kinds = {attachment.kind for attachment in attachments}
             message_type = _ATTACHMENT_KIND_TYPES.get(next(iter(kinds)), MessageType.DOCUMENT) if len(kinds) == 1 else MessageType.DOCUMENT
@@ -1551,7 +1503,6 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             reply_to_text=reply_meta[1] if reply_meta else None, reply_to_author_id=reply_meta[0] if reply_meta else None,
             reply_to_is_own_message=reply_to_is_own, media_urls=[attachment.path for attachment in attachments],
             media_types=[attachment.media_type for attachment in attachments], message_type=message_type, raw_message=event,
-            cached_media_shas=frozenset(m["sha256"] for m in downloaded),
         )
 
     # ── DM classification: DMs leak in via ``channels list`` as "group"; a real channel's p-tag is only addressing ──
@@ -1716,11 +1667,9 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
 
     async def _localize_inbound_media(
         self, text: str, message_id: str, *, user_id: str = "", chat_type: Optional[str] = None, chat_id: Optional[str] = None,
-        cached_media_shas: frozenset[str] = frozenset(),
     ) -> tuple[str, list[str], list[str], MessageType]:
         """Authenticate and cache same-relay media refs in *text* (failures skipped per object). Spends our
-        credentials on a sender-chosen URL, so it runs only on the gateway's explicit ``True``. A ref whose
-        ``/media/<sha>`` the imeta path already cached (*cached_media_shas*) leaves the text but is not fetched again."""
+        credentials on a sender-chosen URL, so it runs only on the gateway's explicit ``True``."""
         urls, replacements = _find_relay_media_refs(text, self.relay_url)
         if not urls:
             return text, [], [], MessageType.TEXT
@@ -1732,14 +1681,10 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         media_urls: list[str] = []
         media_types: list[str] = []
         media_kinds: list[str] = []
-        already_cached = False
         from gateway.platforms.base import cache_media_bytes_async, validate_inbound_media_size
         for url in urls:
             path_match = _MEDIA_PATH_RE.fullmatch(urlsplit(url).path)
             if path_match is None:
-                continue
-            if path_match.group("sha").lower() in cached_media_shas:
-                already_cached = True
                 continue
             label = f"{path_match.group('sha')[:12]}{(path_match.group('ext') or '.bin').lower()}"
             try:
@@ -1768,7 +1713,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # Priority order: image > audio > video > any other kind.
         message_type = MessageType.TEXT if not media_kinds else next((mt for k, mt in _MEDIA_KIND_PRIORITY if k in media_kinds), MessageType.DOCUMENT)
         if not cleaned_text:
-            cleaned_text = "(attachment)" if media_urls or already_cached else "(Buzz media attachment unavailable)"
+            cleaned_text = "(attachment)" if media_urls else "(Buzz media attachment unavailable)"
         return cleaned_text, media_urls, media_types, message_type
 
     async def _dispatch_message(
@@ -1778,7 +1723,6 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         reply_to_author_id: Optional[str] = None, reply_to_is_own_message: bool = False,
         media_urls: Optional[list[str]] = None, media_types: Optional[list[str]] = None,
         message_type: MessageType = MessageType.TEXT, raw_message: Any = None,
-        cached_media_shas: frozenset[str] = frozenset(),
     ) -> None:
         """Build a MessageEvent and hand it to the base class handler."""
         if not self._message_handler:
@@ -1786,9 +1730,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         media_urls = list(media_urls or [])
         media_types = list(media_types or [])
         # Same-relay URL refs are localized in addition to the caller's imeta attachments (both explicit-True gated).
-        localized = await self._localize_inbound_media(
-            text, message_id, user_id=user_id, chat_type=chat_type, chat_id=chat_id, cached_media_shas=cached_media_shas,
-        )
+        localized = await self._localize_inbound_media(text, message_id, user_id=user_id, chat_type=chat_type, chat_id=chat_id)
         text, localized_urls, localized_types, localized_type = localized
         for path, mime in zip(localized_urls, localized_types):
             if path not in media_urls:

@@ -5,6 +5,8 @@ import sqlite3
 import time
 from typing import Any, Optional
 
+from hermes_cli.kanban_triage.hold import is_loop_parked, release_loop_park
+
 def inherit_creator_origin(
     conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str], *,
     created_at: int,
@@ -89,7 +91,7 @@ def _validate_children_graph(children: list) -> None:
 
 def decompose_triage_task(
     conn: sqlite3.Connection, task_id: str, *, root_assignee: Optional[str], children: list[dict],
-    author: Optional[str] = None, auto_promote: bool = True,
+    author: Optional[str] = None, auto_promote: bool = True, allow_loop_parked: bool = False,
 ) -> Optional[list[str]]:
     """Fan a triage task out into children and move the root to ``todo``; the root
     waits on every child and wakes (``ready``) when all are done.
@@ -97,13 +99,13 @@ def decompose_triage_task(
     ``children``: dicts of ``title`` (required), ``body``, ``assignee``,
     ``parents`` (indices into this list), optional workspace overrides.
     Returns child ids in input order, or None when the root is missing / not
-    in triage, or has already decomposed. Atomic: malformed entries abort fan-out.
+    in triage, is held for a person (unless ``allow_loop_parked``), or has already
+    decomposed. Atomic: malformed entries abort fan-out.
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready, get_task,
+        write_txn, recompute_ready,
     )
-    from hermes_cli.kanban_host_seal import refusal, seal
 
     if not children:
         return None
@@ -119,7 +121,7 @@ def decompose_triage_task(
             "SELECT id, status, tenant, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if root_row is None or root_row["status"] != "triage":
+        if root_row is None or root_row["status"] != "triage" or (not allow_loop_parked and is_loop_parked(conn, task_id)):
             return None
         # Dependency links alone do not imply lineage. The completion event is
         # committed with the graph, and survives re-triage or unlinking.
@@ -128,15 +130,10 @@ def decompose_triage_task(
             (task_id,),
         ).fetchone():
             return None
-        anchor = _worktree_children_anchor(root_row, children)
         child_ids = [
-            _insert_decomposed_child(conn, task_id, root_row, child, author, now, anchor)
+            _insert_decomposed_child(conn, task_id, root_row, child, author, now)
             for child in children
         ]
-        # A forged root (kanban_host_seal) must not get its children approved.
-        if refusal(conn, get_task(conn, task_id)) is None:
-            for cid in child_ids:
-                seal(conn, cid)
         # Sibling edges within the decomposed graph.
         for idx, child in enumerate(children):
             for p_idx in child.get("parents") or []:
@@ -162,6 +159,8 @@ def decompose_triage_task(
                 + ". Root will wake when all children complete.",
                 now,
             )
+        if allow_loop_parked:
+            release_loop_park(conn, task_id)
         _append_event(
             conn, task_id, "decomposed", {"child_ids": child_ids, "root_assignee": root_assignee},
         )
@@ -172,39 +171,19 @@ def decompose_triage_task(
     return child_ids
 
 
-def _worktree_children_anchor(root_row: sqlite3.Row, children: list[dict]) -> Optional[str]:
-    """Main repo of the root's workspace, when some worktree child needs one.
-
-    Only asks git when a child would otherwise store no path, so non-worktree
-    fan-outs never shell out inside the write transaction.
-    """
-    root_ws_kind = root_row["workspace_kind"] or "scratch"
-    if not any(
-        (c.get("workspace_kind") or root_ws_kind) == "worktree" and not c.get("workspace_path")
-        for c in children
-    ):
-        return None
-    from hermes_cli.kanban_db_workspace import main_repo_root
-
-    return main_repo_root(root_row["workspace_path"])
-
-
 def _insert_decomposed_child(
     conn: sqlite3.Connection, root_id: str, root_row: sqlite3.Row, child: dict,
-    author: Optional[str], now: int, worktree_anchor: Optional[str] = None,
+    author: Optional[str], now: int,
 ) -> str:
     """Insert one decomposed child as ``todo`` (linked under the root later so
     the dispatcher only ever sees a coherent graph); returns its id.
 
     Workspace: per-child override wins, else inherit the root's kind. Path
     inherits only when kinds match (a 'dir' child must not point at the
-    root's worktree) and NEVER verbatim for worktrees — siblings dispatch
-    concurrently and one shared checkout would put them all on the first
-    sibling's branch with no lock. A worktree child stores the root's main
-    repo (``worktree_anchor``) so dispatch materializes a fresh
-    ``<repo>/.worktrees/<child-id>`` per child even on a board with no
-    ``default_workdir``; with no git checkout to derive it from, it stays
-    unset and the board anchor applies.
+    root's worktree) and NEVER for worktree or scratch: siblings dispatch
+    concurrently, and leaving it unset gives each child its own directory
+    (``<repo>/.worktrees/<child-id>`` or ``workspaces/<child-id>``) instead of
+    the root's.
     """
     from hermes_cli.kanban_db import (
         _new_task_id, _canonical_assignee, _append_event,
@@ -214,8 +193,8 @@ def _insert_decomposed_child(
     child_ws_kind = child.get("workspace_kind") or root_ws_kind
     if child.get("workspace_path"):
         child_ws_path = child.get("workspace_path")
-    elif child_ws_kind == "worktree":
-        child_ws_path = worktree_anchor
+    elif child_ws_kind in ("worktree", "scratch"):
+        child_ws_path = None
     elif child_ws_kind == root_ws_kind:
         child_ws_path = root_row["workspace_path"]
     else:

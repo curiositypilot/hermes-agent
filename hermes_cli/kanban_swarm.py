@@ -22,7 +22,6 @@ import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_host_seal
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
@@ -35,7 +34,7 @@ class SwarmWorkerSpec:
     title: str
     body: str
     skills: list[str] = field(default_factory=list)
-    priority: Optional[int] = None
+    priority: int = 0
     max_runtime_seconds: Optional[int] = None
 
 
@@ -97,7 +96,6 @@ def _activate_root_inline(
     )
     if cur.rowcount != 1:
         return False
-    kanban_host_seal.record_finished(conn, root_id)
     run_id = kb._synthesize_ended_run(conn, root_id, outcome="completed", summary=summary, metadata=metadata)
     kb._append_event(
         conn, root_id, "completed", {"result_len": 0, "summary": summary[:400] or None}, run_id=run_id,
@@ -119,7 +117,7 @@ def create_swarm(
     created_by: str = "swarm-orchestrator",
     workspace_kind: Optional[str] = None,
     workspace_path: Optional[str] = None,
-    priority: Optional[int] = None,
+    priority: int = 0,
     idempotency_key: Optional[str] = None,
 ) -> SwarmCreated:
     """Atomically create a durable, immediately dispatchable Kanban swarm."""
@@ -168,7 +166,7 @@ def _create_swarm_uncommitted(
     conn: sqlite3.Connection, *, goal: str, workers: Iterable[SwarmWorkerSpec],
     verifier_assignee: str, synthesizer_assignee: str, root_title: Optional[str],
     verifier_title: str, synthesizer_title: str, tenant: Optional[str], created_by: str,
-    workspace_kind: Optional[str], workspace_path: Optional[str], priority: Optional[int], idempotency_key: Optional[str],
+    workspace_kind: Optional[str], workspace_path: Optional[str], priority: int, idempotency_key: Optional[str],
 ) -> SwarmCreated:
     """Create the swarm graph inside the caller's transaction: planning root
     (``blocked`` until the caller activates it), parallel workers, a verifier
@@ -218,7 +216,7 @@ def _create_swarm_uncommitted(
             body=(spec.body or "") + context_suffix,
             assignee=spec.profile,
             parents=[root],
-            priority=spec.priority if spec.priority is not None else priority,
+            priority=spec.priority or priority,
             skills=spec.skills or None,
             max_runtime_seconds=spec.max_runtime_seconds,
             **common,

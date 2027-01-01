@@ -19,7 +19,7 @@ import pytest
 
 from agent import relay_runtime
 from hermes_cli.observability import relay_shared_metrics
-from hermes_cli.observability import shared_metrics as store_module
+from hermes_cli.observability.shared_metrics import store as store_module
 from hermes_cli.observability import shared_metrics_contract as contract
 from hermes_cli.observability import shared_metrics_install_run as install_run
 from hermes_cli.observability import shared_metrics_process as process_metrics
@@ -177,10 +177,7 @@ def test_receipt_is_recorded_only_on_a_day_the_sender_can_ever_send(marks, monke
     from hermes_cli.observability.shared_metrics_sender import CONSENT_GATE_SQL, reconcile_send_consent
     from hermes_cli.sqlite_util import write_txn
 
-    # The store clock is patched below, but ``_stale`` reads the wall clock: anchor the receipt day
-    # near today so the receipt never ages past MAX_RECEIPT_AGE_SECONDS as the calendar moves on.
-    t0 = datetime.combine(datetime.now(UTC).date() - timedelta(days=1), datetime.min.time(),
-                          tzinfo=UTC)
+    t0 = datetime(2026, 10, 6, tzinfo=UTC)
     clock = {"now": t0 + timedelta(hours=9)}
     monkeypatch.setattr(store_module, "_utc_now", lambda: clock["now"])
     monkeypatch.setattr("hermes_cli.config.read_raw_config_readonly",

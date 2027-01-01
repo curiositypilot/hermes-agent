@@ -14,6 +14,7 @@ from gateway.control_socket import (
     GatewayControlServer,
     identify_gateway,
     query_gateway_control,
+    query_gateway_control_checked,
     resolve_client_socket_path,
     resolve_server_socket_path,
     windows_pipe_name,
@@ -65,25 +66,16 @@ def test_short_home_binds_in_home(tmp_path: Path):
         shutil.rmtree(short_root, ignore_errors=True)
 
 
-def test_long_home_uses_pointer_fallback(tmp_path: Path):
-    deep = tmp_path / ("x" * 120) / ".hermes"
-    deep.mkdir(parents=True)
-    bind, pointer = resolve_server_socket_path(deep)
-    assert bind != deep / "gateway.sock"
-    assert len(str(bind).encode()) <= 100
-    assert pointer == deep / "gateway.sock.path"
-
-
 def test_client_resolution_prefers_direct_then_pointer(home: Path, tmp_path: Path):
     assert resolve_client_socket_path(home) is None
     # pointer file to an existing socket-ish file
     target = tmp_path / "elsewhere.sock"
     target.touch()
-    (home / "gateway.sock.path").write_text(str(target))
+    (home / "gateway.sock.path").write_text(str(target), encoding="utf-8")
     assert resolve_client_socket_path(home) == target
-    # direct file wins over pointer
+    # A private direct file wins over the pointer.
     direct = home / "gateway.sock"
-    direct.touch()
+    direct.touch(mode=0o600)
     assert resolve_client_socket_path(home) == direct
 
 
@@ -124,6 +116,68 @@ def test_server_answers_identify_and_status(home: Path):
     ident, status = _run(scenario())
     assert ident == {"pid": 4242, "code_sha": "abc123", "protocol": 1}
     assert status == {"gateway_state": "running"}
+
+
+def test_identify_answers_from_identity_resolved_before_accepting(home: Path, monkeypatch):
+    """A fresh process's first ``identify`` must not pay the code-identity git walk inside the
+    client's deadline: the listener warms it before it accepts (a loaded Windows runner
+    stretched that walk past the 5 s identify budget)."""
+    from hermes_cli import version_info
+
+    resolved = []
+
+    def _resolve_once():
+        resolved.append(True)
+        return version_info.VersionInfo("1.2.3", "1.2.3", 0, "f" * 40, "main", "git")
+
+    monkeypatch.setattr(version_info, "_cached_version_info", None)
+    monkeypatch.setattr(version_info, "_stamp_or_none", _resolve_once)
+
+    async def scenario():
+        server = GatewayControlServer(home)
+        assert await server.start()
+        try:
+            resolved_at_start = len(resolved)
+            ident = await asyncio.get_running_loop().run_in_executor(None, lambda: identify_gateway(home))
+            return resolved_at_start, ident
+        finally:
+            await server.stop()
+
+    resolved_at_start, ident = _run(scenario())
+    assert resolved_at_start == 1
+    assert ident is not None and ident["code_sha"] == "f" * 40
+    assert len(resolved) == 1
+
+
+def test_process_record_is_built_before_the_listener_opens(home: Path, monkeypatch):
+    """The first psutil process probe (``_build_pid_record``) is the other cold cost of a fresh
+    ``identify``: the listener builds it before it opens, so no client's deadline pays it."""
+    from gateway import control_socket, status
+
+    order = []
+    real_record = status._build_pid_record
+    real_open = control_socket.GatewayControlServer._start_windows if sys.platform == "win32" \
+        else control_socket.GatewayControlServer._start_posix
+
+    def _record():
+        order.append("pid_record")
+        return real_record()
+
+    async def _open(self):
+        order.append("listener")
+        return await real_open(self)
+
+    monkeypatch.setattr(status, "_build_pid_record", _record)
+    monkeypatch.setattr(control_socket.GatewayControlServer,
+                        "_start_windows" if sys.platform == "win32" else "_start_posix", _open)
+
+    async def scenario():
+        server = GatewayControlServer(home)
+        assert await server.start()
+        await server.stop()
+
+    _run(scenario())
+    assert order[:2] == ["pid_record", "listener"], order
 
 
 def test_unknown_verb_and_malformed_request(home: Path):
@@ -301,7 +355,7 @@ def test_home_refusing_sockets_listens_on_private_fallback_both_clients_reach(sh
         assert await server.start()
         try:
             pointer = home / "gateway.sock.path"
-            target = Path(pointer.read_text(encoding="utf-8"))
+            target = Path(pointer.read_text(encoding="utf-8-sig"))
             assert server._bind_path == target and target.name == "control.sock"
             assert stat.S_IMODE(pointer.lstat().st_mode) == 0o600
             assert stat.S_IMODE(target.parent.lstat().st_mode) == 0o700
@@ -315,18 +369,47 @@ def test_home_refusing_sockets_listens_on_private_fallback_both_clients_reach(sh
     assert not (home / "gateway.sock.path").exists()
 
 
-def test_bind_refused_for_other_reasons_still_fails(short_home: Path, monkeypatch):
-    # A live sibling (EADDRINUSE) must keep failing loudly — no silent fallback
-    # that would let two gateways for one home both look healthy.
+@pytest.mark.parametrize("live", [True, False])
+def test_unstatable_socket_in_home_is_replaced_only_when_stale(short_home: Path, monkeypatch, live):
+    """Docker Desktop bind mount (#167097): a socket left by a killed container cannot be stat'ed,
+    yet bind() hits EADDRINUSE and unlink() removes it. A live sibling must keep failing loudly."""
+    import os
+
     home = short_home.resolve()  # match the server's resolved home (macOS /tmp -> /private/tmp)
-    attempts = _refusing_start_unix_server(monkeypatch, refuse_under=home, err=errno.EADDRINUSE)
+    path = str(home / "gateway.sock")
+    left = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    left.bind(path)
+    if live:
+        left.listen()
+    else:
+        left.close()
+    hidden = [True]
+    for name in ("lstat", "stat"):
+        def unstatable(p, *a, _real=getattr(os, name), **k):
+            if hidden[0] and os.fspath(p) == path:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+            return _real(p, *a, **k)
+        monkeypatch.setattr(os, name, unstatable)
+
+    def unlink(p, *a, _real=os.unlink, **k):
+        hidden[0] = hidden[0] and os.fspath(p) != path
+        return _real(p, *a, **k)
+    monkeypatch.setattr(os, "unlink", unlink)
 
     async def scenario():
-        server = GatewayControlServer(home)
-        return await server.start()
+        server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 13}})
+        if not await server.start():
+            return None
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, lambda: identify_gateway(home))
+        finally:
+            await server.stop()
 
-    assert _run(scenario()) is False
-    assert attempts == [str(home / "gateway.sock")]
+    try:
+        assert _run(scenario()) == (None if live else {"pid": 13})
+        assert hidden[0] is live  # the live listener's socket is never unlinked
+    finally:
+        left.close()
     assert not (home / "gateway.sock.path").exists()
 
 
@@ -460,9 +543,6 @@ def test_collect_fleet_versions_falls_back_to_state_file(tmp_path: Path, monkeyp
     monkeypatch.setattr(
         "gateway.control_socket.identify_gateway", lambda h, **kw: None
     )
-    # The stand-in "gateway" is this pytest process, whose venv may belong to another checkout
-    # (worktrees share the main venv); that would classify it "external", not the case under test.
-    monkeypatch.setattr("hermes_cli.update_receipt._gateway_code_root", lambda pid, home: None)
     (home / "gateway_state.json").write_text(
         json.dumps(
             {
@@ -579,44 +659,94 @@ def test_windows_pipe_query_is_bounded_when_the_peer_never_answers(home: Path, m
         released.set()
 
 
-def _bwrap_userns_available() -> bool:
-    import shutil
-    import subprocess
+def test_query_gateway_control_checked_distinguishes_absent_stale_from_post_connect_timeout(home: Path):
+    """Absent or stale sockets report ``reached=False`` (safe to start/retry); a live server that
+    times out or replies ``ok: false`` reports ``reached=True`` (do not retry non-idempotent verbs)."""
+    import threading
 
-    if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
-        return False
-    try:
-        return subprocess.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"],
-                              capture_output=True, timeout=10, check=False).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    # 1. Absent socket -> (None, False)
+    assert query_gateway_control_checked(home, "identify", timeout=0.5) == (None, False)
 
+    # 2. Stale (unlistening) Unix socket -> ConnectionRefusedError on connect -> (None, False)
+    bind, pointer = resolve_server_socket_path(home)
+    bind.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(bind))
+    if pointer is not None:
+        pointer.write_text(str(bind), encoding="utf-8")
+    assert resolve_client_socket_path(home) == bind
+    assert query_gateway_control_checked(home, "identify", timeout=0.5) == (None, False)
 
-@pytest.mark.skipif(not _bwrap_userns_available(), reason="needs bwrap + unprivileged user namespaces")
-def test_peer_from_another_user_namespace_is_refused(home: Path):
-    """A sandboxed Kanban worker (own user namespace, same UID) gets no answer even when it can
-    reach the socket path (a gateway restart re-binds a fresh inode under the worker's mask);
-    a same-namespace client still does."""
-    import subprocess
+    release = threading.Event()
+    calls = []
+
+    def slow_handler():
+        calls.append(1)
+        release.wait(5)
+        return {"done": True}
 
     async def scenario():
-        server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 11}})
+        server = GatewayControlServer(home, verb_handlers={"slow": slow_handler, "fast": lambda: {"ok": 1}})
         assert await server.start()
         try:
             loop = asyncio.get_running_loop()
-            same_ns = await loop.run_in_executor(None, lambda: identify_gateway(home))
-            path = str(resolve_client_socket_path(home))
-            client = ("import socket,sys;s=socket.socket(socket.AF_UNIX);s.settimeout(3);"
-                      f"s.connect({path!r});s.sendall(b'{{\"verb\":\"identify\",\"id\":1}}\\n');"
-                      "sys.stdout.write(s.recv(4096).decode())")
-            proc = await asyncio.create_subprocess_exec(
-                "bwrap", "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev",
-                sys.executable, "-c", client, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            out, _err = await asyncio.wait_for(proc.communicate(), timeout=20)
-            return same_ns, out
+            timed_out = await loop.run_in_executor(
+                None, lambda: query_gateway_control_checked(home, "slow", timeout=0.2)
+            )
+            unknown = await loop.run_in_executor(
+                None, lambda: query_gateway_control_checked(home, "no-such-verb", timeout=0.5)
+            )
+            ok = await loop.run_in_executor(
+                None, lambda: query_gateway_control_checked(home, "fast", timeout=0.5)
+            )
+            return timed_out, unknown, ok
         finally:
+            release.set()
             await server.stop()
 
-    same_ns, sandboxed_reply = _run(scenario())
-    assert same_ns == {"pid": 11}
-    assert sandboxed_reply == b""
+    timed_out, unknown, ok = _run(scenario())
+    assert len(calls) == 1
+    assert timed_out == (None, True)
+    assert unknown == (None, True)
+    assert ok == ({"ok": 1}, True)
+
+
+def test_query_windows_pipe_with_status_classifies_absent_vs_timeout(home: Path, monkeypatch):
+    """Windows pipe helper treats absent/inaccessible pipe as ``reached=False`` and timeout/hang
+    as ``reached=True``."""
+    import threading
+
+    from gateway import control_socket
+
+    monkeypatch.setattr(
+        "gateway.runtime_bootstrap_windows.query_runtime_control",
+        lambda *_a: (_ for _ in ()).throw(FileNotFoundError("runtime control pipe absent")),
+    )
+    assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5) == (None, False)
+
+    monkeypatch.setattr(
+        "gateway.runtime_bootstrap_windows.query_runtime_control",
+        lambda *_a: (_ for _ in ()).throw(PermissionError("runtime control pipe inaccessible")),
+    )
+    assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5) == (None, False)
+    assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5, require_absent_pipe=True) == (None, True)
+
+    monkeypatch.setattr(
+        "gateway.runtime_bootstrap_windows.query_runtime_control",
+        lambda *_a: (_ for _ in ()).throw(TimeoutError("runtime control deadline exceeded")),
+    )
+    assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5) == (None, True)
+
+    released = threading.Event()
+    monkeypatch.setattr(
+        "gateway.runtime_bootstrap_windows.query_runtime_control",
+        lambda *_a: (released.wait(10), b"")[1],
+    )
+    try:
+        assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.2) == (None, True)
+    finally:
+        released.set()
+
+    raw = b'{"ok":true,"result":{"pid":1}}\n'
+    monkeypatch.setattr("gateway.runtime_bootstrap_windows.query_runtime_control", lambda *_a: raw)
+    assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5) == (raw, True)

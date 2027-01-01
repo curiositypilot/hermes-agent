@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import argparse
 
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_constants as kc
 
 
 def _arg(*flags: str, **kw):
@@ -82,7 +80,7 @@ _TASK_ID = _arg("task_id")
 _TASK_IDS = _arg("task_ids", nargs="+")
 _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
-_PRIORITY = _arg("--priority", type=int, default=None, help="Priority 0–3, default inherits from parents")
+_PRIORITY = _arg("--priority", type=int, default=0, help="Priority tiebreaker")
 _RECLAIM_REASON = _reason("Human-readable reason (recorded on the reclaimed event)")
 _NOTIFY_TARGET = (
     _arg("--platform", required=True),
@@ -168,19 +166,13 @@ _SPECS = [
         _arg("--parent", action="append", default=[], help="Parent task id (repeatable)"),
         _arg("--workspace",
              help="scratch | worktree | worktree:<path> | dir:<path> (default: scratch; "
-                  "an explicit 'scratch' also opts out of a project-scoped board's project; "
-                  "dir:<git repo> becomes a worktree unless --allow-shared)"),
-        _arg("--allow-shared", dest="allow_shared", action="store_true",
-             help="Keep a dir:<git repo> workspace as a shared checkout instead of "
-                  "isolating it in a worktree (parallel workers may collide)"),
+                  "an explicit 'scratch' also opts out of a project-scoped board's project)"),
         _arg("--branch", help="Branch name for worktree tasks, e.g. wt/t6-wire"),
         _arg("--project",
              help="Link to a project (id or slug). Anchors the task's "
                   "worktree under the project's primary repo with a "
                   "deterministic branch. See `hermes project list`."),
         _TENANT,
-        _arg("--data-class", dest="data_class",
-             help="Data policy class for this task (defaults to the tenant policy, then kanban.data_policies.default)."),
         _PRIORITY,
         _arg("--triage", action="store_true",
              help="Park in triage — a specifier will flesh out the spec and promote to todo"),
@@ -201,7 +193,7 @@ _SPECS = [
                   f"circuit breaker. Trip on the Nth failure — e.g. --max-retries 1 blocks on the "
                   f"first failure (no retries), --max-retries 3 allows two retries. Omit to use "
                   f"the dispatcher's kanban.failure_limit config (default "
-                  f"{kb.DEFAULT_FAILURE_LIMIT})."),
+                  f"{kc.DEFAULT_FAILURE_LIMIT})."),
         _arg("--model", dest="model_override",
              help="Pin the worker to this model (passed as -m <model>) without "
                   "changing the profile's configured model. Combine with --provider "
@@ -209,16 +201,8 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
-        _arg("--complexity", type=str.upper, choices=list(kb.VALID_COMPLEXITIES),
-             help="Complexity label (S=small/localized, M=multi-file, L=broad/ambiguous, "
-                  "XL=research/architecture). "
-                  "With kanban.routing enabled and no --model pin, the dispatcher picks the "
-                  "worker model from this tier's list, skipping rate-limited providers."),
         _arg("--completion-contract", metavar="CONTRACT",
-             help="local-only, test:<command> (command must exit 0 in the card's workspace before "
-                  "done/review), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done. "
-                  "Default: local-only, or test:<repo test command> for a dir:/worktree: workspace whose "
-                  "command resolves (.hermes-test, Makefile test, pyproject pytest, package.json test)."),
+             help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -226,17 +210,11 @@ _SPECS = [
                   "complete (or the turn budget runs out, which blocks the card for "
                   "review). Best for open-ended cards one shot rarely finishes."),
         _arg("--goal-max-turns", type=int, metavar="N", dest="goal_max_turns",
-             help="Turn budget for --goal workers (default 20). Ignored without --goal."),
-        _arg("--initial-status", choices=sorted(kb.VALID_INITIAL_STATUSES), default="running",
+             help="Turn budget for --goal workers (default 250). Ignored without --goal."),
+        _arg("--initial-status", choices=sorted(kc.VALID_INITIAL_STATUSES), default="running",
              help="Initial card status. Use 'blocked' for cards "
                   "that require immediate human ops (R3 gate) "
                   "to skip the brief running-to-blocked transition."),
-        _arg("--until", metavar="YYYY-MM-DD[THH:MM]",
-             help="Create the card already Scheduled; the dispatcher wakes it on this date "
-                  "(local time; a bare date wakes at midnight)."),
-        _arg("--then", choices=["start", "ask"],
-             help="With --until: 'start' -> ready/todo and runs; 'ask' (default) -> sticky "
-                  "blocked for a human."),
         _json_flag(help="Emit JSON output"),
     ], help="Create a new task"),
     _cmd("swarm", [
@@ -254,13 +232,13 @@ _SPECS = [
     _cmd("list", [
         _arg("--mine", action="store_true", help="Filter by $HERMES_PROFILE as assignee"),
         _arg("--assignee"),
-        _arg("--status", choices=sorted(kb.VALID_STATUSES)),
+        _arg("--status", choices=sorted(kc.VALID_STATUSES)),
         _arg("--tenant"),
         _arg("--session",
              help="Filter by originating chat/agent session id (set on tasks created from inside an ACP loop)"),
         _arg("--archived", action="store_true", help="Include archived tasks"),
         _json_flag(),
-        _arg("--sort", choices=sorted(kb.VALID_SORT_ORDERS.keys()),
+        _arg("--sort", choices=sorted(kc.VALID_SORT_ORDERS.keys()),
              help="Sort order for listed tasks (default: priority)"),
         _arg("--workflow-template-id", metavar="ID", help="Restrict to tasks with this workflow_template_id"),
         _arg("--step-key", dest="current_step_key", metavar="KEY",
@@ -277,14 +255,6 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
-    _cmd("set-complexity", [
-        _TASK_ID,
-        _arg("complexity", help="S, M, L, XL (or 'none' to clear)"),
-    ], help="Set or clear a task's complexity label (drives kanban.routing tier selection on the next dispatch)"),
-    _cmd("route", [
-        _arg("task_id", nargs="?", help="Show the routing decision for this task (omit for tier availability only)"),
-        _json_flag(),
-    ], help="Show kanban.routing tiers, provider availability, and which model a task would get"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
@@ -303,7 +273,7 @@ _SPECS = [
     _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
     _cmd("claim", [
         _TASK_ID,
-        _arg("--ttl", type=int, default=kb.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
+        _arg("--ttl", type=int, default=kc.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
     ], help="Atomically claim a ready task (prints resolved workspace path)"),
     _cmd("comment", [
         _TASK_ID,
@@ -311,12 +281,6 @@ _SPECS = [
         _arg("--author", help="Author name (default: $HERMES_PROFILE or 'user')"),
         _arg("--max-len", type=int, help="Trim the stored comment body to this many characters"),
     ], help="Append a comment"),
-    _cmd("comment-redact", [
-        _TASK_ID,
-        _arg("comment_id", type=int, help="Comment id (as shown by 'show --json')"),
-        _arg("--pattern", help="Regex to replace with [redacted] (default: the built-in secret patterns)"),
-        _arg("--author", help="Actor recorded on the event (default: $HERMES_PROFILE or 'user')"),
-    ], help="Redact secrets in a stored comment (default: the built-in secret patterns)"),
     _cmd("attach", [
         _TASK_ID,
         _arg("path", help="Path to the local file to attach"),
@@ -344,19 +308,13 @@ _SPECS = [
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
         _arg("--result", help="Backfilled task result text for a done task"),
-        _arg("--completion-contract", metavar="CONTRACT",
-             help="Replace the completion gate: local-only, test:<command>, OWNER/REPO, or exact "
-                  "GitHub PR URL. Cannot be used on done/archived tasks or with --result; on a "
-                  "running task the worker's next complete/review sees stale ownership once."),
-        _arg("--tenant", help="Move the task to this tenant (refused on a running task; a restricted "
-                              "data class the old tenant gave it is pinned, never loosened)"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason (also appended as a comment)"),
         _bulk_ids("block"),
-        _arg("--kind", choices=sorted(kb.VALID_BLOCK_KINDS),
+        _arg("--kind", choices=sorted(kc.VALID_BLOCK_KINDS),
              help="Typed block reason. 'dependency' waits in todo (auto-promoted when "
                   "parents finish, no human); 'needs_input'/'capability' go to "
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
@@ -366,35 +324,15 @@ _SPECS = [
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
-        # nargs="+": words after the flag value are the note, so both
-        # `schedule ID "note" --until D` and `schedule ID --until D --then start note`
-        # parse (argparse cannot fill a nargs="*" positional after an option on 3.11).
-        _arg("--until", nargs="+", metavar="YYYY-MM-DD[THH:MM]",
-             help="Wake date (local time; a bare date wakes at midnight). Without it, "
-                  "'until YYYY-MM-DD' in the reason is the date; an undated card wakes "
-                  "as 'ask' after kanban.schedule_recheck_days."),
-        _arg("--then", nargs="+", metavar="start|ask",
-             help="On the wake date: 'start' -> ready (todo while parents are open) and the "
-                  "dispatcher runs it; 'ask' (default) -> sticky blocked for a human. "
-                  "Re-running schedule on a scheduled card moves its date."),
-        _arg("--wait-unit", nargs="+", metavar="UNIT",
-             help="Running systemd user unit to wait for: the card starts when the unit ends, or "
-                  "at --until (required, the fallback) if that comes first. Implies --then start."),
+        _arg("--until", metavar="ISO8601",
+             help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
+                  "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
-        _arg("--approve-host-run", action="store_true",
-             help="Also approve the card, as it reads now, to run outside the worker sandbox (the yes to a "
-                  "'Sandbox hold:' card; nothing else)"),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
-    _cmd("seal-existing", [
-        # SUPPRESS: a default here would overwrite `hermes kanban --board B seal-existing`.
-        _arg("--board", default=argparse.SUPPRESS, metavar="<slug>", help="Only this board (default: every board)"),
-        _arg("--dry-run", action="store_true", help="Print the cards; approve nothing"),
-    ], help="Approve every open card that runs outside the worker sandbox, except 'Sandbox hold:' cards "
-            "(once, before kanban.host_card_check is turned on)"),
     _cmd("request-review", [
         _TASK_ID,
         _arg("--summary", help="What was implemented and how it was verified — shown to the reviewer."),
@@ -426,15 +364,15 @@ _SPECS = [
     _cmd("dispatch", [
         _arg("--dry-run", action="store_true", help="Don't actually spawn processes; just print what would happen"),
         _arg("--max", type=int, help="Cap number of spawns this pass"),
-        _arg("--failure-limit", type=int, default=kbd.DEFAULT_FAILURE_LIMIT,
+        _arg("--failure-limit", type=int, default=kc.DEFAULT_FAILURE_LIMIT,
              help=f"Auto-block a task after this many consecutive non-success attempts "
-                  f"(spawn_failed, timed_out, or crashed; default: {kbd.DEFAULT_FAILURE_LIMIT})"),
+                  f"(spawn_failed, timed_out, or crashed; default: {kc.DEFAULT_FAILURE_LIMIT})"),
         _json_flag(),
     ], help="One dispatcher pass: reclaim stale, promote ready, spawn workers"),
     _cmd("daemon", [
         _arg("--interval", type=float, default=60.0, help="Seconds between dispatch ticks (default: 60)"),
         _arg("--max", type=int, help="Cap number of spawns per tick"),
-        _arg("--failure-limit", type=int, default=kbd.DEFAULT_FAILURE_LIMIT),
+        _arg("--failure-limit", type=int, default=kc.DEFAULT_FAILURE_LIMIT),
         _arg("--pidfile", help="Write the daemon's PID to this file on start"),
         _arg("--verbose", "-v", action="store_true", help="Log each tick's outcome to stdout"),
         # Escape hatch for hosts that truly cannot run the gateway; hidden from
@@ -449,21 +387,6 @@ _SPECS = [
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
-    _cmd("sandbox-selftest", [
-        _arg("--tenant", help="Also check this tenant's kanban.sandbox_rw_paths folders are writable and its "
-                              "kanban.sandbox_private_paths folders are its own copies"),
-        _arg("--card", metavar="ID", help="Also check this card's kanban.sandbox_ssh_keys: exactly those "
-                                          "keys are visible and the ssh client starts"),
-        _json_flag(),
-    ],
-         help="Build the kanban.sandbox=bwrap worker sandbox and check secrets are hidden and "
-              "git/uv/the Kanban CLI still work (exit 0 = safe to enable)"),
-    _cmd("egress-report", [
-        _arg("--tenant", help="Only this project"),
-        _json_flag(),
-    ],
-         help="Hosts sandboxed workers connected to, per project: first seen and connection count "
-              "(needs kanban.egress.mode: audit)"),
     _cmd("notify-subscribe", [
         _TASK_ID,
         *_NOTIFY_TARGET,
@@ -480,13 +403,12 @@ _SPECS = [
         _arg("--notifier-profile",
              help="Profile gateway that owns/delivers this subscription (default: active profile)"),
         # choices: single source of truth shared with the DB/watcher enum.
-        _arg("--delivery-mode", choices=kbn._NOTIFY_DELIVERY_MODES,
+        _arg("--delivery-mode", choices=kc.NOTIFY_DELIVERY_MODES,
              help="How the kanban-notifier reacts to terminal events for this "
                   "subscription: 'notify' (passive message only; default), "
                   "'notify+wake' (message AND wake the destination gateway agent so "
                   "it reads the full board context and replies in its own voice), or "
-                  "'wake' (wake the agent only, no passive message); 'origin' / 'origin_fail' "
-                  "are the batch-status modes chat-created cards get automatically. Omit to leave an "
+                  "'wake' (wake the agent only, no passive message). Omit to leave an "
                   "existing subscription's mode unchanged (new subs default to 'notify')."),
     ], help="Subscribe a gateway source to a task's terminal events (used by /kanban subscribe in the gateway adapter)"),
     _cmd("notify-list", [_arg("task_id", nargs="?"), _json_flag()],

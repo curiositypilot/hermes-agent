@@ -1,7 +1,7 @@
 """disk-cleanup plugin — auto-cleanup of ephemeral Hermes session files.
 
 ``pre_tool_call`` + ``post_tool_call`` silently track test/temp paths CREATED by write_file/patch/terminal;
-``on_session_end`` runs :func:`disk_cleanup.quick` on the test files its own run tracked;
+``on_session_end`` runs :func:`disk_cleanup.quick` when any test file was tracked this turn;
 ``/disk-cleanup`` exposes status / dry-run / quick / deep / track / forget.
 """
 
@@ -16,13 +16,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
+from hermes_constants import named_profile_home, named_profile_is_live
+
 from . import disk_cleanup as dg
 
 logger = logging.getLogger(__name__)
 
 
-# Test files newly tracked this turn, keyed by task_id (or session_id) so on_session_end deletes
-# only its own run's. Locked: post_tool_call fires concurrently on parallel calls.
+# Test files newly tracked this turn, keyed by task_id (or session_id) so on_session_end can
+# decide whether to run cleanup. Locked: post_tool_call fires concurrently on parallel calls.
 _recent_test_tracks: dict[str, set[str]] = {}
 _lock = threading.Lock()
 
@@ -99,7 +101,7 @@ def _on_post_tool_call(tool_name: str = "", args: Optional[dict[str, Any]] = Non
     """Auto-track ephemeral files THIS call created: a path from the call's final arguments that
     this call's own pre-call snapshot saw absent and that exists now. Paths seen only in terminal
     OUTPUT (a `find` or `ls` listing), or absent from the snapshot, carry no such proof and are
-    never tracked. Best-effort, never raises."""
+    never tracked. Best-effort; the hook dispatcher isolates errors."""
     extractor = _PATH_EXTRACTORS.get(tool_name)
     if not isinstance(args, dict) or extractor is None or not tool_call_id:
         return
@@ -116,18 +118,20 @@ def _on_post_tool_call(tool_name: str = "", args: Optional[dict[str, Any]] = Non
         category = dg.guess_category(p) if created else None
         if category is not None and dg.track(str(p), category, silent=True) and category == "test":
             with _lock:
-                _recent_test_tracks.setdefault(_owner(task_id, session_id), set()).add(str(p.resolve()))
+                _recent_test_tracks.setdefault(_owner(task_id, session_id), set()).add(str(p))
 
 
-def _on_session_end(session_id: str = "", task_id: str = "", **_: Any) -> None:
-    """Delete only the test files THIS run created: gateway chats, subagents and cron share the
-    process and the profile's tracked.json, and another run may still be using its files."""
+def _on_session_end(
+    session_id: str = "", completed: bool = True, interrupted: bool = False, **_: Any) -> None:
+    """Run quick cleanup if any test files were tracked during this turn."""
+    # Drain the session bucket plus every task-scoped bucket (subagents record into their own).
     with _lock:
-        own = _recent_test_tracks.pop(_owner(task_id, session_id), None)
-    if not own:
+        had_tracks = bool(_recent_test_tracks.pop(session_id or "default", None) or _recent_test_tracks)
+        _recent_test_tracks.clear()
+    if not had_tracks:
         return
     try:
-        summary = dg.quick(own_tests=own)
+        summary = dg.quick()
     except Exception as exc:
         logger.debug("disk-cleanup quick cleanup failed: %s", exc)
         return
@@ -223,7 +227,14 @@ def _handle_slash(raw_args: str) -> Optional[str]:
     handler = _SUBCOMMANDS.get(argv[0])
     if handler is None:
         return f"Unknown subcommand: {argv[0]}\n\n{_HELP_TEXT}"
-    return handler(argv)
+    try:
+        return handler(argv)
+    except FileNotFoundError as exc:
+        # A session still bound to a deleted/renamed profile: the state boundary refused to recreate it.
+        home = named_profile_home(dg.get_hermes_home())
+        if home is None or named_profile_is_live(home):
+            raise
+        return f"Profile '{home.name}' no longer exists; disk-cleanup stopped (files it already removed stay removed). {exc}"
 
 
 def register(ctx) -> None:

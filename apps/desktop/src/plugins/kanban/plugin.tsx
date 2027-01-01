@@ -37,17 +37,17 @@ import { $newTaskLane, useKanban } from './ui'
 
 // Live "N running / ready" pill — one glance at fleet activity from anywhere,
 // clicks through to the board. Reads the per-status counts (`/stats`), not the
-// board: it renders on every page, and a busy board's done history made each
-// poll a multi-MB fetch. Hidden when nothing is in flight (or unloaded).
+// board: it is on every page, and a long-lived board is megabytes per event.
+// Hidden when nothing is in flight (or unloaded).
 function KanbanCount() {
   const k = useKanban()
   const scope = useKanbanScope()
   const slug = useValue($boardSlug)
 
-  // Under the board key prefix: the page's socket and mutation invalidations
-  // refresh it too; slow socketless heartbeat.
+  // Under the board key prefix, so the socket and every board edit refresh it
+  // with the page; slow socketless heartbeat.
   const { data: stats } = useQuery({
-    queryFn: fetchStats,
+    queryFn: () => fetchStats(slug),
     queryKey: statsKey(scope, slug),
     refetchInterval: 60_000
   })
@@ -56,7 +56,7 @@ function KanbanCount() {
     return null
   }
 
-  const count = (name: string) => stats.by_status?.[name] ?? 0
+  const count = (name: string) => stats.by_status[name] ?? 0
   const active = count('running') + count('ready')
 
   if (active === 0) {

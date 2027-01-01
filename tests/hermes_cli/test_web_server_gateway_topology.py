@@ -45,6 +45,21 @@ class TestProfilePlatformPorts:
         }
         assert _profile_platform_ports(tmp_path, runtime) == {"msgraph_webhook": 8646}
 
+    def test_a_plugin_platforms_published_bound_port_is_read_without_loading_plugins(self, tmp_path, monkeypatch):
+        # A parked or cold profile's plugin platform (WeCom callback): the gateway stamped the port it
+        # actually bound; the dashboard reports it and never touches that profile's plugin registry.
+        def no_registry(*_a, **_k):
+            raise AssertionError("the dashboard must not load or materialize a profile's plugins")
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", no_registry)
+        monkeypatch.setattr("gateway.platform_registry.platform_registry.get", no_registry)
+        runtime = {"platforms": {
+            "wecom_callback": {"state": "connected", "listener_base": "http://127.0.0.1:9876"},
+            "telegram": {"state": "connected"},
+            "webhook": {"state": "connected", "listener_base": "http://127.0.0.1:7777"},
+        }}
+        assert _profile_platform_ports(tmp_path, runtime) == {"wecom_callback": 9876, "webhook": 7777}
+
 
 # ---------------------------------------------------------------------------
 # _collect_profile_gateway_topology
@@ -279,13 +294,8 @@ class TestStatusEndpointTopology:
         except ImportError:
             pytest.skip("fastapi/starlette not installed")
 
-        import hermes_state
-        from hermes_constants import get_hermes_home
         from hermes_cli.web_server import app, _SESSION_HEADER_NAME, _SESSION_TOKEN
 
-        monkeypatch.setattr(
-            hermes_state, "DEFAULT_DB_PATH", get_hermes_home() / "state.db"
-        )
         self.client = TestClient(app)
         self.client.headers[_SESSION_HEADER_NAME] = _SESSION_TOKEN
 
@@ -882,10 +892,10 @@ class TestStatusEndpointTopology:
         platforms = resp.json()["gateway_platforms"]
         assert "coder:telegram" not in platforms
 
-    def test_profile_names_and_mode_wait_for_sign_in_when_auth_gated(self, monkeypatch):
-        # Fork divergence from upstream's Hermes Cloud contract (#60585 there): a gated
-        # dashboard is reachable from the LAN, so a signed-out caller gets no profile
-        # names or gateway mode either.
+    def test_profile_names_and_mode_public_when_auth_gated(self, monkeypatch):
+        # Profile NAMES + gateway_mode are low-sensitivity product surface: the
+        # Hermes Cloud Portal reads /api/status over the network (a gated bind)
+        # to render the profile list, so they must survive the auth gate.
         monkeypatch.setattr(
             _web_server_gateway, "_collect_profile_gateway_topology",
             lambda: {
@@ -899,9 +909,9 @@ class TestStatusEndpointTopology:
             resp = self.client.get("/api/status")
             assert resp.status_code == 200
             data = resp.json()
-            assert "profiles" not in data
-            assert "gateway_mode" not in data
-            # The per-gateway detail (host ports = recon) stays gated too,
+            assert data["profiles"] == ["default", "coder"]
+            assert data["gateway_mode"] == "multiplex"
+            # But the per-gateway detail (host ports = recon) stays gated,
             # alongside hermes_home / gateway_pid.
             assert "gateways" not in data
             assert "hermes_home" not in data

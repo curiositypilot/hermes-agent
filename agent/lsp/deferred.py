@@ -2,7 +2,7 @@
 
 ``write_file`` / ``patch`` return as soon as the bytes are on disk and verified; the language server
 check runs on the LSP loop (``agent.lsp.edit_check``).  Its verdict is queued here under the session
-that made the edit (bound by ``tools.file_tools`` around the write) and handed to that session's agent
+that made the edit (bound by ``tools.builtin.files.tool`` around the write) and handed to that session's agent
 at its next tool result, or its next user turn when no tool runs again
 (``agent.plugin_live_notes``: a new row not yet flushed, so no cached byte moves).
 
@@ -12,17 +12,16 @@ older baseline, so an error the first edit introduced is still reported unless t
 A verdict must not be lost when the edit was the turn's last tool call (a one-shot ``-q`` run has no
 next turn): checks still running are tracked per session (:func:`track_pending`), and before the turn's
 final answer is accepted :func:`settle_for_agent` waits for them (bounded) and returns every verdict
-still undelivered, which ``agent.turn_stop_gates`` hands to the model as a new message.  A check held
-for rust-analyzer's cargo check (:func:`hold_until`) extends that bound to the hold's own deadline.
+still undelivered, which ``agent.turn_stop_gates`` hands to the model as a new message.
 """
 from __future__ import annotations
 
 import contextlib
 import threading
-import time
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 _OWNER: ContextVar[Optional[str]] = ContextVar("hermes_lsp_deferred_owner", default=None)
@@ -44,8 +43,9 @@ class _Note:
 _QUEUED: OrderedDict[str, OrderedDict[str, _Note]] = OrderedDict()
 # owner -> tokens of its checks still running (their verdict lands in _QUEUED or nowhere)
 _PENDING: dict[str, set[object]] = {}
-# owner -> latest ``time.monotonic()`` deadline of a running check's cargo-check hold
-_HOLD_UNTIL: dict[str, float] = {}
+# abs path -> digest of what write_file / patch last wrote there, newest last
+_LAST_WRITTEN: OrderedDict[str, str] = OrderedDict()
+_MAX_WRITTEN = 512
 
 
 @contextlib.contextmanager
@@ -96,15 +96,46 @@ def restore(owner: Optional[str], path: str, notes) -> None:
             post(owner, path, note.text, note.baseline_text)
 
 
+def record_write(path: str, text: str) -> None:
+    """Remember what a file tool (any session) just wrote to ``path``."""
+    from agent.lsp.edit_check import _digest
+    digest = _digest(text)
+    with _LOCK:
+        _LAST_WRITTEN.pop(path, None)
+        _LAST_WRITTEN[path] = digest
+        excess = len(_LAST_WRITTEN) - _MAX_WRITTEN
+        if excess > 0:  # oldest first, never a path a queued verdict still needs
+            queued = {p for notes in _QUEUED.values() for p in notes}
+            for old in [p for p in _LAST_WRITTEN if p not in queued][:excess]:
+                del _LAST_WRITTEN[old]
+
+
+def _changed_outside_file_tools(path: str) -> bool:
+    """True iff ``path`` no longer holds what the last ``write_file`` / ``patch`` wrote to it: a shell
+    command, script or editor changed it since, or it is gone, so a verdict about it describes code
+    the agent no longer has.  A later file-tool edit, by any session, keeps the verdict (that edit's
+    own check decides what it fixed)."""
+    with _LOCK:
+        digest = _LAST_WRITTEN.get(path)
+    if digest is None:
+        return False
+    from agent.lsp.edit_check import _digest
+    try:
+        return _digest(Path(path).read_text(encoding="utf-8-sig", errors="replace")) != digest
+    except OSError:
+        return True
+
+
 def pop_notes(*owners: Optional[str]) -> list[tuple[str, str]]:
-    """Every queued ``(path, text)`` for ``owners``, oldest first, and clear them."""
-    out: list[tuple[str, str]] = []
+    """Every queued ``(path, text)`` for ``owners``, oldest first, and clear them; notes about a file
+    changed outside the file tools since are dropped."""
+    taken: list[tuple[str, _Note]] = []
     with _LOCK:
         for owner in dict.fromkeys(o for o in owners if o):
             notes = _QUEUED.pop(owner, None)
             if notes:
-                out.extend((path, note.text) for path, note in notes.items())
-    return out
+                taken.extend(notes.items())
+    return [(path, note.text) for path, note in taken if not _changed_outside_file_tools(path)]
 
 
 def track_pending(owner: str) -> object:
@@ -123,19 +154,6 @@ def settled(owner: str, token: object) -> None:
             tokens.discard(token)
             if not tokens:
                 del _PENDING[owner]
-                _HOLD_UNTIL.pop(owner, None)
-        _SETTLED.notify_all()
-
-
-def hold_until(owner: str, deadline: float) -> None:
-    """A check of ``owner``'s waits for a save-triggered check (rust-analyzer's cargo check) until
-    ``deadline`` (``time.monotonic()``): a turn end waits for its verdict that long, not just
-    ``TURN_END_WAIT``, or a last-edit borrow error would reach no one (a one-shot has no next turn)."""
-    with _SETTLED:
-        now = time.monotonic()
-        for stale in [o for o, until in _HOLD_UNTIL.items() if until <= now]:
-            del _HOLD_UNTIL[stale]
-        _HOLD_UNTIL[owner] = max(deadline, _HOLD_UNTIL.get(owner, 0.0))
         _SETTLED.notify_all()
 
 
@@ -145,19 +163,13 @@ def _owners(agent: Any) -> tuple[Optional[str], ...]:
 
 
 def settle_for_agent(agent: Any, timeout: float = TURN_END_WAIT) -> list[tuple[str, str]]:
-    """Turn end: wait up to ``timeout`` (or a running check's later :func:`hold_until` deadline) for
-    ``agent``'s running checks, then pop every undelivered ``(path, text)`` verdict.  Returns at once
-    when nothing is running."""
+    """Turn end: wait up to ``timeout`` for ``agent``'s running checks, then pop every undelivered
+    ``(path, text)`` verdict.  Returns at once when nothing is running."""
     owners = [o for o in dict.fromkeys(_owners(agent)) if o]
     if not owners:
         return []
-    end = time.monotonic() + timeout
     with _SETTLED:
-        while any(_PENDING.get(o) for o in owners):
-            remaining = max([end, *(_HOLD_UNTIL.get(o, 0.0) for o in owners)]) - time.monotonic()
-            if remaining <= 0:
-                break
-            _SETTLED.wait(remaining)
+        _SETTLED.wait_for(lambda: not any(_PENDING.get(o) for o in owners), timeout=timeout)
     return pop_notes(*owners)
 
 
@@ -172,5 +184,5 @@ def forward_to_agent(agent: Any) -> None:
         queue_plugin_notice(agent, f"lsp:{path}", text)
 
 
-__all__ = ["TURN_END_WAIT", "bind_owner", "current_owner", "forward_to_agent", "hold_until", "pop_notes", "post",
+__all__ = ["TURN_END_WAIT", "bind_owner", "current_owner", "forward_to_agent", "pop_notes", "post", "record_write",
            "restore", "settle_for_agent", "settled", "take", "track_pending"]

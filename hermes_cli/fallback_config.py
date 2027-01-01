@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
-import math
-import time
-from contextlib import contextmanager
-from contextvars import ContextVar
-from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# The retry loop's longest Retry-After wait: a candidate benched for less still gets its chance.
-_BENCH_SKIP_FLOOR_S = 600
+# Fingerprints (sha256 of the dropped-entry descriptions) of configs already warned
+# about. ``get_fallback_chain`` runs on per-turn hot paths (gateway, TUI, cron, aux client),
+# so warning per call would spam once per turn; warn once per distinct set of rejections,
+# and again when that set changes.
+_WARNED_DROPPED_FINGERPRINTS: set[str] = set()
 
 
 def _normalized_base_url(value: Any) -> str:
@@ -62,47 +61,17 @@ def resolve_entry_api_key(entry: dict[str, Any] | None) -> str | None:
     return None
 
 
-def benched_pool_until(provider: str, model: str, pool: Any = None) -> float | None:
-    """Epoch at which *provider*'s credential pool reopens for *model* when every credential sits
-    in a cooldown longer than the retry loop's longest wait (``math.inf`` when no reopen time is
-    known); None when the candidate is usable or has no pool credentials.
-
-    The one "candidate is benched" rule for every fallback walker: the in-loop ladder
-    (``agent.chat_completion_helpers._candidate_pool_exhausted``, #89401) and the resolve-time
-    walkers (``skip_benched_entry``). *pool* is reused only when it belongs to *provider*.
-    """
-    provider = (provider or "").strip().lower()
-    if pool is None or (getattr(pool, "provider", "") or "").strip().lower() != provider:
-        try:
-            from agent.credential_pool import load_pool
-            pool = load_pool(provider)
-        except Exception:  # an unreadable pool must not drop the candidate: treat it as usable
-            logger.debug("benched check: could not load the %s pool", provider, exc_info=True)
-            return None
-    if pool is None or not pool.has_credentials() or pool.has_available(model=model):
-        return None
-    until = pool.next_available_at(model=model)
-    if until is None:
-        return math.inf
-    return until if until - time.time() > _BENCH_SKIP_FLOOR_S else None
-
-
-def skip_benched_entry(entry: dict[str, Any], provider: str, model: str) -> bool:
-    """True (logged) when a resolve-time fallback entry's credential pool is benched.
-
-    Without this check a benched OAuth pool still resolves through the singleton-token rung
-    (``runtime_provider._ladder_rungs``) and the run spends a call on the account that just
-    refused it. An entry carrying its own key does not use the pool and is never skipped.
-    """
-    if resolve_entry_api_key(entry):
-        return False
-    until = benched_pool_until(provider, model)
-    if until is None:
-        return False
-    ends = "an unknown time" if math.isinf(until) else (
-        datetime.fromtimestamp(until, UTC).strftime("%Y-%m-%d %H:%M:%SZ"))
-    logger.info("Fallback skip: %s/%s credential pool is benched until %s", provider, model, ends)
-    return True
+def fallback_entry_runtime_kwargs(entry: dict[str, Any]) -> dict[str, Any]:
+    """``resolve_runtime_provider`` kwargs for one fallback entry: its provider pin, model, ``base_url``
+    and :func:`resolve_entry_api_key`. The one shape every resolution-time walker (CLI, gateway, TUI,
+    cron) and ``hermes fallback check`` resolve an entry with, so a readiness verdict is the switch's."""
+    kwargs: dict[str, Any] = {
+        "requested": str(entry.get("provider") or "").strip(), "target_model": str(entry.get("model") or "").strip()}
+    if entry.get("base_url"):
+        kwargs["explicit_base_url"] = entry["base_url"]
+    if entry_key := resolve_entry_api_key(entry):
+        kwargs["explicit_api_key"] = entry_key
+    return kwargs
 
 
 def effective_runtime_provider(
@@ -116,7 +85,7 @@ def effective_runtime_provider(
     that persist ``runtime["provider"]`` as the agent identity therefore label
     sessions/billing rows ``custom`` instead of the configured provider name —
     while the manual ``/model`` switch path correctly persists the named id
-    (#98739). Same class as the delegation fix in ``tools/delegate_tool.py``.
+    (#98739). Same class as the delegation fix in ``agent/subagents/spawn.py``.
 
     Returns the entry's requested identity when the resolved provider is the
     bare ``custom`` class; a genuinely ad-hoc endpoint (requested provider IS
@@ -148,21 +117,83 @@ def pre_agent_fallback_notice(
 
 
 
-def _iter_fallback_entries(raw: Any) -> list[dict[str, Any]]:
-    candidates = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+def _is_blank(entry: Any) -> bool:
+    return entry is None or entry == {} or (isinstance(entry, str) and not entry.strip())
+
+
+def _fallback_candidates(key: str, raw: Any) -> list[tuple[str, Any]]:
+    """Declared entries before normalization, each with its config location (``key[i]``): a lone
+    dict is one entry, a list is many, and any other scalar is one (unusable) declared entry.
+    ``None``, ``{}`` and a blank string declare nothing, matching how ``hermes config`` reads an
+    unconfigured fallback."""
+    if not isinstance(raw, list):
+        return [] if _is_blank(raw) else [(key, raw)]
+    return [(f"{key}[{index}]", entry) for index, entry in enumerate(raw) if not _is_blank(entry)]
+
+
+def _dropped_description(where: str, entry: Any) -> str | None:
+    """Why the entry at ``where`` is dropped, or ``None`` when it is usable. Names the location,
+    the rejected field and the reason, never the entry's values: a dropped entry can still carry
+    an inline credential in any shape (an unquoted numeric ``api_key`` included)."""
+    if not isinstance(entry, dict):
+        kind = "a string" if isinstance(entry, str) else f"a {type(entry).__name__}"
+        return f"{where}: {kind}, not a {{provider, model}} mapping"
+    missing = [
+        key for key in ("provider", "model") if not str(entry.get(key) or "").strip()
+    ]
+    if not missing:
+        return None
+    return f"{where}: missing {' and '.join(repr(key) for key in missing)}"
+
+
+def describe_dropped_fallback_entries(config: dict[str, Any] | None) -> list[str]:
+    """Declared fallback entries (both config keys) that normalization drops, each named by
+    location and reason (no entry values). Empty when nothing is declared or everything declared
+    is usable. Used by the CLI to distinguish 'nothing declared' from 'declared but 0 usable'."""
+    config = config or {}
+    return [
+        description
+        for key in ("fallback_providers", "fallback_model")
+        for where, entry in _fallback_candidates(key, config.get(key))
+        if (description := _dropped_description(where, entry)) is not None
+    ]
+
+
+def _warn_dropped_once(dropped: list[str]) -> None:
+    """Warn about dropped entries once per profile home per distinct set of rejections (see
+    ``_WARNED_DROPPED_FINGERPRINTS``): one process serving several profiles warns each of them.
+    The descriptions carry no entry values, so neither the log nor the set holds a credential."""
+    from hermes_constants import hermes_home_key
+
+    fingerprint = hashlib.sha256("\n".join([hermes_home_key(), *dropped]).encode()).hexdigest()
+    if fingerprint in _WARNED_DROPPED_FINGERPRINTS:
+        return
+    _WARNED_DROPPED_FINGERPRINTS.add(fingerprint)
+    noun = "entry" if len(dropped) == 1 else "entries"
+    logger.warning(
+        "Ignoring %d unusable fallback %s declared in config: %s. Each entry must be a "
+        "mapping with non-empty 'provider' and 'model' keys; a string entry must be a "
+        "{provider, model} mapping.",
+        len(dropped), noun, "; ".join(dropped),
+    )
+
+
+def _iter_fallback_entries(key: str, raw: Any) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
-    for entry in candidates:
-        if not isinstance(entry, dict):
+    dropped: list[str] = []
+    for where, entry in _fallback_candidates(key, raw):
+        if (description := _dropped_description(where, entry)) is not None:
+            dropped.append(description)
             continue
         provider = str(entry.get("provider") or "").strip()
         model = str(entry.get("model") or "").strip()
-        if not provider or not model:
-            continue
         normalized = {**entry, "provider": provider, "model": model}
         base_url = _normalized_base_url(entry.get("base_url"))
         if base_url:
             normalized["base_url"] = base_url
         entries.append(normalized)
+    if dropped:
+        _warn_dropped_once(dropped)
     return entries
 
 
@@ -174,113 +205,65 @@ def _entry_identity(entry: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-_NON_CHAT_PLATFORMS = frozenset({"cron", "subagent"})
-
-
-# A gateway session created with ``no_fallback`` (``hermes chat --no-fallback`` riding session.create):
-# the shared gateway's env never carries the client's HERMES_NO_FALLBACK, so the turn's policy scope
-# binds this instead (``gateway.session_policy.policy_scope``).
-_SESSION_NO_FALLBACK: ContextVar[bool] = ContextVar("session_no_fallback", default=False)
-
-
-@contextmanager
-def session_no_fallback_scope(enabled: bool):
-    """Bind ``fallback_disabled()`` for this context (one gateway session's turn), reset on exit."""
-    token = _SESSION_NO_FALLBACK.set(bool(enabled))
-    try:
-        yield
-    finally:
-        _SESSION_NO_FALLBACK.reset(token)
-
-
-def fallback_disabled() -> bool:
-    """True when this run is ``--no-fallback``: the process has ``HERMES_NO_FALLBACK=1``, or the
-    gateway session executing in this context was created with ``no_fallback``. The operator
-    pinned a route and wants a failure, not an answer from another model.
-
-    The single reader of the switch. ``get_fallback_chain`` deliberately ignores it: the
-    ``hermes fallback`` edit commands persist through that function and would write an empty chain.
-    """
-    import os
-
-    if _SESSION_NO_FALLBACK.get():
-        return True
-    return os.environ.get("HERMES_NO_FALLBACK") == "1"  # health: allow HX002 -- per-run bridge of the --no-fallback CLI flag (like HERMES_IGNORE_USER_CONFIG), not a config setting; relaunched/child processes inherit it
-
-
-def is_background_context(platform: str | None = None) -> bool:
-    """True for unattended work: cron runs, delegated children, Kanban workers (and anything they spawn).
-
-    ``HERMES_KANBAN_TASK`` is inherited by a worker's subprocesses on purpose: a child of a worker is
-    still worker work. A chat surface (cli/desktop/telegram ...) with none of these markers is chat.
-    """
-    import os
-    from agent.delegation_context import is_delegated_child_process_context
-
-    return (
-        (platform or "").strip().lower() in _NON_CHAT_PLATFORMS
-        or bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
-        or is_delegated_child_process_context()
-    )
-
-
-def drop_chat_only_entries(chain: list[dict[str, Any]] | None, *, platform: str | None = None,
-                           background: bool | None = None) -> list[dict[str, Any]]:
-    """Remove ``chat_only: true`` entries outside interactive chat.
-
-    A ``chat_only`` entry (e.g. a pay-per-use last resort) keeps chat alive when every subscription is
-    exhausted, while unattended work stops and waits for a subscription to come back instead of
-    burning metered credit. ``background`` overrides detection for callers that already know.
-    """
-    entries = list(chain or [])
-    if not (is_background_context(platform) if background is None else background):
-        return entries
-    return [e for e in entries if not (isinstance(e, dict) and e.get("chat_only") is True)]
-
-
-def same_provider_only_chain(
-    chain: list[dict[str, Any]] | None, primary_provider: Any, primary_base_url: Any = ""
-) -> bool:
-    """True when every fallback entry sits on the primary's own endpoint, so none can take over
-    when that provider fails (e.g. ``openai-codex -> openai-codex`` on one exhausted pool).
-
-    Sameness is :func:`agent.backend_identity.should_skip_candidate` at ``FailureScope.ENDPOINT``
-    (same label, or equal explicit base_urls). Empty chain or unknown primary -> False (fail open).
-    """
-    primary = str(primary_provider or "").strip()
-    entries = [entry for entry in chain or () if isinstance(entry, dict)]
-    if not entries or not primary:
-        return False
-    from agent.backend_identity import BackendIdentity, FailureScope, should_skip_candidate
-
-    failed = BackendIdentity.build(primary, None, _normalized_base_url(primary_base_url) or None)
-    return all(
-        should_skip_candidate(
-            BackendIdentity.build(entry.get("provider"), entry.get("model"), entry.get("base_url")),
-            failed, FailureScope.ENDPOINT,
-        )
-        for entry in entries
-    )
-
-
 def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Return the effective fallback chain merged across old and new config keys.
 
     ``fallback_providers`` remains the primary source of truth and keeps its order. Legacy
     ``fallback_model`` entries are appended afterwards unless they target the same
-    provider/model/base_url route as an earlier entry. The returned list always contains fresh dict
-    copies.
+    provider/model/base_url route as an earlier entry; a repeat of a route is kept only when it and
+    every earlier one name different accounts. The returned list always contains fresh dict copies.
     """
     config = config or {}
     chain: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for key in ("fallback_providers", "fallback_model"):
-        for entry in _iter_fallback_entries(config.get(key)):
-            identity = _entry_identity(entry)
-            if identity not in seen:
-                seen.add(identity)
+        for entry in _iter_fallback_entries(key, config.get(key)):
+            same_route = seen.setdefault(_entry_identity(entry), [])
+            if all(_different_accounts(entry, earlier) for earlier in same_route):
+                same_route.append(entry)
                 chain.append(entry)
     return chain
+
+
+def _different_accounts(entry: dict[str, Any], earlier: dict[str, Any]) -> bool:
+    from agent.backend_identity import different_accounts, entry_credential
+    return different_accounts(entry_credential(entry), entry_credential(earlier))
+
+
+def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
+    """Keep a cached agent's fallback chain aligned with current config.
+
+    Skips the rewrite while a cooldown holds the agent on an activated fallback provider
+    (``restore_primary_runtime`` owns that lifecycle); otherwise replaces the chain so
+    mid-uptime ``fallback_providers`` edits apply without a restart.
+
+    When primary is active (or cooldown expired), replace the chain so mid-uptime ``fallback_providers``
+    edits take effect without requiring a gateway restart (#60955).
+
+    Lives here, not on ``GatewayRunner``: the classic CLI calls it on every turn, and importing
+    ``gateway.run`` for it cost the first Enter of every chat ~100 ms.
+    """
+    if agent is None:
+        return
+    new_chain = list(chain or [])
+    if getattr(agent, "_fallback_activated", False):
+        # Lazy: the CLI imports this module at startup, and the owner pulls in the error classifier.
+        from agent.fallback_cooldown import is_rate_limit_cooldown_active
+        if is_rate_limit_cooldown_active(agent):
+            return
+    old_chain = list(getattr(agent, "_fallback_chain", []) or [])
+    agent._fallback_chain = new_chain
+    agent._fallback_model = new_chain[0] if new_chain else None
+    if not getattr(agent, "_fallback_activated", False):
+        agent._fallback_index = 0
+    # A config edit means the user changed something — drop the session-scoped unavailability
+    # memo so re-configured entries (e.g. credentials added mid-uptime) get retried. Only on real
+    # content change, so the per-message no-op refresh keeps the memo's rate-limiting benefit.
+    # See #60955.
+    if new_chain != old_chain:
+        unavailable = getattr(agent, "_unavailable_fallback_keys", None)
+        if unavailable:
+            unavailable.clear()
 
 
 def scoped_fallback_chain(

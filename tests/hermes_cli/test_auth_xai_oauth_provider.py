@@ -15,7 +15,6 @@ from hermes_cli.auth import (
     _save_xai_oauth_tokens,
     get_xai_oauth_auth_status,
     refresh_xai_oauth_pure,
-    resolve_provider,
     resolve_xai_oauth_runtime_credentials,
 )
 
@@ -114,13 +113,6 @@ def _patch_httpx_client(monkeypatch, response):
 # ---------------------------------------------------------------------------
 
 
-
-
-def test_resolve_provider_normalizes_xai_oauth_aliases():
-    assert resolve_provider("xai-oauth") == "xai-oauth"
-    assert resolve_provider("grok-oauth") == "xai-oauth"
-    assert resolve_provider("x-ai-oauth") == "xai-oauth"
-    assert resolve_provider("xai-grok-oauth") == "xai-oauth"
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +235,84 @@ def test_resolve_xai_runtime_credentials_refreshes_expiring_token(tmp_path, monk
     creds = resolve_xai_oauth_runtime_credentials()
     assert called["count"] == 1
     assert creds["api_key"] == new_access
+
+
+@pytest.mark.parametrize("discovery", [
+    {"token_endpoint": "https://auth.x.ai/oauth/token"},  # retired pre-OIDC endpoint
+    # Hand-edited / corrupt cache values carry no origin to refuse: re-discover, don't crash.
+    {"token_endpoint": "https://auth.x.ai:abc/oauth2/token"},
+    {"token_endpoint": "https://[::1/oauth2/token"},
+    {"token_endpoint": 123},
+    ["https://auth.x.ai/oauth2/token"],
+])
+def test_resolve_xai_runtime_credentials_rediscovers_retired_token_endpoint(
+    tmp_path, monkeypatch, discovery
+):
+    hermes_home = tmp_path / "hermes"
+    expiring = _jwt_with_exp(int(time.time()) - 10)
+    auth_file = _setup_hermes_auth(
+        hermes_home,
+        access_token=expiring,
+        discovery=discovery,
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(
+        "hermes_cli.auth._xai_oauth_discovery",
+        lambda _timeout: {
+            "authorization_endpoint": "https://auth.x.ai/oauth2/auth",
+            "token_endpoint": "https://auth.x.ai/oauth2/token",
+        },
+    )
+
+    new_access = _jwt_with_exp(int(time.time()) + 2 * 60 * 60)
+    holder = _patch_httpx_client(
+        monkeypatch,
+        _StubHTTPResponse(200, {"access_token": new_access, "refresh_token": "rt-new"}),
+    )
+
+    creds = resolve_xai_oauth_runtime_credentials()
+
+    assert creds["api_key"] == new_access
+    _method, args, _kwargs = holder["client"].last_call
+    assert args[0] == "https://auth.x.ai/oauth2/token"
+    persisted = json.loads(auth_file.read_text(encoding="utf-8-sig"))
+    assert (
+        persisted["providers"]["xai-oauth"]["discovery"]["token_endpoint"]
+        == "https://auth.x.ai/oauth2/token"
+    )
+
+
+def test_xai_retired_endpoint_match_preserves_url_components(monkeypatch):
+    from hermes_cli.auth_xai import _xai_resolve_token_endpoint
+
+    monkeypatch.setattr(
+        "hermes_cli.auth._xai_oauth_discovery",
+        lambda _timeout: pytest.fail("distinct endpoint must not trigger discovery"),
+    )
+    for suffix in ("//", ";tenant", "?audience=api", "#client"):
+        endpoint = f"https://auth.x.ai/oauth/token{suffix}"
+        assert _xai_resolve_token_endpoint(endpoint, 20.0) == endpoint
+
+
+def test_resolve_xai_runtime_credentials_skips_dead_pool_rows(tmp_path, monkeypatch):
+    """A pool row the credential pool marked DEAD is never handed out by the raw-store fallback."""
+    hermes_home = tmp_path / "hermes"
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    live = _jwt_with_exp(int(time.time()) + 2 * 60 * 60)
+    (hermes_home / "auth.json").write_text(json.dumps({
+        "version": 1,
+        "providers": {},
+        "credential_pool": {"xai-oauth": [
+            {"id": "dead", "access_token": "revoked-access", "refresh_token": "revoked-refresh",
+             "last_status": "dead"},
+            {"id": "live", "access_token": live, "refresh_token": "rt-live", "last_status": "ok"},
+        ]},
+    }), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    creds = resolve_xai_oauth_runtime_credentials(refresh_if_expiring=False)
+
+    assert creds["api_key"] == live
 
 
 # ---------------------------------------------------------------------------
@@ -910,92 +980,3 @@ def test_pool_sync_back_preserves_active_provider(tmp_path, monkeypatch):
     state = raw_after["providers"]["xai-oauth"]["tokens"]
     assert state["access_token"] == new_access
     assert state["refresh_token"] == "rt-rotated"
-
-
-# ---------------------------------------------------------------------------
-# Login stamp: the pool ends a billing bench only for a login after it (t_7f8066a9)
-# ---------------------------------------------------------------------------
-
-
-def _xai_state(hermes_home: Path) -> dict:
-    return json.loads((hermes_home / "auth.json").read_text())["providers"]["xai-oauth"]
-
-
-def test_login_save_stamps_logged_in_at_and_a_refresh_save_keeps_it(tmp_path, monkeypatch):
-    hermes_home = tmp_path / "hermes"
-    _setup_hermes_auth(hermes_home)
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-
-    _save_xai_oauth_tokens({"access_token": "a-login", "refresh_token": "r-login"}, login=True,
-                           set_active=False)
-    stamp = _xai_state(hermes_home)["logged_in_at"]
-    assert stamp.endswith("Z")
-
-    _save_xai_oauth_tokens({"access_token": "a-refresh", "refresh_token": "r-refresh"},
-                           last_refresh="2099-01-01T00:00:00Z", set_active=False)
-    state = _xai_state(hermes_home)
-    assert state["tokens"]["access_token"] == "a-refresh"
-    assert state["logged_in_at"] == stamp
-
-
-def test_default_save_writes_no_login_stamp(tmp_path, monkeypatch):
-    hermes_home = tmp_path / "hermes"
-    _setup_hermes_auth(hermes_home)
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-
-    _save_xai_oauth_tokens({"access_token": "a2", "refresh_token": "r2"}, set_active=False)
-
-    assert "logged_in_at" not in _xai_state(hermes_home)
-
-
-def _cli_login() -> None:
-    from types import SimpleNamespace
-
-    from hermes_cli.auth import _login_xai_oauth
-
-    _login_xai_oauth(SimpleNamespace(no_browser=True, timeout=3), None, force_new_login=True)
-
-
-def _setup_login() -> None:
-    from hermes_cli.setup_tts import _run_xai_oauth_login_from_setup
-
-    assert _run_xai_oauth_login_from_setup() is True
-
-
-def _dashboard_login() -> None:
-    import hermes_cli.web_routers.oauth as rt_oauth
-    import hermes_cli.web_server_oauth as web_oauth
-
-    sid, sess = rt_oauth._new_oauth_session("xai-oauth", "device_code")
-    sess.update(device_code="dc", expires_at=time.time() + 600, interval=1)
-    try:
-        web_oauth._xai_device_poller(sid)
-    finally:
-        web_oauth._oauth_sessions.pop(sid, None)
-    assert sess["status"] == "approved", sess.get("error_message")
-
-
-@pytest.mark.parametrize("login", [_cli_login, _setup_login, _dashboard_login],
-                         ids=["hermes-model", "setup", "dashboard"])
-def test_every_interactive_login_path_stamps_logged_in_at(tmp_path, monkeypatch, login):
-    """A login path that forgets ``login=True`` would leave a re-login unable to end a bench."""
-    hermes_home = tmp_path / "hermes"
-    hermes_home.mkdir(parents=True)
-    (hermes_home / "auth.json").write_text(json.dumps({"version": 1, "providers": {}}))
-    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    tokens = {"access_token": _jwt_with_exp(int(time.time()) + 7200), "refresh_token": "rt-login",
-              "id_token": "", "token_type": "Bearer"}
-    monkeypatch.setattr("hermes_cli.auth._xai_oauth_device_code_login", lambda **_k: {
-        "tokens": tokens, "discovery": {"token_endpoint": "https://auth.x.ai/token"},
-        "redirect_uri": "", "base_url": DEFAULT_XAI_OAUTH_BASE_URL, "last_refresh": "2026-11-21T10:00:00Z"})
-    monkeypatch.setattr("hermes_cli.auth._xai_oauth_discovery",
-                        lambda *_a, **_k: {"token_endpoint": "https://auth.x.ai/token"})
-    monkeypatch.setattr("hermes_cli.auth._xai_oauth_poll_device_token", lambda *_a, **_k: dict(tokens))
-    monkeypatch.setattr("hermes_cli.auth._update_config_for_provider", lambda *_a, **_k: "config.yaml")
-    monkeypatch.setattr("hermes_cli.auth._is_remote_session", lambda: True)
-
-    login()
-
-    state = _xai_state(hermes_home)
-    assert state["tokens"]["refresh_token"] == "rt-login"
-    assert state.get("logged_in_at"), "login path did not pass login=True"

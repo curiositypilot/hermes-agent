@@ -1,15 +1,6 @@
-import { createElement } from 'react'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
-import { PlatformAvatar } from '@/app/messaging/platform-icon'
-
-import {
-  isMessagingSource,
-  MESSAGING_SESSION_SOURCE_IDS,
-  sessionSourceLabel,
-  sessionSourceSearchTerms
-} from './session-source'
+import { filedSource, isMessagingSource, sessionSourceSearchTerms } from './session-source'
 
 // Regression guard for #46761 / PR #47395: Photon (iMessage) must keep its own
 // sidebar section. refreshMessagingSessions() filters rows through
@@ -39,28 +30,15 @@ describe('photon messaging source registration', () => {
   })
 })
 
-// SimpleX sessions (plugins/platforms/simplex) were filtered out of every
-// sidebar section: not local, and not a known messaging source (#136856).
-describe('simplex messaging source registration', () => {
-  it('treats simplex as a messaging source (own sidebar section)', () => {
-    expect(isMessagingSource('simplex')).toBe(true)
-    expect(isMessagingSource(' SimpleX ')).toBe(true)
-  })
-
-  it('labels simplex sessions with the brand spelling', () => {
-    expect(sessionSourceLabel('simplex')).toBe('SimpleX')
-  })
-})
-
-// A platform added to the messaging list without an icon entry renders the
-// grey "unknown thing" monogram chip. Pin every messaging platform to a
-// branded chip so the next adapter cannot ship half-registered.
-describe('messaging platform icons', () => {
-  it.each(MESSAGING_SESSION_SOURCE_IDS)('%s renders a branded platform chip', id => {
-    const markup = renderToStaticMarkup(
-      createElement(PlatformAvatar, { platformId: id, platformName: sessionSourceLabel(id) ?? id })
-    )
-
-    expect(markup).toContain('color-mix(')
+describe('where a chat is filed (#173114)', () => {
+  it('files a chat started here where it was started, and everything else by its source', () => {
+    expect(filedSource({ created_source: 'desktop', source: 'signal' })).toBe('desktop')
+    expect(filedSource({ created_source: 'cli', source: 'telegram' })).toBe('cli')
+    expect(filedSource({ created_source: 'signal', source: 'signal' })).toBe('signal')
+    // Nothing recorded (an older gateway, or a chat moved before origins were kept): never guessed.
+    expect(filedSource({ created_source: null, source: 'signal' })).toBe('signal')
+    expect(filedSource({ source: 'signal' })).toBe('signal')
+    // Only a messaging app's claim is overridden.
+    expect(filedSource({ created_source: 'desktop', source: 'cron' })).toBe('cron')
   })
 })

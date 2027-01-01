@@ -48,14 +48,20 @@ def interactive_prompt(tmp_path, monkeypatch):
 
 
 def test_oneshot_delegation_budget_charges_total_children_then_refuses(oneshot, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_oneshot_max_children", lambda: 2)
     parent = type("P", (), {})()
+    oversized = delegate_tool._oneshot_spawn_budget(parent, 3)
+    assert oversized and "3 runnable" in oversized and "2 remaining" in oversized
+    assert "exhausted" not in oversized
+    assert not getattr(parent, "_oneshot_children_spawned", 0)
     assert delegate_tool._oneshot_spawn_budget(parent, 1) is None
+    oversized = delegate_tool._oneshot_spawn_budget(parent, 2)
+    assert oversized and "1 remaining" in oversized
     assert delegate_tool._oneshot_spawn_budget(parent, 1) is None
     err = delegate_tool._oneshot_spawn_budget(parent, 1)
-    assert err and "oneshot_max_children" in err
+    assert err and "exhausted" in err and "2/2 subagents used" in err and "oneshot_max_children" in err
     # Interactive sessions are never charged, whatever the count.
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION")
     assert delegate_tool._oneshot_spawn_budget(parent, 50) is None
@@ -88,18 +94,3 @@ def test_gateway_owned_oneshot_session_keeps_skill_manage_and_takes_its_prompt_f
                                              skills_dir_override=skills)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")  # inherited by a daemon a -q client auto-started
     assert shape("cli")[1] == interactive
-
-
-def test_gateway_session_under_an_explicit_source_is_one_shot_by_its_frozen_flag(tmp_path, monkeypatch):
-    """`hermes chat -q --source tool` (t_f4bcefd3): stored as ``tool``, one-shot by the ``oneshot`` create flag;
-    the same source without the flag is an interactive session."""
-    from gateway.session_policy import build_policy, policy_scope
-
-    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
-
-    def single_query(**params):
-        with policy_scope(build_policy({"cwd": str(tmp_path), "model": "m", **params}, {})):
-            return oneshot_footprint.is_single_query_session()
-
-    assert single_query(source="tool", oneshot=True) is True
-    assert single_query(source="tool") is False

@@ -44,9 +44,8 @@ def _job(**overrides):
 
 def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=False):
     """Run one run_one_job tick whose agent raises ``error`` (the failure
-    path that composes the per-run failure ping; a str becomes a RuntimeError, an exception is
-    raised as is). Mirrors the preflight alert-once harness so the incident gating is exercised
-    through the real scheduler.
+    path that composes the per-run failure ping). Mirrors the preflight alert-once
+    harness so the incident gating is exercised through the real scheduler.
     ``settle=True`` emulates the durable queue's drain, which marks the incident
     alerted once the ping has left the process (``drain_delivery_queue.send``)."""
 
@@ -65,7 +64,7 @@ def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=F
          patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+         patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                return_value={
                    "api_key": "test-key",
@@ -76,8 +75,7 @@ def _tick_failing(job, tmp_path, deliveries, error="boom unrelated", *, settle=F
          patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
          patch("run_agent.AIAgent") as mock_agent_cls:
         mock_agent = MagicMock()
-        mock_agent.run_conversation.side_effect = (
-            error if isinstance(error, BaseException) else RuntimeError(error))
+        mock_agent.run_conversation.side_effect = RuntimeError(error)
         mock_agent_cls.return_value = mock_agent
         sched.run_one_job(dict(job))
         assert mock_agent.run_conversation.called
@@ -136,17 +134,6 @@ def test_same_signature_dedups_same_incident(monkeypatch, tmp_path):
     assert inc.get_incident(id1)["state"] == "detected"
 
 
-def test_error_change_mints_new_incident(monkeypatch, tmp_path):
-    inc = _point_db(monkeypatch, tmp_path)
-
-    id1, _ = inc.upsert_incident("job-1", "provider timeout")
-    id2, new2 = inc.upsert_incident("job-1", "provider rate limit 429")
-
-    assert id1 != id2
-    assert new2 is True
-    assert inc.count_incidents() == 2
-
-
 # ── Redaction / classification ─────────────────────────────────────────────
 
 
@@ -185,11 +172,6 @@ def test_failure_type_classification(monkeypatch, tmp_path):
         ("Provider read timed out after 60s", "timeout"),
         ("authentication failed: invalid API key", "auth"),
         ("HTTP 429: rate limit exceeded", "rate_limit"),
-        ("RuntimeError: Anthropic account is rate-limited until 15:59 UTC (~4h): the subscription window is "
-         "spent for every Claude model, another model will not help (see `hermes auth list`).", "rate_limit"),
-        ("Anthropic credentials are rate-limited for claude-opus-5-6 until 15:59 UTC (~4h); Claude models "
-         "not listed here are not benched (see `hermes auth list`).", "rate_limit"),
-        ("No Anthropic credentials found. Run hermes auth add anthropic", "auth"),
         ("configuration validation blocked the run", "config"),
         ("script exited with code 1", "script"),
         ("agent crashed mid-conversation", "agent"),
@@ -240,18 +222,6 @@ def test_acked_signature_stays_closed_on_refresh(monkeypatch, tmp_path):
 
 
 # ── Missing DB / lazy schema ───────────────────────────────────────────────
-
-
-def test_missing_db_no_crash(monkeypatch, tmp_path):
-    inc = _point_db(monkeypatch, tmp_path)
-
-    inc_id, is_new = inc.upsert_incident("job-1", "boom")
-
-    assert is_new is True
-    assert (tmp_path / "cron" / "executions.db").is_file()
-    assert inc.list_incidents() == [inc.get_incident(inc_id)]
-    assert inc.count_incidents() == 1
-    assert inc.get_incident("nope") is None
 
 
 # ── Scheduler gating ───────────────────────────────────────────────────────

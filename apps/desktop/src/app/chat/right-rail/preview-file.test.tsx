@@ -1,12 +1,69 @@
-import { EditorView } from '@codemirror/view'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { setAlwaysExternalLinks } from '@/store/external-links'
-import { $previewTabs } from '@/store/preview'
-import { $dirtyPreviewUrls } from '@/store/preview-edit'
+import { $previewTabs, $visiblePreviewTabs } from '@/store/preview'
+import { $connection, $selectedStoredSessionId, setSessions } from '@/store/session'
+import type { SessionInfo } from '@/types/hermes'
 
 import { LocalFilePreview, MarkdownPreview } from './preview-file'
+
+it("keeps a pinned note's diff and links on the note's machine while a local chat is open", async () => {
+  const gitRoot = vi.fn(async () => '/vault')
+  const fileDiff = vi.fn(async () => '@@ -1 +1 @@\n-local\n+private')
+
+  const api = vi.fn(async ({ path }: { connectionId?: string; path: string }) => {
+    if (path.startsWith('/api/fs/git-root')) {
+      return { root: '/vault' }
+    }
+
+    return path.startsWith('/api/git/file-diff')
+      ? { diff: '@@ -1 +1 @@\n-old\n+box line' }
+      : { binary: false, byteSize: 16, language: 'markdown', text: '[next](other.md)' }
+  })
+
+  $previewTabs.set([])
+  vi.stubGlobal('hermesDesktop', { api, git: { fileDiff }, gitRoot })
+  $connection.set({ connectionId: 'local', mode: 'local', profile: 'default' } as never)
+  setSessions([
+    { connection_id: 'local', id: 'here', profile: 'default' } as SessionInfo,
+    { connection_id: 'box', id: 'box-chat', profile: 'default' } as SessionInfo
+  ])
+  $selectedStoredSessionId.set('here')
+
+  try {
+    const path = '/vault/note.md'
+    render(
+      <LocalFilePreview
+        reloadKey={0}
+        sessionId="box-chat"
+        target={{ kind: 'file', label: 'note.md', path, previewKind: 'text', source: path, url: `file://${path}` }}
+      />
+    )
+
+    await screen.findByRole('button', { name: /^diff$/i })
+    expect(gitRoot).not.toHaveBeenCalled()
+    expect(fileDiff).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: /^preview$/i }))
+    fireEvent.click(await screen.findByRole('link', { name: 'next' }))
+
+    // Read from Box, yet shown beside the local chat.
+    await waitFor(() =>
+      expect($visiblePreviewTabs.get().map(tab => [tab.target.path, tab.sessionId])).toEqual([
+        ['/vault/other.md', 'box-chat']
+      ])
+    )
+    expect(new Set(api.mock.calls.map(([request]) => request.connectionId))).toEqual(new Set(['box']))
+  } finally {
+    cleanup()
+    vi.unstubAllGlobals()
+    $previewTabs.set([])
+    $connection.set(null)
+    $selectedStoredSessionId.set(null)
+    setSessions([])
+  }
+})
 
 // Behavior tests for the .md file preview renderer: input markdown goes
 // through normalizeFilePreviewMath -> Streamdown (+ KaTeX math plugin) and must
@@ -16,9 +73,38 @@ import { LocalFilePreview, MarkdownPreview } from './preview-file'
 describe('MarkdownPreview', () => {
   afterEach(() => {
     cleanup()
+    vi.unstubAllGlobals()
+  })
+
+  it('shows leading YAML frontmatter as metadata rows, not a rule and a paragraph', () => {
+    const { container } = render(
+      <MarkdownPreview text={'---\ntitle: Trip notes\ntags:\n  - travel\n  - food\n---\n\n# Day one\n\nBody.'} />
+    )
+
+    const block = container.querySelector('[data-preview-frontmatter]')
+    expect(block?.textContent).toContain('Trip notes')
+    expect(block?.textContent).toContain('- travel\n- food')
+    expect(container.querySelector('hr')).toBeNull()
+    // Its line in the file, block included: Edit opens there.
+    expect(screen.getByRole('heading', { name: 'Day one' }).dataset.sourceLine).toBe('8')
+    expect(screen.queryByText(/title: Trip notes/)).toBeNull()
+  })
+
+  it.each([
+    ['a line that is no field', '---\nJust a thought\nstatus: draft\n---\n\n# Note', 'Just a thought'],
+    ['a longer rule instead of a closing fence', '---\nstatus: draft\n----\n\n# Note', 'status: draft']
+  ])('leaves the note as written when the block has %s', (_name, text, kept) => {
+    const { container } = render(<MarkdownPreview text={text} />)
+
+    expect(container.querySelector('[data-preview-frontmatter]')).toBeNull()
+    expect(container.textContent).toContain(kept)
+    expect(screen.getByRole('heading', { name: 'Note' })).toBeTruthy()
   })
 
   it('renders block and inline math through KaTeX', () => {
+    // Nothing to wait for: every equation counts as in view.
+    vi.stubGlobal('IntersectionObserver', undefined)
+
     // KaTeX marks its output; raw "$" delimiters must be gone.
     const { container } = render(
       <MarkdownPreview
@@ -117,296 +203,5 @@ describe('MarkdownPreview', () => {
 
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
     expect($previewTabs.get()).toEqual([])
-  })
-})
-
-// Spot editor save: only the snapshot actually written becomes the saved
-// baseline. Keystrokes typed while the write is pending must stay dirty and
-// in the editor, not be marked clean and discarded by the post-save reload.
-describe('LocalFilePreview save', () => {
-  const url = 'file:///workspace/note.txt'
-
-  function setup() {
-    let disk = 'original'
-    let releaseWrite: (() => void) | null = null
-    const writes: string[] = []
-
-    vi.stubGlobal('hermesDesktop', {
-      readFileText: async () => ({ binary: false, path: '/workspace/note.txt', text: disk, truncated: false }),
-      writeTextFile: (_file: string, content: string) => {
-        writes.push(content)
-
-        return new Promise<{ path: string }>(resolve => {
-          releaseWrite = () => {
-            disk = content
-            resolve({ path: '/workspace/note.txt' })
-          }
-        })
-      }
-    })
-
-    const rangeDescriptors = Object.getOwnPropertyDescriptors(Range.prototype)
-
-    Object.defineProperties(Range.prototype, {
-      getClientRects: { configurable: true, value: () => [] },
-      getBoundingClientRect: { configurable: true, value: () => new DOMRect() }
-    })
-
-    const restore = () => {
-      for (const key of ['getClientRects', 'getBoundingClientRect']) {
-        if (rangeDescriptors[key]) {
-          Object.defineProperty(Range.prototype, key, rangeDescriptors[key])
-        } else {
-          Reflect.deleteProperty(Range.prototype, key)
-        }
-      }
-    }
-
-    const rendered = render(
-      <LocalFilePreview
-        reloadKey={0}
-        target={{
-          kind: 'file',
-          label: 'note.txt',
-          path: '/workspace/note.txt',
-          previewKind: 'text',
-          source: '/workspace/note.txt',
-          url
-        }}
-      />
-    )
-
-    return {
-      disk: () => disk,
-      async edit() {
-        fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-
-        return EditorView.findFromDOM(rendered.container.querySelector('.cm-content')!)!
-      },
-      async finishWrite() {
-        await waitFor(() => expect(releaseWrite).not.toBeNull())
-        await act(async () => {
-          releaseWrite!()
-          releaseWrite = null
-        })
-      },
-      restore,
-      writes
-    }
-  }
-
-  const type = (editor: EditorView, text: string) =>
-    act(() => editor.dispatch({ changes: { from: editor.state.doc.length, insert: text } }))
-
-  afterEach(() => {
-    cleanup()
-    vi.unstubAllGlobals()
-    $dirtyPreviewUrls.set({})
-  })
-
-  it('keeps keystrokes typed during an in-flight save dirty and in the editor', async () => {
-    const harness = setup()
-
-    try {
-      const editor = await harness.edit()
-      type(editor, ' first')
-      fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      await waitFor(() => expect(harness.writes).toEqual(['original first']))
-      type(editor, ' second')
-      await harness.finishWrite()
-
-      expect(harness.disk()).toBe('original first')
-      expect(editor.dom.isConnected).toBe(true)
-      expect(editor.state.doc.toString()).toBe('original first second')
-      expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
-      await waitFor(() =>
-        expect((screen.getByRole('button', { name: /Save/ }) as HTMLButtonElement).disabled).toBe(false)
-      )
-      expect($dirtyPreviewUrls.get()[url]).toBe(true)
-
-      // The baseline is the written snapshot, so the next Save passes the
-      // stale-on-disk check (no conflict banner) and writes the rest.
-      fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      await waitFor(() => expect(harness.writes).toEqual(['original first', 'original first second']))
-      await harness.finishWrite()
-      expect(screen.queryByRole('button', { name: /Overwrite/ })).toBeNull()
-      await screen.findByRole('button', { name: 'Edit' })
-      expect(harness.disk()).toBe('original first second')
-      expect($dirtyPreviewUrls.get()[url]).toBeUndefined()
-    } finally {
-      harness.restore()
-    }
-  })
-
-  it('keeps a revert to the old baseline typed during an in-flight save dirty and savable', async () => {
-    const harness = setup()
-
-    try {
-      const editor = await harness.edit()
-      type(editor, ' first')
-      fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      await waitFor(() => expect(harness.writes).toEqual(['original first']))
-      // Delete ' first' while the write pends: the draft now equals the OLD
-      // baseline, which the per-keystroke check reads as clean.
-      act(() => editor.dispatch({ changes: { from: 'original'.length, to: editor.state.doc.length } }))
-      await harness.finishWrite()
-
-      expect(harness.disk()).toBe('original first')
-      expect(editor.dom.isConnected).toBe(true)
-      expect(editor.state.doc.toString()).toBe('original')
-      await waitFor(() =>
-        expect((screen.getByRole('button', { name: /Save/ }) as HTMLButtonElement).disabled).toBe(false)
-      )
-      expect($dirtyPreviewUrls.get()[url]).toBe(true)
-
-      fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      await waitFor(() => expect(harness.writes).toEqual(['original first', 'original']))
-      await harness.finishWrite()
-      expect(screen.queryByRole('button', { name: /Overwrite/ })).toBeNull()
-      await screen.findByRole('button', { name: 'Edit' })
-      expect(harness.disk()).toBe('original')
-      expect($dirtyPreviewUrls.get()[url]).toBeUndefined()
-    } finally {
-      harness.restore()
-    }
-  })
-
-  it('marks the draft clean and leaves edit mode when nothing was typed during the save', async () => {
-    const harness = setup()
-
-    try {
-      const editor = await harness.edit()
-      type(editor, ' first')
-      fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      await harness.finishWrite()
-
-      await screen.findByRole('button', { name: 'Edit' })
-      expect(harness.disk()).toBe('original first')
-      expect(harness.writes).toEqual(['original first'])
-      expect($dirtyPreviewUrls.get()[url]).toBeUndefined()
-    } finally {
-      harness.restore()
-    }
-  })
-})
-
-// Stale-on-disk guard: a pre-save re-read that cannot confirm the file still
-// holds the text the user started from (it turned binary, or the read failed)
-// must stop the save and offer the conflict choice, never write blind.
-describe('LocalFilePreview save validation', () => {
-  type DiskState = 'binary' | 'text' | 'unreadable'
-
-  function setup() {
-    let state: DiskState = 'text'
-    const writes: string[] = []
-
-    vi.stubGlobal('hermesDesktop', {
-      readFileText: async () => {
-        if (state === 'unreadable') {
-          throw new Error('EACCES: permission denied')
-        }
-
-        return state === 'binary'
-          ? { binary: true, path: '/workspace/note.txt', truncated: false }
-          : { binary: false, path: '/workspace/note.txt', text: 'original', truncated: false }
-      },
-      writeTextFile: async (_file: string, content: string) => {
-        writes.push(content)
-
-        return { path: '/workspace/note.txt' }
-      }
-    })
-
-    const rangeDescriptors = Object.getOwnPropertyDescriptors(Range.prototype)
-
-    Object.defineProperties(Range.prototype, {
-      getClientRects: { configurable: true, value: () => [] },
-      getBoundingClientRect: { configurable: true, value: () => new DOMRect() }
-    })
-
-    const restore = () => {
-      for (const key of ['getClientRects', 'getBoundingClientRect']) {
-        if (rangeDescriptors[key]) {
-          Object.defineProperty(Range.prototype, key, rangeDescriptors[key])
-        } else {
-          Reflect.deleteProperty(Range.prototype, key)
-        }
-      }
-    }
-
-    const rendered = render(
-      <LocalFilePreview
-        reloadKey={0}
-        target={{
-          kind: 'file',
-          label: 'note.txt',
-          path: '/workspace/note.txt',
-          previewKind: 'text',
-          source: '/workspace/note.txt',
-          url: 'file:///workspace/note.txt'
-        }}
-      />
-    )
-
-    return {
-      async editAndSave(nextState: DiskState) {
-        fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-        const editor = EditorView.findFromDOM(rendered.container.querySelector('.cm-content')!)!
-        act(() => editor.dispatch({ changes: { from: editor.state.doc.length, insert: ' edited' } }))
-        state = nextState
-        fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-      },
-      restore,
-      writes
-    }
-  }
-
-  afterEach(() => {
-    cleanup()
-    vi.unstubAllGlobals()
-    $dirtyPreviewUrls.set({})
-  })
-
-  it.each<DiskState>(['binary', 'unreadable'])(
-    'refuses to save and shows the conflict when the file is now %s',
-    async nextState => {
-      const harness = setup()
-
-      try {
-        await harness.editAndSave(nextState)
-
-        await screen.findByRole('button', { name: /Overwrite/ })
-        expect(harness.writes).toEqual([])
-        expect($dirtyPreviewUrls.get()['file:///workspace/note.txt']).toBe(true)
-      } finally {
-        harness.restore()
-      }
-    }
-  )
-
-  it('writes when the file on disk is unchanged', async () => {
-    const harness = setup()
-
-    try {
-      await harness.editAndSave('text')
-
-      await waitFor(() => expect(harness.writes).toEqual(['original edited']))
-      expect(screen.queryByRole('button', { name: /Overwrite/ })).toBeNull()
-    } finally {
-      harness.restore()
-    }
-  })
-
-  it.each<DiskState>(['binary', 'unreadable'])('writes on Overwrite after a %s conflict', async nextState => {
-    const harness = setup()
-
-    try {
-      await harness.editAndSave(nextState)
-
-      fireEvent.click(await screen.findByRole('button', { name: /Overwrite/ }))
-      await waitFor(() => expect(harness.writes).toEqual(['original edited']))
-    } finally {
-      harness.restore()
-    }
   })
 })

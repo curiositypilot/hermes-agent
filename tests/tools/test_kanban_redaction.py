@@ -7,6 +7,7 @@ test_kanban_tools.py.
 """
 from __future__ import annotations
 
+import json
 
 import pytest
 
@@ -151,81 +152,123 @@ def test_kanban_complete_result_field_scrubbed(worker_env):
     assert secret not in stored
 
 
-# ---------------------------------------------------------------------------
-# Metadata redaction runs per entry, never across the serialized JSON
-# (intake t_550f2a2f: ``KEY=\S+`` ate the closing quote, the re-parse failed
-# and kanban_complete stored the raw dict).
-# ---------------------------------------------------------------------------
+def test_kanban_create_body_scrubbed_api_key(worker_env):
+    """sk- key in a kanban_create body must be masked before the DB write.
 
-_GHP = "ghp_" + "B" * 36
-_ENV_REVERT = "cp a back; or env HINDSIGHT_LOCAL_LLM_AUTH_SKIP=0"
-
-
-def test_redact_metadata_env_assign_keeps_json():
-    from tools import kanban_tools as kt
-    assert kt._redact_metadata({"revert": _ENV_REVERT}) == {
-        "revert": "cp a back; or env HINDSIGHT_LOCAL_LLM_AUTH_SKIP=***"}
-
-
-def test_kanban_complete_metadata_no_fail_open(worker_env):
-    import json
+    _handle_create was the only one of the five kanban write paths that
+    persisted free text verbatim (#92354) — every other path already
+    called redact_sensitive_text(force=True)."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    metadata = {"revert": "env HINDSIGHT_LOCAL_LLM_AUTH_SKIP=0", "note": f"token {_GHP}"}
-    out = json.loads(kt._handle_complete({"summary": "done", "metadata": metadata}))
-    assert out.get("ok") is True, out
+    secret = "sk-" + "a" * 30
+    out = json.loads(kt._handle_create({
+        "title": f"rotate {secret} now",
+        "assignee": "test-worker",
+        "body": f"complete using {secret}",
+    }))
+    assert out["ok"] is True
     conn = kbc.connect()
     try:
-        stored = json.dumps(kb.latest_run(conn, worker_env).metadata)
+        task = kb.get_task(conn, out["task_id"])
     finally:
         conn.close()
-    assert _GHP not in stored
-    assert "AUTH_SKIP=0" not in stored
+    assert task is not None
+    assert secret not in (task.body or "")
+    # Head/tail mask survives for debuggability (same rule as other paths).
+    assert "sk-" in (task.body or "")
+    # Titles are free text too and masked under the same contract —
+    # a key pasted into a title would otherwise survive in board listings
+    # and dispatcher logs (review follow-up on #92354).
+    assert secret not in (task.title or "")
+    assert "sk-" in (task.title or "")
 
 
-def test_redact_metadata_key_policy_and_nesting():
-    from tools import kanban_tools as kt
-    out = kt._redact_metadata({
-        "password": "hunter2xyz",
-        "nested": {"api_key": "abcdefgh12345678"},
-        "items": [_GHP],
-    })
-    assert out["password"] == "***"
-    assert out["nested"]["api_key"] == "***"
-    assert _GHP not in out["items"][0]
-
-
-def test_redact_metadata_leaves_plain_values_unchanged():
-    from tools import kanban_tools as kt
-    plain = {
-        "t1": "cd ~/x && sha256sum -c f.sha256",
-        "n": 3,
-        "ok": True,
-        "none": None,
-        "sha": "bb25523dfebb0f38226d4a9786a17cb9d5afe9c8b300e1756c61d611b01ffe07",
-    }
-    assert kt._redact_metadata(plain) == plain
-
-
-def test_kanban_request_review_metadata_env_assign(worker_env):
-    import json
+def test_kanban_create_secret_free_body_passthrough(worker_env):
+    """A secret-free body must pass through byte-for-byte."""
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
-    out = json.loads(kt._handle_request_review(
-        {"summary": "ready", "metadata": {"revert": _ENV_REVERT}}))
-    assert out.get("ok") is True, out
+    body = "Investigate the flaky e2e suite and report findings."
+    out = json.loads(kt._handle_create({
+        "title": "plain task",
+        "assignee": "test-worker",
+        "body": body,
+    }))
+    assert out["ok"] is True
     conn = kbc.connect()
     try:
-        assert kb.get_task(conn, worker_env).status == "review"
-        stored = kb.latest_run(conn, worker_env).metadata
+        task = kb.get_task(conn, out["task_id"])
     finally:
         conn.close()
-    assert stored["revert"] == "cp a back; or env HINDSIGHT_LOCAL_LLM_AUTH_SKIP=***"
+    assert task is not None
+    assert task.body == body
 
 
-def test_redact_metadata_scalar_list_keeps_its_key_policy():
+def test_kanban_complete_corrupting_metadata_stays_structured(worker_env):
     from tools import kanban_tools as kt
-    out = kt._redact_metadata({"password": ["hunter2xyz"], "GITHUB_TOKEN": "plainvalue123456", "n": [1, 2]})
-    assert out == {"password": ["***"], "GITHUB_TOKEN": "***", "n": [1, 2]}
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    response = json.loads(kt._handle_complete({
+        "summary": "done",
+        "metadata": {"headers": secret, "safe": "keep"},
+    }))
+    assert response["ok"] is True
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata["safe"] == "keep"
+    assert secret not in json.dumps(metadata)
+
+
+def test_kanban_request_review_corrupting_metadata_stays_structured(worker_env, monkeypatch):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    conn = connect()
+    try:
+        run = kb.latest_run(conn, worker_env)
+    finally:
+        conn.close()
+    assert run is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run.id))
+    response = json.loads(kt._handle_request_review({
+        "summary": "ready for review",
+        "metadata": {"headers": secret, "safe": "keep"},
+    }))
+    assert "error" not in response, response
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata is not None
+    assert metadata["safe"] == "keep"
+    assert secret not in json.dumps(metadata)
+
+
+def test_kanban_complete_list_held_secret_keeps_sibling_fields(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    secret = "DB_PASSWORD=pw1longer" + "value99"
+    response = json.loads(kt._handle_complete({
+        "summary": "done",
+        "metadata": {"commands_run": [secret, "ls"], "safe": "keep"},
+    }))
+    assert response["ok"] is True
+    conn = connect()
+    try:
+        metadata = kb.latest_run(conn, worker_env).metadata
+    finally:
+        conn.close()
+    assert metadata["safe"] == "keep"
+    assert metadata["commands_run"][1] == "ls"
+    assert secret not in json.dumps(metadata)

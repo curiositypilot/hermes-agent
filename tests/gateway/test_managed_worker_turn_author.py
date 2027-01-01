@@ -21,7 +21,7 @@ def test_bootstrap_frame_carries_the_admitted_author(tmp_path, monkeypatch):
     authority = SimpleNamespace(sessions={'sid': live}, runner=None, profile_id=str(tmp_path))
     ref = SimpleNamespace(session_id='sid')
     scope = {'profile_id': str(tmp_path), 'session_id': 'sid', 'execution_id': 'x', 'generation': 1,
-             'pid': os.getpid(), 'ns_pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
+             'pid': os.getpid(), 'birth': 0, 'secret': 's', 'epoch': 1}
     author = {'id': 'bot-7', 'name': 'Seven', 'is_bot': True}
     row = {'payload': {'text': 'hi', 'local_automation_v1': {'turn_author': author}}}
     frame = smw._bootstrap(authority, ref, row, _policy(tmp_path), scope)
@@ -34,6 +34,21 @@ def test_bootstrap_frame_carries_the_admitted_author(tmp_path, monkeypatch):
     for bad in ('bot-7', {}, {'is_bot': True}):
         with pytest.raises(ValueError):
             validate_bootstrap({**wire, 'turn_author': bad})
+
+
+def test_worker_turn_frames_the_quote_for_the_model_only():
+    from gateway.session_display import display_turn_scope
+    from gateway.session_kanban import run_worker_turns
+
+    seen = []
+    agent = SimpleNamespace(run_conversation=lambda text, **kw: seen.append((text, kw)) or {'final_response': 'ok'})
+    reply = {'author': 'assistant', 'excerpt': 'earlier', 'message_id': 'a1'}
+    with display_turn_scope('admission-1', {'reply_to': reply}):
+        run_worker_turns(agent, {'policy': {'kanban_json': None}, 'text': 'why?', 'turn_author': None}, [])
+    text, kw = seen[0]
+    assert text.startswith('[Reply context]') and text.endswith('why?')
+    assert kw['persist_user_message'] == 'why?'
+    assert kw['persist_user_display_metadata'] == {'reply_to': reply}
 
 
 def test_worker_turn_passes_the_author_to_run_conversation():

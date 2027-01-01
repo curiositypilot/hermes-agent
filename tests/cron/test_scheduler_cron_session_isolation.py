@@ -18,8 +18,8 @@ from gateway.session_context import (
     reset_session_vars,
     set_session_vars,
 )
-from tools import approval as approval_module
-from tools import approval_context
+from approval import gate as approval_module
+from approval import context as approval_context
 
 
 class _FakeCronAgent:
@@ -28,7 +28,7 @@ class _FakeCronAgent:
         self.session_id = kwargs["session_id"]
         self.task_id = self.session_id
 
-    def run_conversation(self, prompt, *, task_id=None, memory_query=None):
+    def run_conversation(self, prompt, *, task_id=None):
         assert isinstance(task_id, str)
         assert task_id.startswith("cron:ctx-isolation:")
         result = approval_module.check_execute_code_guard(
@@ -101,7 +101,7 @@ def test_run_job_cron_execute_code_deny_does_not_pollute_later_gateway_execute_c
             "args": None,
         },
     )
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
     monkeypatch.setattr(

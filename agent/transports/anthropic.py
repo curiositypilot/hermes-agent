@@ -1,7 +1,6 @@
 """Anthropic Messages API transport: conversion via agent/anthropic_adapter.py, normalization here."""
 
-import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
@@ -10,15 +9,21 @@ _MCP_PREFIX = "mcp__"
 _THINKING_TYPES = ("thinking", "redacted_thinking")
 
 
-def _unprefix_oauth_tool_name(name: str) -> str:
+def _unprefix_oauth_tool_name(name: str, offered: Collection[str] = ()) -> str:
     """Reverse the OAuth-wire ``mcp__`` prefix back to the registered tool name.
     Two originals map onto one wire name (``read_file`` / ``mcp_linear_get_issue``), so
-    resolve by registry lookup, never rewriting a name that already resolves natively.
-    OAuth wire aliases are checked LAST so a real tool under the wire name still wins."""
+    resolve against the names actually offered before consulting the registry. A registered
+    name can be withheld by check_fn while remaining discoverable through get_entry; it must
+    not shadow a different offered tool that shares the wire name. Registry fallback keeps
+    native precedence when no offered candidate matches. OAuth wire aliases are checked LAST."""
     from agent.anthropic_adapter import _OAUTH_TOOL_NAME_REVERSE_ALIASES
     from tools.registry import registry as _tool_registry
     bare = name[len(_MCP_PREFIX):]
-    for candidate in (name, "mcp_" + bare, bare):
+    candidates = (name, "mcp_" + bare, bare)
+    for candidate in candidates:
+        if candidate in offered:
+            return candidate
+    for candidate in candidates:
         if _tool_registry.get_entry(candidate):
             return candidate
     return _OAUTH_TOOL_NAME_REVERSE_ALIASES.get(bare, name)
@@ -36,7 +41,6 @@ class AnthropicTransport(ProviderTransport):
 
     _STOP_REASON_MAP = {
         "end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length", "stop_sequence": "stop",
-        "schema_enforcement_failed": "schema_enforcement_failed",
         "refusal": "content_filter", "model_context_window_exceeded": "length",
     }
 
@@ -68,12 +72,8 @@ class AnthropicTransport(ProviderTransport):
         """Parse content blocks (text/thinking/tool_use), map stop_reason, collect reasoning_details."""
         import json
         from agent.anthropic_message_convert import _sanitize_replay_block, _to_plain_data
-        finish_reason = self.response_finish_reason(response)
-        if finish_reason == "schema_enforcement_failed":
-            # Even parseable JSON and tool inputs in these blocks failed the requested schema.
-            logging.getLogger(__name__).warning("Anthropic schema enforcement failed, discarding output")
-            return NormalizedResponse(content=None, tool_calls=None, finish_reason=finish_reason)
         strip_tool_prefix = kwargs.get("strip_tool_prefix", False)
+        offered_tool_names = kwargs.get("tool_names") or ()
         text_parts, reasoning_parts, reasoning_details, tool_calls = [], [], [], []
         # Anthropic signs each thinking block against the blocks PRECEDING it; when thinking
         # interleaves with tool_use the parallel lists lose that order and replay -> HTTP 400.
@@ -95,7 +95,7 @@ class AnthropicTransport(ProviderTransport):
             elif block.type == "tool_use":
                 name = block.name
                 if strip_tool_prefix and name.startswith(_MCP_PREFIX):
-                    name = _unprefix_oauth_tool_name(name)
+                    name = _unprefix_oauth_tool_name(name, offered_tool_names)
                 tool_calls.append(ToolCall(id=block.id, name=name, arguments=json.dumps(block.input)))
         provider_data = {"reasoning_details": reasoning_details} if reasoning_details else {}
         stop_details = _to_plain_data(getattr(response, "stop_details", None))
@@ -107,7 +107,7 @@ class AnthropicTransport(ProviderTransport):
             provider_data["anthropic_content_blocks"] = ordered_blocks
         return NormalizedResponse(
             content="\n".join(text_parts) if text_parts else None, tool_calls=tool_calls or None,
-            finish_reason=finish_reason,
+            finish_reason=self.response_finish_reason(response),
             reasoning="\n\n".join(reasoning_parts) if reasoning_parts else None, usage=None,
             provider_data=provider_data or None,
         )
@@ -122,10 +122,11 @@ class AnthropicTransport(ProviderTransport):
         return self.map_finish_reason(response.stop_reason)
 
     def validate_response(self, response: Any) -> bool:
-        """Structural check; a terminal response can have no blocks, including a failed schema check."""
+        """Structural check; empty content is legitimate for ``end_turn``/``refusal`` (retrying
+        either would loop forever)."""
         content_blocks = getattr(response, "content", None)
         return isinstance(content_blocks, list) and (
-            bool(content_blocks) or getattr(response, "stop_reason", None) in {"end_turn", "refusal", "schema_enforcement_failed"}
+            bool(content_blocks) or getattr(response, "stop_reason", None) in {"end_turn", "refusal"}
         )
 
     def extract_cache_stats(self, response: Any) -> Optional[dict[str, int]]:

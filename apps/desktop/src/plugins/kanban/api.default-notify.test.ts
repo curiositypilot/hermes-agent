@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const doors = vi.hoisted(() => ({
@@ -15,7 +16,7 @@ vi.mock('@hermes/plugin-sdk', async () => {
   return {
     atom,
     queryClient: new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-    host: { ...doors, state: { connectionId }, activeConnectionId: () => connectionId.get() },
+    host: { ...doors, state: { connectionId, focusedSessionOwner: atom(null) }, activeConnectionId: () => connectionId.get() },
     useValue: vi.fn(),
     usePluginI18n: vi.fn(),
     captureGatewayFileDownload: vi.fn()
@@ -110,7 +111,7 @@ describe('default board event notifications', () => {
     resolveBoards({ current: 'late' })
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(socket).toHaveBeenCalledTimes(change === 'selection' ? 1 : 0)
-    expect(rest.mock.calls.some(([path]) => String(path).startsWith('/board?board=late'))).toBe(false)
+    expect(rest).not.toHaveBeenCalledWith('/board?board=late')
   })
 
   it('does not resolve or override a caller-selected board', async () => {
@@ -129,6 +130,34 @@ describe('default board event notifications', () => {
     expect(rest).not.toHaveBeenCalledWith('/boards')
   })
 
+  it('notifies the first blocked event after a heartbeat-only first frame', async () => {
+    // Its own board: the notifier's baselines are module state shared with the test below.
+    let frame!: (data: unknown) => void
+    let latest = 100
+    const rest = vi.fn(async (path: string) =>
+      path === '/boards' ? { current: 'heartbeat-board' } : { latest_event_id: latest }
+    )
+    dispose = bindApi(rest as never, { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() }, (_p, cb) => {
+      frame = cb
+
+      return vi.fn()
+    })
+    await vi.waitFor(() => expect(frame).toBeTypeOf('function'))
+    latest = 101
+    frame({ cursor: 101, events: [{ id: 101, kind: 'heartbeat', task_id: 'task' }] })
+    await vi.waitFor(() =>
+      expect(rest.mock.calls.filter(([path]) => path === '/board?board=heartbeat-board')).toHaveLength(2)
+    )
+    latest = 102
+    frame({
+      cursor: 102,
+      events: [{ id: 102, kind: 'blocked', task_id: 'task', payload: { reason: 'Need approval' } }]
+    })
+    await vi.waitFor(() =>
+      expect(doors.notify).toHaveBeenCalledWith(expect.objectContaining({ message: 'Need approval' }))
+    )
+  })
+
   it('pins the socket to the resolved board and notifies a post-baseline blocked event once', async () => {
     const callbacks: Array<(data: unknown) => void> = []
 
@@ -145,7 +174,7 @@ describe('default board event notifications', () => {
         return { current: 'default', boards: [{ slug: 'default' }] }
       }
 
-      if (path.startsWith('/board?board=default&') || path.startsWith('/board?done_limit=')) {
+      if (path === '/board?board=default' || path === '/board') {
         return { latest_event_id: latest }
       }
 
@@ -161,9 +190,7 @@ describe('default board event notifications', () => {
     // first-live-frame baseline seeding is separately owned by PR #116236.
     latest = 101
     callbacks[0]({ cursor: 101, events: [{ id: 101, kind: 'created' }] })
-    await vi.waitFor(() =>
-      expect(rest.mock.calls.filter(([path]) => String(path).startsWith('/board?board=default&'))).toHaveLength(2)
-    )
+    await vi.waitFor(() => expect(rest.mock.calls.filter(([path]) => path === '/board?board=default')).toHaveLength(2))
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(doors.notify).not.toHaveBeenCalled()
     latest = 102

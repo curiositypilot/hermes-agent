@@ -28,9 +28,10 @@ _announced_unavailable: set = set()   # keys: (server_id, binary_path_or_name)
 _announced_no_root: set = set()       # keys: (server_id, file_path)
 _announced_skipped: set = set()       # keys: (server_id, workspace_root)
 _announced_excluded: set = set()      # keys: (server_id, workspace_root)
+_announced_probe_failed: set = set()  # keys: (server_id,)
 _announced_untrusted: set = set()     # keys: (server_id, workspace_root)
 _ALL_BUCKETS = (_announced_active, _announced_unavailable, _announced_no_root, _announced_skipped, _announced_excluded,
-                _announced_untrusted)
+                _announced_untrusted, _announced_probe_failed)
 
 
 def _short_path(file_path: str) -> str:
@@ -100,16 +101,19 @@ def log_server_unavailable(server_id: str, binary_or_pkg: str) -> None:
     )
 
 
+def log_probe_failed(server_id: str, exc: BaseException) -> None:
+    """Looking for the server's command raised.  WARNING once per server, DEBUG thereafter."""
+    _emit_once(
+        _announced_probe_failed, (server_id,), server_id, logging.WARNING,
+        f"could not look for the server command ({type(exc).__name__}: {exc}); "
+        "no LSP check from this server while the lookup fails",
+        "server command lookup still failing",
+    )
+
+
 def log_timeout(server_id: str, file_path: str, kind: str = "diagnostics") -> None:
     """A request to the server timed out.  WARNING every time."""
     _emit(server_id, logging.WARNING, f"{kind} timed out for {_short_path(file_path)}")
-
-
-def log_check_wait_expired(server_id: str, file_path: str, cap: float) -> None:
-    """A save-triggered check (rust-analyzer's cargo check) did not end within ``cap``: the native
-    verdict is reported without its rustc-only errors.  WARNING every time."""
-    _emit(server_id, logging.WARNING, f"check wait expired after {cap:.0f}s for {_short_path(file_path)} "
-                                      "(native verdict kept)")
 
 
 def log_server_error(server_id: str, file_path: str, exc: BaseException) -> None:
@@ -186,6 +190,7 @@ __all__ = [
     "log_diagnostics",
     "log_disabled",
     "log_no_project_root",
+    "log_probe_failed",
     "log_reaped",
     "log_root_excluded",
     "log_server_error",

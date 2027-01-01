@@ -25,12 +25,6 @@ def _dir_holds_board(d: Path) -> bool:
     return (d / "board.json").exists()
 
 
-def clear_current_board() -> None:
-    """Remove ``<root>/kanban/current`` so the active board reverts to ``default``."""
-    _kb._assert_not_delegated_child_mutation()
-    _kb.current_board_path().unlink(missing_ok=True)
-
-
 def board_metadata_path(board: Optional[str] = None) -> Path:
     """``board.json`` path — display metadata only; the directory slug is the identity."""
     return _kb.board_dir(_kb._slug_or_default(board)) / "board.json"
@@ -39,15 +33,6 @@ def board_metadata_path(board: Optional[str] = None) -> Path:
 def _default_board_display_name(slug: str) -> str:
     """``atm10-server`` -> ``Atm10 Server``."""
     return " ".join(part.capitalize() for part in slug.replace("_", "-").split("-") if part) or slug
-
-
-def _meta_db_path(slug: str) -> str:
-    """The board's DB path for display. A fenced worker cannot resolve another board
-    (``KanbanBoardFenced``), so metadata shows that board's own path rather than failing."""
-    try:
-        return str(_kb.kanban_db_path(slug))
-    except _kb.KanbanBoardFenced:
-        return str(_kb.natural_board_path(slug, ("kanban.db",), "kanban.db"))
 
 
 def read_board_metadata(board: Optional[str] = None) -> dict:
@@ -63,6 +48,9 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "default_workdir": None,
         # Project scope: new tasks inherit it (deterministic worktree + branch).
         "project_id": None,
+        # The agent whose projects.db holds project_id. Absent on boards made before it was
+        # recorded: those resolve in the requesting agent's store, as they always did.
+        "project_profile": None,
         "created_at": None,
         "archived": False,
     }
@@ -77,7 +65,7 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
                 meta.update(raw)
     except (OSError, json.JSONDecodeError):
         pass
-    meta["db_path"] = _meta_db_path(slug)
+    meta["db_path"] = str(_kb.kanban_db_path(slug))
     return meta
 
 
@@ -85,10 +73,11 @@ def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
+    project_profile: Optional[str] = None,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
-    set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
-    "" = clear (``project_id`` is not validated here)."""
+    set on first write. ``project_id``/``project_profile``/``default_workdir``: ``None`` =
+    unchanged, "" = clear (not validated here). Setting ``project_id`` without an owner drops it."""
     _kb._assert_not_delegated_child_mutation()
     slug = _kb._slug_or_default(board)
     meta = read_board_metadata(slug)
@@ -101,7 +90,10 @@ def write_board_metadata(
             meta[key] = str(value)
     if archived is not None:
         meta["archived"] = bool(archived)
-    for key, value in (("default_workdir", default_workdir), ("project_id", project_id)):
+    if project_id is not None and project_profile is None:
+        project_profile = ""  # a project set without its owner (or cleared) keeps no stale owner
+    for key, value in (("default_workdir", default_workdir), ("project_id", project_id),
+                       ("project_profile", project_profile)):
         if value is not None:
             meta[key] = str(value) if value else None
     if not meta.get("created_at"):
@@ -111,24 +103,36 @@ def write_board_metadata(
     path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
     )
-    meta["db_path"] = _meta_db_path(slug)
+    meta["db_path"] = str(_kb.kanban_db_path(slug))
     return meta
+
+
+def retarget_project_owner(old: str, new: str) -> list[str]:
+    """Re-point every board whose project belongs to agent ``old`` at ``new`` (``hermes profile
+    rename`` moved that agent's ``projects.db`` with it). Only ``project_profile`` changes; returns
+    the slugs rewritten."""
+    changed = []
+    for meta in list_boards(include_archived=True):
+        if meta.get("project_profile") == old:
+            write_board_metadata(meta["slug"], project_profile=new)
+            changed.append(meta["slug"])
+    return changed
 
 
 def create_board(
     slug: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, default_workdir: Optional[str] = None,
-    project_id: Optional[str] = None,
+    project_id: Optional[str] = None, project_profile: Optional[str] = None,
 ) -> dict:
     """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata)."""
     normed = _kb._require_slug(slug)
-    _kb.kanban_db_path(board=normed)  # a fenced worker gets KanbanBoardFenced before any write
     # Explicit creation clears any archived tombstone at this slug (left by
     # remove_board(archive=True)) — otherwise _kb.init_db() below would rightly
     # refuse to recreate the archived board's DB (#43243).
     meta = write_board_metadata(
         normed, name=name, description=description, icon=icon, color=color,
-        default_workdir=default_workdir, project_id=project_id, archived=False,
+        default_workdir=default_workdir, project_id=project_id, project_profile=project_profile,
+        archived=False,
     )
     # Touch the DB so list_boards() sees it immediately.
     _kb.init_db(board=normed)
@@ -172,7 +176,7 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
 
     # If the user removed the currently-active board, revert to default.
     if _kb.get_current_board() == normed:
-        clear_current_board()
+        _kb.clear_current_board()
 
     # A concurrent connect() after the rename recreates an empty DB file; drop
     # the init cache first so the schema pass re-runs on it.
@@ -203,6 +207,7 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
             color=prior_meta.get("color"),
             default_workdir=prior_meta.get("default_workdir"),
             project_id=prior_meta.get("project_id"),
+            project_profile=prior_meta.get("project_profile"),
             archived=True,
         )
         return {"slug": normed, "action": "archived", "new_path": str(target)}

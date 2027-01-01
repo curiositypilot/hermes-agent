@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import time
 from functools import partial
 from pathlib import Path
 import weakref
@@ -18,7 +19,6 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
-from gateway.kanban_watchers_origin import ORIGIN_MODES, OriginPlanner, origin_settings
 from gateway.wake import session_owned_by_profile
 
 
@@ -45,8 +45,7 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-# ``origin_stalled`` (stall detector) is claimed by every sub but only origin-mode subs act on it.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "origin_stalled")
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
@@ -119,14 +118,22 @@ def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
 
 _ANCHORLESS_WARNED: set[tuple] = set()
 
+# Chat types whose ``chat_id`` is the thread's own id, not the conversation it lives in: only those
+# rows need a recorded ``parent_chat_id`` to be placed under a channel-level route.
+_THREAD_CHAT_TYPES = frozenset({"thread", "forum", "forum_post", "forum-post", "topic"})
+
+
+def _chat_type_of(sub: dict, metadata: dict) -> str:
+    """The subscription's chat type, normalized; ``""`` when the row records none."""
+    return str(sub.get("chat_type") or metadata.get("chat_type") or "").strip().lower()
+
 
 def _warn_anchorless_thread_sub_once(sub: dict, platform: str) -> None:
     """A thread-shaped subscription without ``parent_chat_id`` cannot match a channel-level
     ``profile_routes`` entry, so the fail-closed route gate skips it on every tick. Say so ONCE per
     row at WARNING — a subscription that can never deliver was invisible below DEBUG (#110919)."""
     metadata = sub.get("delivery_metadata") or {}
-    thread_like = bool(sub.get("thread_id")) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic"}
+    thread_like = bool(sub.get("thread_id")) or _chat_type_of(sub, metadata) in _THREAD_CHAT_TYPES
     if not thread_like or metadata.get("parent_chat_id"):
         return
     key = (sub.get("task_id"), platform, sub.get("chat_id"), sub.get("thread_id") or "")
@@ -185,9 +192,19 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
     parent = metadata.get("parent_chat_id")
     chat, thread = sub.get("chat_id"), sub.get("thread_id") or None
     user_id = sub.get("user_id") or None
-    thread_like = bool(thread) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic",
-    }
+    chat_type = _chat_type_of(sub, metadata)
+    thread_like = bool(thread) or chat_type in _THREAD_CHAT_TYPES
+    # The anchor a channel route may stand in for. Only a KNOWN non-thread ``chat_type`` proves
+    # ``chat`` is the conversation a thread lives in: a DM or a channel carries its own parent, so
+    # only a route that really names that chat may claim it — standing the ROUTE's chat in instead
+    # let any channel route on the platform match itself and refuse a DM thread the default profile
+    # owns (#151520). Known means supplied by the subscriber (``add_notify_sub`` copies it into the
+    # metadata): the row column defaults to 'dm' when none was given, so a CLI Discord thread row
+    # storing the thread's own id in ``chat_id`` would read as hosted. Such a row, and an untyped
+    # legacy one, has no knowable parent and the ordered gate keeps its historical assumption: an
+    # earlier channel route is never skipped (#110919).
+    stated_type = str(metadata.get("chat_type") or "").strip().lower()
+    hosted_parent = chat if thread_like and stated_type and stated_type not in _THREAD_CHAT_TYPES else None
     # Preserve canonical route order, including equal-specificity ties. An older
     # row missing an anchor must not skip a potentially winning route. Reuse the
     # route's matcher (including platform-specific identity aliases), not a second
@@ -207,7 +224,8 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
             served = {name for name, _home in _multiplex_profile_homes(config)}
             return primary if profile in served else None
         if route.matches(platform.value, guild_id=guild or route.guild_id, chat_id=chat,
-                         thread_id=thread, parent_chat_id=parent or (route.chat_id if thread_like else None),
+                         thread_id=thread,
+                         parent_chat_id=parent or hosted_parent or (route.chat_id if thread_like else None),
                          user_id=user_id or route.user_id):
             return None
     # A stateless (api_server) subscription carries a RAW session id, not a routable chat, so no
@@ -223,6 +241,55 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
 
 
 # --- Collection (runs in a worker thread) ---
+
+
+class _WakeBackoff:
+    """Pace of wakes to local chats whose receipt refuses to restore: 5 s doubling to 15 min, per chat, so every
+    card reporting to one chat shares one attempt. It ends when the profile that refused the chat restores it
+    (``restored``), never because the chat is open: an open chat's stored receipt is checked again on every
+    wake. In memory: a restart tries again at once."""
+
+    FIRST_S, CAP_S = 5.0, 900.0
+
+    def __init__(self) -> None:
+        # chat -> (delay, monotonic time of next try, profile id of the authority that refused it)
+        self._chats: dict[tuple[str, str], tuple[float, float, Optional[str]]] = {}
+
+    @staticmethod
+    def _chat(sub: dict) -> tuple[str, str]:
+        return str(sub.get("notifier_profile") or ""), str(sub["chat_id"])
+
+    def waiting(self, sub: dict) -> bool:
+        """Whether this chat's next attempt is still ahead."""
+        state = self._chats.get(self._chat(sub))
+        return state is not None and (sub.get("platform") or "").lower() == "local" and time.monotonic() < state[1]
+
+    def restored(self, profile_id: str, chat_ids: Any) -> None:
+        """*profile_id*'s authority restored the chat these ids (its lineage) name: its wakes are due now."""
+        for chat, state in list(self._chats.items()):
+            if state[2] == profile_id and chat[1] in chat_ids:
+                self._chats.pop(chat, None)
+
+    def refused(self, sub: dict, exc: Any) -> None:
+        chat, now = self._chat(sub), time.monotonic()
+        delay, due, _profile = self._chats.get(chat, (0.0, 0.0, None))
+        if now < due:
+            return  # another card of the same chat, claimed in the same tick
+        if not delay:
+            logger.warning("kanban notifier: chat %s cannot be opened (%s); keeping its subscriptions and retrying "
+                           "less often, up to every %d min", chat[1], exc, self.CAP_S // 60)
+        delay = min(delay * 2, self.CAP_S) if delay else self.FIRST_S
+        self._chats[chat] = delay, now + delay, exc.refused_by
+
+    def clear(self, sub: dict) -> None:
+        self._chats.pop(self._chat(sub), None)
+
+
+def _wake_backoff(runner: Any) -> _WakeBackoff:
+    pace = getattr(runner, "_kanban_wake_backoff", None)
+    if pace is None:
+        pace = runner._kanban_wake_backoff = _WakeBackoff()
+    return pace
 
 
 class _Collector:
@@ -250,17 +317,6 @@ class _Collector:
         # and again at delivery, rewinding if the route or adapter changed.
         self.active_platforms = _platform_names(runner.adapters).union(
             *(_platform_names(m) for m in self.profile_adapters.values()))
-        self._origin_settings = None
-        self._origin_planner: Optional[OriginPlanner] = None
-
-    def _plan_origin(self, conn: Any, sub: dict, task: Any, events: list) -> Any:
-        """Origin-push decision for an origin/origin_fail sub (``kanban.origin_push``, read once a tick)."""
-        if self._origin_settings is None:
-            from gateway.warning_notifications import effective_user_config
-            self._origin_settings = origin_settings(effective_user_config())
-        if self._origin_planner is None or self._origin_planner.conn is not conn:
-            self._origin_planner = OriginPlanner(self.kb, conn, self._origin_settings)
-        return self._origin_planner.plan(sub, task, events)
 
     def collect(self) -> list[dict]:
         if not self.active_platforms:
@@ -324,33 +380,19 @@ class _Collector:
         if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
             _warn_anchorless_thread_sub_once(sub, platform)
             return None
+        if _wake_backoff(self.runner).waiting(sub):
+            return None  # unclaimed: its events keep for the next attempt
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
             thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
         )
         if not events:
             return None
-        task = self.kb.get_task(conn, sub["task_id"])
+        task, result_files = _kbn().task_and_result_files(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
-        claimed = {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
-        if sub.get("delivery_mode") in ORIGIN_MODES:
-            try:
-                claimed["origin"] = self._plan_origin(conn, sub, task, events)
-            except BaseException:
-                # Undo the claim so the next tick re-plans instead of losing the events; the
-                # caller's per-subscription handler keeps the rest of the tick going.
-                logger.warning("kanban notifier: origin plan for %s failed", sub["task_id"], exc_info=True)
-                _kbn().rewind_notify_cursor(
-                    conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-                    thread_id=sub.get("thread_id") or "", claimed_cursor=cursor, old_cursor=old_cursor)
-                raise
-            lead = self._origin_planner.absorbed_into
-            if lead is not None:
-                # Its stall line rides on the batch's wake: delivered, or rewound, with that wake.
-                lead.riders.append(claimed)
-                return None
-        return claimed
+        return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task,
+                "result_files": result_files, "board": slug}
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -419,6 +461,12 @@ def _first_line(text: str, limit: int) -> str:
     return lines[0][:limit] if lines else text[:limit]
 
 
+def _missing_files(ev: Any) -> str:
+    """One line naming declared files that were not found, or ``""``."""
+    missing = _payload(ev, "missing_artifacts")
+    return "\n" + t("gateway.kanban.ping.missing_files", files=", ".join(missing)[:300]) if missing else ""
+
+
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = None
@@ -428,7 +476,8 @@ def _fmt_completed(ev, n) -> tuple:
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
     handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
-    return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    msg = t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff)
+    return msg + _missing_files(ev), wake_handoff, None
 
 
 def _fmt_review_requested(ev, n) -> tuple:
@@ -441,7 +490,8 @@ def _fmt_review_requested(ev, n) -> tuple:
         summary = str(summary)
         handoff = f"\n{summary[:200]}"
         wake_handoff = _first_line(summary, 200)
-    return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
+    msg = t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff)
+    return msg + _missing_files(ev), wake_handoff, None
 
 
 def _fmt_changes_requested(ev, n) -> tuple:
@@ -514,9 +564,6 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "block_loop_detected": _fmt_block_loop_detected,
 }
 
-# Error kinds ``cron.failure_route`` takes from the chat (``_KanbanNotification._card_owns_event``).
-_CARD_OWNED_KINDS = frozenset({"gave_up", "crashed", "timed_out"})
-
 
 # --- Delivery of one claimed batch (one subscription, N events) ---
 
@@ -548,10 +595,8 @@ class _KanbanNotification:
         # The wake self-post path needs the key even when every event was skipped.
         self.sub_key = (sub["task_id"], sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         mode = sub.get("delivery_mode") or "notify"
-        # Origin modes never ping and wake only on the planner's decision (``d["origin"]``).
-        self.origin_mode = mode in ORIGIN_MODES
         self.wake_agent = mode in ("notify+wake", "wake")
-        self.send_passive = mode not in ("wake", *ORIGIN_MODES)
+        self.send_passive = mode != "wake"
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
         self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
@@ -563,11 +608,9 @@ class _KanbanNotification:
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
     async def rewind(self) -> None:
-        plan = self.d.get("origin")
-        for claim in [self.d, *(plan.riders if plan is not None else ())]:
-            await _to_thread_process_service(
-                self.runner._kanban_rewind, claim["sub"], claim["cursor"], claim.get("old_cursor", 0), claim.get("board"),
-            )
+        await _to_thread_process_service(
+            self.runner._kanban_rewind, self.sub, self.d["cursor"], self.d.get("old_cursor", 0), self.board_slug,
+        )
 
     async def advance(self) -> None:
         await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)
@@ -705,37 +748,10 @@ class _KanbanNotification:
             if not profile_exists(self.sub_profile):
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
-            from gateway.kanban_wake_hold import wake_hold
-            if await wake_hold(self.runner).absorb(
-                    self.runner._session_key_for_source(_source), self.synth, diagnostic=self.wake_diagnostic):
-                logger.info("kanban notifier: wake for %s joined the held wakes of its chat", self.task_id)
-                return
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
-                               notification_category="diagnostic" if self.wake_diagnostic else "result")
+                               notification_category="diagnostic" if self.wake_diagnostic else "result",
+                               display_text=self.synth.partition("\n")[0])
         self._log_woke()
-
-    async def _card_owns_event(self, ev: Any) -> bool:
-        """True when ``cron.failure_route`` (subscriber profile's config) takes this error event.
-
-        ``gave_up`` is handed to the router (``None`` = send the old ping). ``crashed``/``timed_out``
-        are retries in flight: the card's events own them, and a run that keeps failing ends as
-        ``gave_up``, so they are skipped outright while a route is configured. Deliveries run in
-        sequence, so a slow router (up to its timeout) delays the tick's later pings; fine at gave_up volume.
-        """
-        if ev.kind not in _CARD_OWNED_KINDS:
-            return False
-        from cron import failure_route
-        from gateway.warning_notifications import effective_user_config
-        cfg = effective_user_config()
-        if not failure_route.route_configured(cfg):
-            return False
-        if ev.kind != "gave_up":
-            logger.debug("kanban notifier: %s event for %s skipped (cron.failure_route set)", ev.kind, self.task_id)
-            return True
-        failures = _payload(ev, "failures") or "?"
-        text = f"{self.task_id} gave up after {failures} attempts: {_payload(ev, 'error') or 'no error recorded'}"
-        payload = {"source": "kanban", "job_id": self.task_id, "job_name": self.title, "text": text}
-        return bool(await asyncio.to_thread(failure_route.route_event, payload, cfg))
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
         """Send one text ping; raises on adapter exception or SendResult(success=False)."""
@@ -764,10 +780,14 @@ class _KanbanNotification:
         # handoff time. Retry exposure matches ``completed`` (the sub cursor is
         # rewound only when a send failed).
         if ev.kind in ("completed", "review_requested"):
+            # Text a chat member typed names no deliverable: neither this handoff's nor the card's result,
+            # which someone else may have written since.
+            typed = (ev.payload or {}).get("deliver_files") is False
             try:
                 await self.runner._deliver_kanban_artifacts(
                     adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
-                    event_payload=getattr(ev, "payload", None), task=self.task,
+                    event_payload=None if typed else getattr(ev, "payload", None),
+                    task=self.task if self.d.get("result_files") else None,
                 )
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)
@@ -789,15 +809,13 @@ class _KanbanNotification:
                     "on wake self-post instead", self.platform_str, self.task_id,
                 )
                 continue
-            if not self.send_passive and not self.origin_mode:
+            if not self.send_passive:
                 # Wake-only: the wake path is the sole delivery and resolves the counter.
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
-                # A card owns it (cron.failure_route) or the ping went out; both settle the cursor.
-                # Origin subs never ping, but ``gave_up`` still goes to the failure route first.
-                if not (await self._card_owns_event(ev) or (self.send_passive and await self._send_event(ev, msg))):
+                if await self._send_event(ev, msg) is False:
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
@@ -831,9 +849,25 @@ class _KanbanNotification:
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
+
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
-        async with self._owner_scope():
+        from gateway.profile_routing import ProfileRouteRejected
+        try:
+            owner_scope = self._owner_scope()
+        except ProfileRouteRejected as exc:
+            # Never ping/wake under the launch profile. A parked profile may be served again; a
+            # deleted one counts as a failure so its subscription is eventually dropped.
+            from hermes_cli.profiles import profile_exists
+            if profile_exists(self.sub_profile):
+                await self.rewind()
+            else:
+                await self.delivery_failed(
+                    "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
+                    (self.task_id, self.platform_str),
+                    "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
+            return
+        async with owner_scope:
             if not await self._send_pings():
                 return
             # All text pings delivered (or skipped for non-push / wake-only).
@@ -845,7 +879,7 @@ class _KanbanNotification:
                 [ev for ev in original_events if not diagnostic_event(ev)],
             ])
             wake_payloads = []
-            for events in ([] if self.origin_mode else wake_groups):
+            for events in wake_groups:
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
@@ -856,21 +890,33 @@ class _KanbanNotification:
                 if self.wake_kinds:
                     wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
-            if self.origin_mode:
-                wake_payloads = self._origin_payloads()
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
 
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
+            if _wake_backoff(self.runner).waiting(self.sub):
+                await self.rewind()  # another card of this chat was refused earlier in this tick
+                return
             try:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
-            except WakeNotAccepted:
+                _wake_backoff(self.runner).clear(self.sub)
+            except WakeNotAccepted as exc:
+                if exc.permanent:
+                    # The chat was deleted: rewinding would claim this same event on every tick (#155582).
+                    logger.warning("kanban notifier: dropping subscription %s on %s: its chat was deleted",
+                                   self.task_id, self.platform_str)
+                    self.clear_failures()
+                    await self.unsub()
+                    return
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
                 await self.rewind()
+                if exc.receipt_refused:
+                    # Not proven gone, so the subscription stays, but every 5 s is a storm (#169556).
+                    _wake_backoff(self.runner).refused(self.sub, exc)
                 return
             except Exception as _wk_err:
                 await self._wake_failed(
@@ -879,12 +925,7 @@ class _KanbanNotification:
                     _wk_err,
                 )
                 return
-        if self.origin_mode:
-            await self._record_origin()
 
-        await self._settle(is_push)
-
-    async def _settle(self, is_push: bool) -> None:
         # Delivery complete: advance the cursor (the dedup mechanism).
         await self.advance()
         if not is_push:
@@ -892,30 +933,3 @@ class _KanbanNotification:
         # Unsubscribe only on archive; ``done`` is reversible.
         if self.task and self.task.status == "archived":
             await self.unsub()
-
-    def _origin_payloads(self) -> list:
-        """The planner's wake for an origin sub as a wake payload (no passive ping ever)."""
-        plan = self.d.get("origin")
-        if plan is None:
-            return []
-        task = self.task
-        self.session_key = ((getattr(task, "session_id", None) or "") if self.is_push_adapter
-                            else (self.sub["chat_id"] or getattr(task, "session_id", None) or ""))
-        # Status the user asked for: never muted as a diagnostic.
-        return [(plan.text, False, set(plan.kinds))]
-
-    async def _record_origin(self) -> None:
-        """After an accepted wake: stamp the batch/failure wake times the planner decided, then
-        write ``origin_woken`` on every card the wake covered."""
-        plan = self.d.get("origin")
-        if plan is None:
-            return
-        for ref, patch in plan.records:
-            await _to_thread_process_service(partial(
-                self.runner._kanban_sub_op, self.board_slug, "merge_notify_delivery_metadata", ref, patch=patch))
-        from gateway.kanban_wake_hold import wake_digest
-        wake = wake_digest(plan.text)
-        for ref, payload in plan.covered.values():
-            await _to_thread_process_service(partial(
-                self.runner._kanban_sub_op, self.board_slug, "record_origin_woken", ref,
-                payload={**payload, "wake": wake}))

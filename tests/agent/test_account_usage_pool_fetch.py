@@ -147,15 +147,13 @@ def test_anthropic_fetch_honors_explicit_api_key_and_marks_model_scoped_windows(
 
     def fake_get_json(url, headers, *, timeout):
         called["url"], called["headers"] = url, headers
-        # utilization is a percent (0-100) on the wire (fork t_e1b8bf33): 1.0 is a fresh 1% session,
-        # never "100%".
-        return {"five_hour": {"utilization": 30.0, "resets_at": "2026-10-05T12:00:00Z"},
-                "seven_day": {"utilization": 20.0, "resets_at": "2026-10-08T12:00:00Z"},
-                "seven_day_opus": {"utilization": 100.0, "resets_at": "2026-10-09T12:00:00Z"},
-                "seven_day_sonnet": {"utilization": 40.0, "resets_at": "2026-10-09T12:00:00Z"}}
+        return {"five_hour": {"utilization": 0.3, "resets_at": "2026-10-05T12:00:00Z"},
+                "seven_day": {"utilization": 0.2, "resets_at": "2026-10-08T12:00:00Z"},
+                "seven_day_opus": {"utilization": 1.0, "resets_at": "2026-10-09T12:00:00Z"},
+                "seven_day_sonnet": {"utilization": 0.4, "resets_at": "2026-10-09T12:00:00Z"}}
 
     monkeypatch.setattr(account_usage, "_get_json", fake_get_json)
-    monkeypatch.setattr(account_usage, "resolve_anthropic_usage_token",
+    monkeypatch.setattr(account_usage, "resolve_anthropic_token",
                         lambda **kw: (_ for _ in ()).throw(AssertionError("ambient token must not be consulted")))
 
     snapshot = fetch_account_usage("anthropic", api_key="sk-ant-oat-explicit-token")
@@ -182,7 +180,8 @@ def test_read_only_fetch_remembered_under_identity_slot(monkeypatch, tmp_path):
         fetch_account_usage("openai-codex", base_url=server.url, api_key=token,
                             read_only=True, identity_id="codex:acct-7:user-7")
 
-    snapshot = cached_account_usage("openai-codex", identity_id="codex:acct-7:user-7")
+    assert cached_account_usage("openai-codex", identity_id="codex:acct-7:user-7") is None
+    snapshot = cached_account_usage("openai-codex", identity_id="codex:acct-7:user-7", base_url=server.url)
     assert snapshot is not None and snapshot.windows[0].used_percent == 66.0
     assert cached_account_usage("openai-codex") is None, \
         "a per-credential snapshot must never pose as the provider-wide gauge"

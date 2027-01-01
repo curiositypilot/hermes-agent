@@ -17,7 +17,7 @@ import pytest
 
 
 @pytest.fixture()
-def isolated_kanban_home(monkeypatch, fresh_hermes_modules):
+def isolated_kanban_home(monkeypatch):
     """Spin up a fresh HERMES_HOME with a clean kanban DB."""
     test_home = tempfile.mkdtemp(prefix="kanban_cli_passthrough_")
     os.makedirs(os.path.join(test_home, "profiles", "default"), exist_ok=True)
@@ -43,7 +43,7 @@ def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, m
         }
     }
     monkeypatch.setattr(
-        "hermes_cli.config.load_config", lambda: fake_config
+        "hermes_cli.config.load_config_readonly", lambda: fake_config
     )
 
     captured = {}
@@ -76,7 +76,7 @@ def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypat
     from hermes_cli import kanban_db_dispatch as kbd
 
     fake_config = {"kanban": {"max_spawn": 10}}
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: fake_config)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: fake_config)
 
     captured = {}
     monkeypatch.setattr(

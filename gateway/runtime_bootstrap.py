@@ -20,14 +20,19 @@ _PURPOSE_CAPABILITIES = {
 }
 # A grant's profile reach: its own home, or (interactive only) every served sibling.
 _SCOPES = frozenset({'profile', 'host'})
+# The one ``via`` a mint may name: the dashboard relaying a chat for a client signed in to it. The
+# grant carries it to the socket that redeems the ticket; nothing that socket sends can set it.
+DASHBOARD_LOGIN = 'dashboard-login'
+
+
+def _is_browser_base(value) -> bool:
+    from hermes_cli.dashboard_auth.prefix import _normalise_public_url
+    return isinstance(value, str) and len(value) <= 2048 and _normalise_public_url(value) == value
 
 
 class TicketStore:
     TTL_SECONDS = 30
     MAX_ENTRIES = 1024
-    # Outstanding tickets one sandboxed worker may hold: its WorkerRPC redeems each at once, so a
-    # handful covers redials; the cap keeps it from filling the shared store (every other mint fails).
-    MAX_PER_WORKER = 4
 
     def __init__(self, instance_id: str, profile_ids: frozenset[str]):
         if not instance_id or not profile_ids:
@@ -37,35 +42,33 @@ class TicketStore:
         self._entries: dict[str, tuple[float, dict]] = {}
         self._lock = threading.Lock()
 
-    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False,
-             worker_binding=None) -> str:
+    def mint(self, *, profile_id, subject, purpose, scope='profile', refuse_restart_wait=False, via=None,
+             browser_base='') -> str:
         """``scope='host'`` lets an interactive connection select every profile this process
         serves (the Desktop's one shared socket); the default binds exactly ``profile_id``.
         ``refuse_restart_wait``: the socket redeeming it is refused while a restart's after-turn
         wait is open, however long after the mint that wait began (a machine poller, never a human).
-        ``worker_binding``: the host ``(pid, birth)`` of the sandboxed managed worker the ticket is
-        minted for; the redeemed connection may then claim only that process (session_worker._claim)."""
+        ``via``: ``DASHBOARD_LOGIN`` when the dashboard mints an interactive ticket for a signed-in
+        client's relayed chat; the grant then carries it.
+        ``browser_base``: where that client's browser reaches the dashboard, as the dashboard itself worked
+        it out; a card's OAuth redirect returns there."""
         if (profile_id not in self.profile_ids or purpose not in _PURPOSE_CAPABILITIES or not subject
                 or scope not in _SCOPES or (scope == 'host' and purpose != 'interactive')
-                or (worker_binding is not None and purpose != 'worker-adoption')):
+                or (via is not None and (via != DASHBOARD_LOGIN or purpose != 'interactive'))
+                or (browser_base and (purpose != 'interactive' or not _is_browser_base(browser_base)))):
             raise PermissionError('bootstrap binding rejected')
-        binding = None if worker_binding is None else tuple(worker_binding)
         with self._lock:
             now = time.monotonic()
             self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
             if len(self._entries) >= self.MAX_ENTRIES:
                 raise PermissionError('bootstrap capacity exhausted')
-            if binding is not None and sum(
-                    grant.get('worker_binding') == binding for _expires, grant in self._entries.values()
-            ) >= self.MAX_PER_WORKER:
-                raise PermissionError('bootstrap capacity exhausted for this worker')
             ticket = secrets.token_urlsafe(32)
-            grant = {'instance_id': self.instance_id, 'profile_id': profile_id, 'subject': subject,
-                     'purpose': purpose, 'capabilities': _PURPOSE_CAPABILITIES[purpose], 'scope': scope,
-                     'refuse_restart_wait': bool(refuse_restart_wait)}
-            if binding is not None:
-                grant['worker_binding'] = binding
-            self._entries[hashlib.sha256(ticket.encode()).hexdigest()] = (now + self.TTL_SECONDS, grant)
+            self._entries[hashlib.sha256(ticket.encode()).hexdigest()] = (
+                now + self.TTL_SECONDS,
+                {'instance_id': self.instance_id, 'profile_id': profile_id, 'subject': subject,
+                 'purpose': purpose, 'capabilities': _PURPOSE_CAPABILITIES[purpose], 'scope': scope,
+                 'refuse_restart_wait': bool(refuse_restart_wait), **({'via': via} if via else {}),
+                 **({'browser_base': browser_base} if browser_base else {})})
             return ticket
 
     def redeem(self, ticket, *, profile_id, purpose) -> dict:

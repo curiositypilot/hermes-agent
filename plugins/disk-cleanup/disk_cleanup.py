@@ -1,6 +1,6 @@
 """disk_cleanup — ephemeral file cleanup library behind the disk-cleanup plugin.
 
-Rules: test files after 1 day; temp after 7 days; cron-output
+Rules: test files delete at task end (age >= 0); temp after 7 days; cron-output
 after 14 days; empty dirs under HERMES_HOME always. Prompt-only: research
 (keep 10 newest, > 30 days), chrome-profile > 14 days, any file > 500 MB.
 Scope: strictly HERMES_HOME and /tmp/hermes-*; never ~/.hermes/logs/ or system dirs.
@@ -17,7 +17,7 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ def _log(message: str) -> None:
     """Append to the audit log; never let it break the agent loop."""
     with contextlib.suppress(OSError):
         log_file = _state_file("cleanup.log")
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_under_hermes_home(log_file.parent)
         ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(f"[{ts}] {message}\n")
@@ -69,7 +69,7 @@ def _log(message: str) -> None:
 def load_tracked() -> list[dict[str, Any]]:
     """Load tracked.json.  Restores from ``.bak`` on corruption."""
     tf = _state_file("tracked.json")
-    tf.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_under_hermes_home(tf.parent)
     if not tf.exists():
         return []
 
@@ -91,7 +91,7 @@ def load_tracked() -> list[dict[str, Any]]:
 def save_tracked(tracked: list[dict[str, Any]]) -> None:
     """Atomic write: ``.tmp`` → backup old → rename."""
     tf = _state_file("tracked.json")
-    tf.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_under_hermes_home(tf.parent)
     tmp = tf.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(tracked, indent=2), encoding="utf-8")
     if tf.exists():
@@ -110,8 +110,6 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     "patches", "projects", "skins", "themes", "contributors",
     # Per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "workspace", "plans", "home",
-    # User-authored operator scripts — not disposable, even when named test_*/tmp_* (#107343).
-    "scripts",
     # Kanban owns its own lifecycle (workspaces GC'd at terminal state, attachments live with the task).
     "kanban"})
 
@@ -130,9 +128,6 @@ _NEVER_TRACK_TOP_LEVEL = frozenset({
     # per-profile user trees bootstrapped by ``profiles.py::_PROFILE_DIRS`` (#112859).
     "patches", "projects", "skins", "themes", "contributors",
     "profiles", "backups", "optional-skills", "workspace", "plans", "home",
-    # User-authored operator scripts — never auto-delete files inside these just because they
-    # happen to be named test_* or tmp_* (#107343).
-    "scripts",
     # Kanban task attachments/workspaces have their own lifecycle; test_* staging files there are
     # not disposable (#114552).
     "kanban"})
@@ -144,7 +139,7 @@ def _is_protected_dir(p: Path) -> bool:
     if not p.is_dir():
         return False
     with contextlib.suppress(ValueError, OSError):
-        rel = p.resolve().relative_to(get_hermes_home())
+        rel = p.resolve().relative_to(get_hermes_home().resolve())
         return not rel.parts or rel.parts[0] in _EMPTY_DIR_PROTECTED_TOP_LEVEL
     return False
 
@@ -161,7 +156,7 @@ def _protected_cron_paths(home: Path) -> frozenset:
 # Paths under $HERMES_HOME that must NEVER be deleted by quick(), regardless of what the stored category
 # says. This is a defense-in-depth guard against stale tracked.json entries from before #34840.
 def _is_protected_cron_path(p: Path) -> bool:
-    return str(p.resolve()) in _protected_cron_paths(get_hermes_home())
+    return str(p.resolve()) in _protected_cron_paths(get_hermes_home().resolve())
 
 
 def fmt_size(n: float) -> str:
@@ -215,26 +210,44 @@ def forget(path_str: str) -> int:
     return removed
 
 
+def _still_in_place(p: Path) -> bool:
+    """True when no link added below HERMES_HOME or ``/tmp/hermes-*`` sends tracked *p* elsewhere.
+
+    The root itself may be a link: a home moved to another disk, or macOS ``/tmp``.
+    """
+    home, tmp = get_hermes_home(), Path("/tmp")  # no-tmp: ok — safe root, not a scratch path
+    try:
+        resolved = p.resolve()
+        for root in (home, home.resolve()):
+            if p.is_relative_to(root):
+                return resolved == root.resolve() / p.relative_to(root)
+        for root in (tmp, tmp.resolve()):
+            if p.is_relative_to(root):
+                return is_safe_path(p) and resolved == root.resolve() / p.relative_to(root)
+    except (OSError, RuntimeError):
+        pass
+    return False
+
+
 def _live_items(tracked: list[dict], now: datetime, *, log_stale: bool = False) -> Iterator[tuple[dict, Path, int]]:
-    """Yield ``(item, path, age_days)`` for entries whose path still exists."""
+    """Yield ``(item, path, age_days)`` for entries whose path still exists where it was tracked.
+
+    ``track()`` checked the path once; a parent directory replaced by a link since then would make
+    a cleanup delete files somewhere else.
+    """
     for item in tracked:
         p = Path(item["path"])
-        if p.exists():
+        if not _still_in_place(p):
+            if log_stale:
+                _log(f"REJECT: {p} (no longer where it was tracked; removed from tracking)")
+        elif p.exists():
             yield item, p, (now - datetime.fromisoformat(item["timestamp"])).days
         elif log_stale:
             _log(f"STALE: {p} (removed from tracking)")
 
 
-# ``.days`` truncates, so age >= 1 is a 24h floor. age >= 0 deleted files seconds
-# after write_file (session_end AUTO_QUICK); a same-day test_* under an unprotected
-# tree is still in use.
-_TEST_MIN_AGE_DAYS = 1
-
-
 def _is_auto_delete(cat: str, age: int) -> bool:
-    return ((cat == "test" and age >= _TEST_MIN_AGE_DAYS)
-            or (cat == "temp" and age > 7)
-            or (cat == "cron-output" and age > 14))
+    return cat == "test" or (cat == "temp" and age > 7) or (cat == "cron-output" and age > 14)
 
 
 def _prompt_group(item: dict, age: int) -> Optional[str]:
@@ -282,9 +295,8 @@ def dry_run() -> tuple[list[dict], list[dict]]:
     return auto, prompt
 
 
-def quick(own_tests: Optional[set[str]] = None) -> dict[str, Any]:
-    """Safe deterministic cleanup — no prompts. Returns ``{deleted, empty_dirs, freed, errors}``.
-    With *own_tests* (a turn end), other runs' ``test`` entries stay until older than 7 days."""
+def quick() -> dict[str, Any]:
+    """Safe deterministic cleanup — no prompts. Returns ``{deleted, empty_dirs, freed, errors}``."""
     deleted = freed = 0
     new_tracked: list[dict] = []
     errors: list[str] = []
@@ -301,8 +313,7 @@ def quick(own_tests: Optional[set[str]] = None) -> dict[str, Any]:
         if _is_protected_dir(p):
             _log(f"SKIPPED: {p} (protected top-level dir)")
             continue
-        live_elsewhere = cat == "test" and own_tests is not None and item["path"] not in own_tests and age <= 7
-        if live_elsewhere or not _is_auto_delete(cat, age):
+        if not _is_auto_delete(cat, age):
             new_tracked.append(item)
             continue
         err = _delete_item(item)

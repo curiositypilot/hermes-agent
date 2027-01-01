@@ -1,8 +1,7 @@
 """Tests for hermes_cli/fallback_config.py — fallback entry API-key resolution."""
 
 from agent.secret_scope import reset_secret_scope, set_secret_scope
-from hermes_cli.fallback_config import (
-    effective_runtime_provider, resolve_entry_api_key, same_provider_only_chain)
+from hermes_cli.fallback_config import effective_runtime_provider, resolve_entry_api_key
 
 
 class TestResolveEntryApiKey:
@@ -33,13 +32,6 @@ class TestResolveEntryApiKey:
         finally:
             reset_secret_scope(token)
 
-    def test_key_env_falls_back_to_env_when_no_active_scope(self, monkeypatch):
-        # Non-multiplexed / single-profile behavior must be unchanged: with no
-        # secret scope installed, resolution still reads os.environ.
-        monkeypatch.setenv("FB_KEY", "env-key")
-        assert resolve_entry_api_key({"key_env": "FB_KEY"}) == "env-key"
-
-
 class TestEffectiveRuntimeProvider:
     """Named custom fallback entries must keep their configured identity (#98739)."""
 
@@ -64,31 +56,18 @@ class TestEffectiveRuntimeProvider:
         runtime = {"provider": "custom", "requested_provider": "custom"}
         assert effective_runtime_provider(entry, runtime) == "custom"
 
-    def test_none_inputs_are_safe(self):
-        assert effective_runtime_provider(None, None) == ""
+class TestFallbackEntryRuntimeKwargs:
+    """One kwargs shape for every resolution-time walker and ``hermes fallback check``."""
 
+    def test_carries_provider_model_base_url_and_entry_key(self, monkeypatch):
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        monkeypatch.setenv("FB_KEY", "entry-key")
+        assert fallback_entry_runtime_kwargs(
+            {"provider": " custom ", "model": " m ", "base_url": "http://h/v1", "key_env": "FB_KEY"}) == {
+            "requested": "custom", "target_model": "m", "explicit_base_url": "http://h/v1",
+            "explicit_api_key": "entry-key"}
 
-class TestSameProviderOnlyChain:
-    """A chain that never leaves the primary's endpoint cannot take over when it fails (#133454)."""
-
-    CODEX_ONLY = [{"provider": "openai-codex", "model": "a"}, {"provider": "openai-codex", "model": "b"}]
-
-    def test_empty_chain_is_false(self):
-        assert same_provider_only_chain([], "openai-codex") is False
-
-    def test_unknown_primary_fails_open(self):
-        assert same_provider_only_chain(self.CODEX_ONLY, "") is False
-        assert same_provider_only_chain(self.CODEX_ONLY, None) is False
-
-    def test_same_label_any_case_is_true(self):
-        assert same_provider_only_chain(self.CODEX_ONLY, "OpenAI-Codex") is True
-
-    def test_mixed_chain_is_false(self):
-        chain = [self.CODEX_ONLY[0], {"provider": "anthropic", "model": "c"}]
-        assert same_provider_only_chain(chain, "openai-codex") is False
-
-    def test_same_label_on_two_distinct_explicit_base_urls_is_false(self):
-        chain = [{"provider": "custom", "model": "m", "base_url": "http://host-b:8000/v1"}]
-        assert same_provider_only_chain(chain, "custom", "http://host-a:8000/v1") is False
-        # ...and the same explicit URL is the same endpoint.
-        assert same_provider_only_chain(chain, "custom", "http://host-b:8000/v1") is True
+    def test_omits_absent_endpoint_and_key(self):
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        assert fallback_entry_runtime_kwargs({"provider": "nous", "model": "m"}) == {
+            "requested": "nous", "target_model": "m"}

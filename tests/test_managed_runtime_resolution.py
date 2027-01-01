@@ -12,9 +12,8 @@ code has two failure modes:
   keep resolving it across reboots.
 
 The fix per call site is one of ``find_node_executable()``,
-``iter_hermes_node_dirs()``, ``pm.uv_launcher("uv")`` (lookup), or
-``pm.ensure("uv")`` (may install). This test is the ratchet that stops a new
-bare lookup from being added back.
+``iter_hermes_node_dirs()``, ``resolve_uv()``, or ``ensure_uv()``. This test is
+the ratchet that stops a new bare lookup from being added back.
 
 Reading source is normally banned (see AGENTS.md). It is the right tool here and
 only here: the property under test is "no call site anywhere in the tree spells
@@ -32,7 +31,8 @@ import json
 import os
 from pathlib import Path
 
-import pytest
+
+from hermes_agent.compat.paths import original_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODULE_MARKER = "<module>"
@@ -48,13 +48,11 @@ _KNOWN_PATH_FRAGMENTS = (
 
 # Runtimes Hermes provisions into HERMES_HOME and must therefore resolve
 # through a managed-aware helper rather than PATH.
-_MANAGED_COMMANDS = frozenset({"uv", "node", "npm", "npx"})
+_MANAGED_COMMANDS = frozenset({"uv", "node", "npm", "npx", "pnpm"})
 
 # Directories that are not Hermes-owned subprocess code: plugins ship their own
 # resolution policy, tests assert against PATH deliberately, and skills/scripts/
-# evals run as standalone user-invoked programs. `.hermes-runtime` is the
-# gitignored PM store (managed CPython + pip) that a source install keeps in
-# the repo root; its third-party code is not Hermes code.
+# evals run as standalone user-invoked programs.
 _EXEMPT_DIRS = (
     "tests",
     "plugins",
@@ -62,7 +60,7 @@ _EXEMPT_DIRS = (
     "optional-skills",
     "scripts",
     "evals",
-    "website",
+    "apps/docs",
     "node_modules",
     ".build",
     ".cache",
@@ -70,42 +68,33 @@ _EXEMPT_DIRS = (
     ".venv",
     "venv",
     ".worktrees",
-    ".hermes-runtime",
 )
 
 # Call sites where a bare PATH lookup is the correct answer. Each entry is
 # (path, command) -> why. Keep this list short and justified — the default
 # answer for a new call site is a managed-aware helper, not a new exemption.
 _ALLOWED: dict[tuple[str, str], str] = {
-    ("tools/env_probe.py", "uv"): (
+    ("agent/environment_probe.py", "uv"): (
         "Reports the environment the MODEL sees in the terminal tool. The model "
         "can only run what is on that subshell's PATH, which local.py populates "
         "with the managed dirs — so PATH is the correct question to ask here."
     ),
     ("hermes_cli/main_tui_launch.py", "node"): (
         "PM-composed launch context: `which(node)` runs against the PATH "
-        "pm.ensure('node'|'npm') just composed (store dirs first), not the ambient one."
+        "pm.ensure('node'|'pnpm') just composed (store dirs first), not the ambient one."
     ),
-    ("hermes_cli/main_tui_launch.py", "npm"): (
+    ("hermes_cli/main_tui_launch.py", "pnpm"): (
         "Same PM-composed launch context as the node lookup above."
     ),
     ("hermes_cli/source_build.py", "node"): (
         "PM-composed build context: `which(node)` runs against the PATH pm's "
-        "ensure('npm')/env_for('node') just composed, not the ambient one."
+        "ensure('pnpm')/env_for('node') just composed, not the ambient one."
     ),
-    ("hermes_cli/source_build.py", "npm"): (
+    ("hermes_cli/source_build.py", "pnpm"): (
         "Same PM-composed build context as the node lookup above."
     ),
-    ("hermes_cli/main_desktop.py", "npm"): (
-        "Desktop build resolves npm inside the PM-prepared build_env PATH."
-    ),
-    ("pm/workspace.py", "npm"): (
-        "Plugin workspace installs resolve npm inside the PM runner env that "
-        "pm.ensure('npm') just composed."
-    ),
-    ("hermes_cli/kanban_sandbox.py", "uv"): (
-        "Selftest probe asks for uv on the PATH a worker's terminal tool gets "
-        "(PATH plus the managed dirs local.py appends)."
+    ("hermes_cli/main_desktop.py", "pnpm"): (
+        "Desktop build resolves pnpm inside the PM-prepared build_env PATH."
     ),
     ("tools/mcp_tool_config.py", "node"): (
         "Looks up node only inside the sealed payload's own node dirs (an explicit "
@@ -228,15 +217,16 @@ def _source_files() -> list[Path]:
     # subtrees entirely.
     for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
         rel_dir = Path(dirpath).relative_to(REPO_ROOT)
-        if rel_dir == Path("."):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in _EXEMPT_DIRS and not _is_packaging_copy(d)
-            ]
+        dirnames[:] = [
+            d for d in dirnames
+            if (rel_dir / d).as_posix() not in _EXEMPT_DIRS
+            and (rel_dir != Path(".") or not _is_packaging_copy(d))
+        ]
         for fname in filenames:
             if fname.endswith(".py"):
                 files.append(Path(dirpath) / fname)
-    return files
+    # A moved exempt tree (plugins/) is exempt where it lives now.
+    return [f for f in files if original_path(f.relative_to(REPO_ROOT).as_posix()).split("/", 1)[0] not in _EXEMPT_DIRS]
 
 
 @functools.cache
@@ -264,7 +254,7 @@ def _findings() -> list[tuple[str, str, int]]:
             tree = ast.parse(source)
         except SyntaxError:
             continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
+        rel = original_path(path.relative_to(REPO_ROOT).as_posix())
         for command, lineno in _iter_which_calls(tree):
             found.append((rel, command, lineno))
     return found
@@ -274,7 +264,7 @@ def _resolution_sites() -> set[tuple[str, str, str]]:
     """Return (path, symbol, kind) for the resolution sites under review."""
     sites: set[tuple[str, str, str]] = set()
     for path in _source_files():
-        rel = path.relative_to(REPO_ROOT).as_posix()
+        rel = original_path(path.relative_to(REPO_ROOT).as_posix())
         if rel == "hermes_platform" or rel.startswith("hermes_platform/"):
             continue
         try:
@@ -299,6 +289,26 @@ def _format_resolution_sites(sites: set[tuple[str, str, str]]) -> str:
     return "\n".join(
         f"  {path}::{symbol} ({kind})" for path, symbol, kind in sorted(sites)
     )
+
+
+def test_source_scan_excludes_standalone_docs_but_not_product_apps(tmp_path, monkeypatch):
+    paths = {
+        "apps/docs/scripts/generate.py",
+        "apps/docs-extra/runtime.py",
+        "apps/desktop/runtime.py",
+        "hermes_cli/runtime.py",
+    }
+    for relative in paths:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    _is_packaging_copy.cache_clear()
+    try:
+        actual = {path.relative_to(tmp_path).as_posix() for path in _source_files()}
+        assert actual == paths - {"apps/docs/scripts/generate.py"}
+    finally:
+        _is_packaging_copy.cache_clear()
 
 
 def test_bare_which_and_known_path_tables_are_allowlisted():
@@ -337,7 +347,7 @@ def test_no_unreviewed_bare_managed_runtime_lookups():
         "arbitrary process's PATH, so this resolves a system copy — or nothing "
         "— on an install that has a managed one.\n"
         "Use instead:\n"
-        "  uv       -> pm.uv_launcher('uv') (lookup) or pm.ensure('uv') (may install)\n"
+        "  uv       -> managed_uv.resolve_uv() (lookup) or ensure_uv() (may install)\n"
         "  node/npm -> hermes_constants.find_node_executable()\n"
         "  PATH env -> hermes_constants.iter_hermes_node_dirs()\n"
         "If PATH really is the right question, add the site to _ALLOWED with a "
@@ -355,29 +365,3 @@ def test_allowlist_has_no_stale_entries():
         "fixed or moved. Remove them:\n"
         + "\n".join(f"  {rel} ({cmd})" for rel, cmd in stale)
     )
-
-
-@pytest.mark.parametrize(
-    "helper",
-    [
-        "find_node_executable",
-        "iter_hermes_node_dirs",
-        "with_hermes_node_path",
-    ],
-)
-def test_managed_node_helpers_exist(helper):
-    """The alternatives this guard points contributors at must be importable."""
-    import hermes_constants
-
-    assert callable(getattr(hermes_constants, helper))
-
-
-def test_managed_uv_helpers_exist():
-    """The old managed_uv module is a retirement shim on the PM branch: it
-    exists only so the frozen historical updater fixture can import it, and
-    its entry points route to relaunch instead of doing venv work. PM owns
-    real uv resolution now; the module itself must keep the names live."""
-    from hermes_cli import managed_uv
-
-    assert callable(managed_uv.resolve_uv)
-    assert callable(managed_uv.ensure_uv)

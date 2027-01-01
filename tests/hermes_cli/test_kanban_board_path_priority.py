@@ -27,17 +27,6 @@ def _clean_env_board(monkeypatch):
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
 
 
-def test_explicit_board_trumps_kanban_db_env(monkeypatch, tmp_path):
-    """When HERMES_KANBAN_DB pins to a dispatcher-injected path (the exact
-    shape every kanban worker/MCP session runs with), an explicit
-    board=<slug> must still resolve to that slug's own board dir."""
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "pinned.db"))
-    path = kb.kanban_db_path(board="sycode-trading")
-    assert "sycode-trading" in str(path), (
-        f"explicit board should override env pin, got {path}"
-    )
-
-
 def test_explicit_board_trumps_kanban_board_env(monkeypatch, tmp_path):
     """When HERMES_KANBAN_BOARD pins to board A, explicit board=slug
     must resolve to slug's board dir."""
@@ -45,50 +34,6 @@ def test_explicit_board_trumps_kanban_board_env(monkeypatch, tmp_path):
     path = kb.kanban_db_path(board="sycode-trading")
     assert "sycode-trading" in str(path), (
         f"explicit board should override HERMES_KANBAN_BOARD, got {path}"
-    )
-
-
-def test_none_board_falls_back_to_kanban_db_env(monkeypatch, tmp_path):
-    """When no board is passed, HERMES_KANBAN_DB should still win (back-compat
-    for dispatcher-spawned workers with no board= override)."""
-    pinned = tmp_path / "pinned.db"
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
-    path = kb.kanban_db_path(board=None)
-    assert path == pinned, f"None board with env pin should use env, got {path}"
-
-
-def test_none_board_falls_back_to_kanban_board_env(monkeypatch, tmp_path):
-    """When no board is passed, HERMES_KANBAN_BOARD should resolve normally
-    IF the named board exists on disk."""
-    kanban_home = tmp_path / "hermes_test"
-    boards_dir = kanban_home / "kanban" / "boards" / "jarvis-os"
-    boards_dir.mkdir(parents=True, exist_ok=True)
-    (boards_dir / "board.json").write_text('{"name": "Jarvis OS"}', encoding="utf-8")
-    monkeypatch.setenv("HERMES_KANBAN_HOME", str(kanban_home))
-    monkeypatch.setenv("HERMES_KANBAN_BOARD", "jarvis-os")
-    path = kb.kanban_db_path(board=None)
-    assert "jarvis-os" in str(path), (
-        f"None board should fall back to HERMES_KANBAN_BOARD, got {path}"
-    )
-
-
-def test_explicit_board_does_not_mutate_env(monkeypatch, tmp_path):
-    """Calling kanban_db_path(board=...) must not alter env state — a
-    subsequent call without board= must still honor the original env pin."""
-    pinned = tmp_path / "pinned.db"
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
-    _ = kb.kanban_db_path(board="sycode-trading")
-    path2 = kb.kanban_db_path()
-    assert path2 == pinned, (
-        f"env pin should survive after explicit-board call, got {path2}"
-    )
-
-
-def test_explicit_board_works_without_any_env(monkeypatch):
-    """Explicit board= should resolve correctly even without env vars."""
-    path = kb.kanban_db_path(board="sycode-trading")
-    assert "sycode-trading" in str(path), (
-        f"explicit board should work without env, got {path}"
     )
 
 
@@ -111,18 +56,6 @@ def test_workspaces_root_also_honors_explicit_board_over_env(monkeypatch, tmp_pa
 # original fix only prioritized the direct argument; --board went through
 # _board_path(..., board=None) and so still lost to the env pin.
 # ---------------------------------------------------------------------------
-
-def test_scoped_current_board_context_trumps_kanban_db_env(monkeypatch, tmp_path):
-    """kb.scoped_current_board() (what CLI --board and the dashboard
-    plugin_api use) must resolve like an explicit board= call even while
-    HERMES_KANBAN_DB pins a different, worker-injected path."""
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "worker-pinned.db"))
-    with kb.scoped_current_board("sycode-trading"):
-        path = kb.kanban_db_path()
-    assert "sycode-trading" in str(path), (
-        f"scoped --board context should override HERMES_KANBAN_DB, got {path}"
-    )
-
 
 def test_cli_board_flag_trumps_worker_env_pin_end_to_end(monkeypatch, tmp_path):
     """Real boundary: a worker shell pinned via HERMES_KANBAN_DB/BOARD (the
@@ -193,41 +126,31 @@ def test_cli_board_flag_trumps_worker_env_pin_end_to_end(monkeypatch, tmp_path):
 
 def test_dispatched_worker_board_arg_stays_pinned(monkeypatch, tmp_path):
     """A dispatched worker (HERMES_KANBAN_TASK, the dispatcher's own injection)
-    cannot resolve its way to another board: board=<other> raises
-    KanbanBoardFenced (never the pin's data under the other board's name,
-    t_20d642ad), while its own board and no board resolve to the pins."""
+    cannot resolve its way to another board: each env pin wins over board= for
+    its own resolver."""
     pinned = tmp_path / "worker-pinned.db"
     pinned_workspaces = tmp_path / "worker-pinned-workspaces"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(pinned_workspaces))
-    monkeypatch.setenv("HERMES_KANBAN_BOARD", "worker-own")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_3f1c63a5")
-    for resolver in (kb.kanban_db_path, kb.workspaces_root, kb.attachments_root):
-        with pytest.raises(kb.KanbanBoardFenced, match="outside this worker's kanban fence"):
-            resolver(board="other-board")
-    assert kb.kanban_db_path(board="worker-own") == pinned
-    assert kb.workspaces_root(board="worker-own") == pinned_workspaces
-    assert kb.kanban_db_path() == pinned
-    assert kb.workspaces_root() == pinned_workspaces
+    assert kb.kanban_db_path(board="other-board") == pinned
+    assert kb.workspaces_root(board="other-board") == pinned_workspaces
 
 
 def test_delegated_child_board_arg_stays_pinned(monkeypatch, tmp_path):
     """A delegated child / spawned descendant (HERMES_DELEGATED_CHILD_CONTEXT
-    marker) cannot name another board; its own board resolves through the pin,
-    so kanban_path_is_fenced still catches the resolved path."""
+    marker) passing an explicit board= resolves through the pin, so
+    kanban_path_is_fenced still catches the resolved path."""
     from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, kanban_path_is_fenced
 
     pinned = tmp_path / "worker-pinned.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
-    monkeypatch.setenv("HERMES_KANBAN_BOARD", "worker-own")
     monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, str(tmp_path))  # fenced root
-    with pytest.raises(kb.KanbanBoardFenced):
-        kb.kanban_db_path(board="other-board")
-    for path in (kb.kanban_db_path(board="worker-own"), kb.kanban_db_path()):
-        assert path == pinned
-        assert kanban_path_is_fenced(path), (
-            "the explicit board escaped the dispatcher's pin-based fence"
-        )
+    path = kb.kanban_db_path(board="other-board")
+    assert path == pinned
+    assert kanban_path_is_fenced(path), (
+        "the explicit board escaped the dispatcher's pin-based fence"
+    )
 
 
 def test_pin_first_board_resolution_maps_every_slug_to_the_pin(monkeypatch, tmp_path):

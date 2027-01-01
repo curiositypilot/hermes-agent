@@ -11,28 +11,28 @@ import functools
 import json
 import logging
 import os
-import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
+from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
+from agent.runtime_cwd import process_cwd
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_sandbox import SANDBOX_BWRAP, SANDBOX_ENV, hold_for_host_run, host_run_reason
+from terminal_backends.workspace_paths import _authoritative_workspace_root
 from tools.registry import no_cache_check_fn, registry, tool_error
+from utils.url_safety import create_ssrf_safe_client, is_safe_url
+from tools.results import DEFAULT_RESULT_SIZE_CHARS
 from hermes_cli.config import cfg_get, load_config
-from hermes_cli.kanban_test_gate import TIMEOUT_SECONDS as _TEST_GATE_TIMEOUT_S
+from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
-    KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
-    KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
+    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
-
-KANBAN_LIST_DEFAULT_LIMIT = 50
-KANBAN_LIST_MAX_LIMIT = 200
 
 
 # --- Gating ---
@@ -53,7 +53,7 @@ def _profile_has_kanban_toolset() -> bool:
             return False
         # Offer-time skill discovery has no platform selection. A saved opt-in
         # makes the playbook relevant; actual schemas still use the scope above.
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
 
         platforms = config.get("platform_toolsets") or {}
         return any(
@@ -103,23 +103,6 @@ def _check_kanban_mode() -> bool:
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
     return _visible(to_env_worker=False)
-
-
-@no_cache_check_fn
-def _check_kanban_review_mode() -> bool:
-    """kanban_request_changes: in a dispatcher-owned worker only on a run claimed from review
-    (the only run it can succeed on); everywhere else as ``_check_kanban_mode``. An unreadable
-    claim keeps the tool: a reviewer without it cannot return work."""
-    if not _visible(to_env_worker=True):
-        return False
-    if not (os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker()):
-        return True
-    from agent.delegation_context import owned_kanban_review_run
-    try:
-        return owned_kanban_review_run()
-    except (sqlite3.Error, OSError) as exc:
-        logger.warning("kanban_request_changes kept: cannot read this run's claim (%r)", exc)
-        return True
 
 
 # --- Shared helpers: validation failures raise _Reject; _kanban_handler renders it ---
@@ -179,7 +162,8 @@ def _kanban_handler(tool_name: str) -> Callable:
         def wrapper(args: dict, **kw) -> str:
             try:
                 # Reject typos before a handoff can succeed without its artifacts.
-                properties = registry.get_schema(tool_name)["parameters"]["properties"]
+                schema = registry.get_schema(tool_name)
+                properties = schema["parameters"]["properties"] if schema is not None else {}
                 allowed = set(properties) | _UNDECLARED_ARGS.get(tool_name, frozenset())
                 unknown = sorted(set(args) - allowed)
                 _check(not unknown,
@@ -250,7 +234,7 @@ def _require_task_id(args: dict) -> str:
 
 def _own_task_env(task_id: str, var: str) -> Optional[str]:
     """``$var`` only when this worker is scoped to ``task_id``; else None."""
-    return os.environ.get(var) if os.environ.get("HERMES_KANBAN_TASK") == task_id else None
+    return os.environ.get(var) if task_id and owned_kanban_task() == task_id else None
 
 def _worker_run_id(task_id: str) -> Optional[int]:
     """This worker's dispatcher run id when it is scoped to task_id."""
@@ -267,6 +251,17 @@ def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Op
     return {**(metadata or {}), "worker_session_id": session_id} if session_id else metadata
 
 
+def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> None:
+    """Refuse a mutation of the card whose ``HERMES_KANBAN_TASK`` this execution inherited
+    without owning it; naming it explicitly must not stand in for the dispatcher's grant."""
+    env_tid = env_tid if env_tid is not None else (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if env_tid and tid == env_tid and not owned_kanban_task():
+        raise _Reject(
+            f"refusing to mutate task {tid}: this run inherited it from the Kanban worker that "
+            "fired it and does not own it. Report findings in this run's output or file a new "
+            "card with kanban_create; only the card's own worker may change it.")
+
+
 def _enforce_worker_task_ownership(tid: str) -> None:
     """A dispatcher-spawned worker may only mutate its own HERMES_KANBAN_TASK; a
     prompt-injected ``task_id`` must not corrupt sibling/cross-tenant runs.
@@ -276,7 +271,12 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
     """
-    env_tid = os.environ.get("HERMES_KANBAN_TASK")
+    env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if env_tid and not owned_kanban_task():
+        # Inherited, not owned (cron run fired from the worker): the worker's card is
+        # read-only here, while other cards keep the orchestrator path.
+        _reject_inherited_task_mutation(tid, env_tid)
+        return
     if env_tid and tid != env_tid:
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
@@ -304,7 +304,7 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     _enforce_worker_task_ownership(tid)
     if (
         tool_name in _RUN_LIFECYCLE_TOOLS
-        and os.environ.get("HERMES_KANBAN_TASK")
+        and owned_kanban_task()
         and _worker_run_id(tid) is None
     ):
         raise _Reject(
@@ -346,37 +346,6 @@ def _board(board: Optional[str], *, quiet_close: bool = False):
                 raise
 
 
-def record_fallback_from_env(from_provider: Optional[str], from_model: Optional[str],
-                             to_provider: Optional[str], to_model: Optional[str],
-                             reason: Optional[str]) -> bool:
-    """Record an in-process provider fallback on this worker's run as a
-    ``provider_fallback`` event, so the dispatcher's rate-limit cooldown sees a
-    429 that the worker survived (``kanban_routing.recently_rate_limited``).
-    Best-effort and never raises: False without a dispatcher-owned
-    ``HERMES_KANBAN_TASK``, in a delegated child, without a run id, or on any error."""
-    try:
-        if _is_delegated_child_context() or _delegation_ctx("is_delegated_child_process_context", False):
-            return False
-        tid = _default_task_id(None)
-        if not tid:
-            return False
-        run_id = _worker_run_id(tid)
-        if run_id is None:
-            return False
-        from hermes_cli import kanban_db as kb
-        if not kb.kanban_db_path().exists():
-            return False  # never create a board as a side effect of a fallback
-        payload = {"from_provider": from_provider or "", "from_model": from_model or "",
-                   "to_provider": to_provider or "", "to_model": to_model or "",
-                   "reason": reason or ""}
-        from hermes_cli import kanban_db_dispatch as kbd
-        with _board(None, quiet_close=True) as (_kb, conn):
-            return bool(kbd.record_provider_fallback(conn, tid, run_id=run_id, payload=payload))
-    except Exception as e:
-        logger.debug("record_fallback_from_env failed: %s", e)
-        return False
-
-
 def _existing_task(kb, conn, tid: str):
     task = kb.get_task(conn, tid)
     _check(task is not None, f"task {tid} not found")
@@ -404,48 +373,10 @@ def _redact_opt(value: Any) -> Any:
     return _redact(value) if value else value
 
 
-def _redact_pair(key: str, value: Any) -> tuple:
-    """Redact one key/value pair as its own JSON text so key-name policies
-    (``"password": ...``, also over a list of scalars) still fire, without a
-    pattern ever spanning JSON syntax of a neighbouring entry. A mangled pair
-    falls back to per-string."""
-    try:
-        redacted = json.loads(redact_sensitive_text(json.dumps({key: value}), force=True))
-    except json.JSONDecodeError:
-        redacted = None
-    if isinstance(redacted, dict) and len(redacted) == 1:
-        return next(iter(redacted.items()))
-    return _redact(key), _redact_metadata_value(value)
-
-
-def _is_scalar_list(value: Any) -> bool:
-    return isinstance(value, (list, tuple)) and all(
-        item is None or isinstance(item, (str, int, float, bool)) for item in value)
-
-
-def _redact_metadata_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return _redact_metadata(value)
-    if isinstance(value, (list, tuple)):
-        return [_redact_metadata_value(item) for item in value]
-    if isinstance(value, str):
-        return _redact(value)
-    return value
-
-
 def _redact_metadata(metadata: dict) -> dict:
-    """Redact every string in ``metadata`` per entry, never across the
-    serialized document (a value regex such as ``KEY=\\S+`` would eat JSON
-    closing quotes and break the re-parse)."""
-    out: dict = {}
-    for key, value in metadata.items():
-        if isinstance(key, str) and (isinstance(value, str) or _is_scalar_list(value)):
-            key, value = _redact_pair(key, value)
-        else:
-            key = _redact(key) if isinstance(key, str) else key
-            value = _redact_metadata_value(value)
-        out[key] = value
-    return out
+    """Redact leaf-by-leaf: a whole-JSON pass can eat a string's closing quote and fail to re-parse."""
+    from agent.redact_structured import redact_structured
+    return redact_structured(metadata)
 
 
 def _coerce_str_list(value: Any, name: str, what: str, *, strip: bool = False):
@@ -482,6 +413,12 @@ def _merge_artifacts(metadata: Any, artifacts: list[str]) -> dict:
     return metadata
 
 
+def _caller_cwd(kw: dict) -> str:
+    """Folder the calling session stands in: where its terminal's last ``cd`` left it, else its
+    configured or process directory (the same order the file tools resolve a relative path in)."""
+    return _authoritative_workspace_root(kw.get("task_id") or "default") or process_cwd()
+
+
 def _require_text(args: dict, name: str, message: Optional[str] = None) -> Any:
     """``args[name]``; rejects when missing or blank."""
     value = args.get(name)
@@ -498,6 +435,7 @@ def _parse_bool_arg(args: dict, name: str) -> bool:
         return bool(value)
     parsed = _BOOL_WORDS.get(str(value).strip().lower())
     _check(parsed is not None, f"{name} must be a boolean or 'true'/'false'")
+    assert parsed is not None
     return parsed
 
 
@@ -506,19 +444,18 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 
 
 _TASK_FIELDS = tuple(
-    "id title body assignee status tenant data_class priority workspace_kind workspace_path created_by "
+    "id title body assignee status tenant priority workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
-    "provider_override complexity completion_contract last_failure_error "
-    "scheduled_until scheduled_then".split())
+    "provider_override completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
-    "id title assignee status priority tenant data_class workspace_kind workspace_path project_id created_by "
-    "created_at started_at completed_at current_run_id model_override provider_override complexity".split())
+    "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
+    "created_at started_at completed_at current_run_id model_override provider_override".split())
 _RUN_FIELDS = tuple("id profile status outcome summary error metadata started_at ended_at".split())
 _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id", "data_class")
+_CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
 
 
 def _fields(obj: Any, names: tuple[str, ...]) -> dict[str, Any]:
@@ -629,13 +566,22 @@ _auto_heartbeat_last_attempt: float = 0.0
 _auto_heartbeat_fence_warned = False
 
 
+def _throttled(last_attempt: float, now: float, interval: float) -> bool:
+    """Whether an attempt at ``last_attempt`` still holds off one at ``now``. ``0.0`` means never
+    attempted, not an instant: ``time.monotonic()`` counts from boot, so on a host up for less
+    than ``interval`` (a fresh CI VM, a just-booted box) it would swallow the first attempt."""
+    return bool(last_attempt) and now - last_attempt < interval
+
+
 def register_current_worker_from_env() -> bool:
     """Record this worker's pid on its run when the dispatcher died before it could
     (``adopt_worker_pid``). False only when the board says the run was already reclaimed:
     the caller must exit. Anything unreadable (no run id, delegate child, board error)
     lets the worker run, as before."""
     tid = os.environ.get("HERMES_KANBAN_TASK")
-    run_id = _worker_run_id(tid) if tid else None
+    if not tid:
+        return True
+    run_id = _worker_run_id(tid)
     if run_id is None or _is_delegated_child_context():
         return True
     try:
@@ -654,24 +600,28 @@ def heartbeat_current_worker_from_env() -> bool:
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
     now = time.monotonic()
-    if not tid or (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
+    if not tid or _throttled(_auto_heartbeat_last_attempt, now, _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS):
         return False
     if _is_delegated_child_context():
         # An in-process delegate child's activity is not the worker's liveness; checked before
         # stamping the window so a chatty child cannot starve the worker's own heartbeat.
         return False
+    if not _is_dispatcher_owned_worker() and not _delegation_ctx(
+            "is_delegated_child_process_context", False):
+        # A cron run fired in-process from the worker is not the worker's liveness either.
+        return False
     _auto_heartbeat_last_attempt = now
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
-            ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
-                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid),
-                                           "worker_session_id": _own_task_env(tid, "HERMES_SESSION_ID")}))
+            ops: tuple[tuple[str, Callable[[], Any]], ...] = (
+                ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
+                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
+            )
             succeeded = True
-            for fn, kwargs in ops:
-                op = fn.__name__
+            for op, call_op in ops:
                 try:
-                    succeeded = bool(fn(conn, tid, **kwargs)) and succeeded
+                    succeeded = bool(call_op()) and succeeded
                 except PermissionError as exc:
                     # The board fence rejected the worker's own liveness write: this process
                     # inherited HERMES_DELEGATED_CHILD_CONTEXT next to HERMES_KANBAN_TASK, so it is
@@ -701,55 +651,45 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
-# (task_id, comment_id) of every comment this process wrote via ``kanban_comment``. The
-# profile name cannot mark "mine": the orchestrator cron, other workers and the user's CLI
-# share it, and an author filter dropped their mid-run notes (t_601c5b54).
-_own_comment_ids: set[tuple[str, int]] = set()
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
-    steer was injected; never raises. Comments this process wrote (``_own_comment_ids``)
-    are skipped; same-profile comments from other writers are delivered.
-    Notes are injected only while this worker's run is open; after a handoff they belong
-    to the next owner (a refused handoff leaves the run open, so its receipt still lands)."""
+    steer was injected; never raises. Own comments (``_persisted_identity``) are skipped."""
     global _comment_poll_last_attempt
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
     tid = os.environ.get("HERMES_KANBAN_TASK") if _is_dispatcher_owned_worker() else None
     now = time.monotonic()
     if (not tid or agent is None or not hasattr(agent, "steer")
-            or (now - _comment_poll_last_attempt) < _COMMENT_POLL_MIN_INTERVAL_SECONDS):
+            or _throttled(_comment_poll_last_attempt, now, _COMMENT_POLL_MIN_INTERVAL_SECONDS)):
         return False
     _comment_poll_last_attempt = now
     seen = _comment_watermark.get(tid)
-    run_id = _worker_run_id(tid)
     try:
         with _board(None, quiet_close=True) as (kb, conn):
             rows = kb.list_comments_after(conn, tid, after_id=seen or 0)
-            run = kb.get_run(conn, run_id) if run_id is not None else None
     except Exception:
         logger.debug("comment-inject: bridge failed", exc_info=True)
         return False
-    # Unknown run id (no HERMES_KANBAN_RUN_ID) keeps the ungated behaviour.
-    run_ended = run_id is not None and (run is None or run.ended_at is not None)
     if seen is None:
         _comment_watermark[tid] = max((c.id for c in rows), default=0)
     if seen is None or not rows:
         return False
     # Advance past everything read (including our own notes) so nothing is re-injected.
     _comment_watermark[tid] = max(c.id for c in rows)
-    if run_ended:
-        return False
-    # Skip only comments this process wrote (echoes would re-enter the live turn as fake
-    # operator steering). Matching by id, not author: the author is the profile name,
-    # shared with the orchestrator and the user's CLI, whose notes must get through.
-    fresh = [c for c in rows if (tid, c.id) not in _own_comment_ids and (c.body or "").strip()]
+    # Same resolution the write side used, so a worker skips its OWN comments even
+    # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
+    # re-enter the live turn as fake operator steering).
+    own = _persisted_identity()
+    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
     if not fresh:
         return False
-    lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
+    # Indent continuation lines: a "- name:" line inside a body must not read as another author's note.
+    lines = ["\n  ".join(f"- {c.author or 'operator'}: {c.body.strip()}".splitlines()) for c in fresh]
     note = ("New note" + ("s" if len(fresh) > 1 else "")
-            + " on your kanban task from the operator (delivered mid-run). "
+            + " on your kanban task (delivered mid-run; each note starts with its author's name, "
+            + "which may be another agent rather than the user). "
             + "Take it into account for the work you're doing right now:\n" + "\n".join(lines))
     try:
         return bool(agent.steer(note))
@@ -759,65 +699,6 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 
 # --- Handlers ---
-
-_SHOW_EVENT_CAP = 50  # events returned; heartbeat rows leave first, so the cap counts the others
-
-
-def _dedup_show_payload(payload: dict, full: set[str]) -> None:
-    """Drop from a kanban_show reply the text its own ``worker_context`` renders in full.
-
-    ``full`` is ``ctx_renders_in_full(...)`` (the caps live there); a field over a cap is
-    absent from it and stays raw. Heartbeat rows leave ``events`` for ``heartbeats``.
-    Names what was omitted in ``deduped`` so the model can tell absent from empty.
-    """
-    deduped: list[str] = []
-    if "task.body" in full and payload["task"].pop("body", None):
-        deduped.append("task.body")
-    if "comments" in full and payload["comments"]:
-        payload["comments"] = []
-        deduped.append("comments")
-    ended = [r for r in payload["runs"] if r["ended_at"] is not None]
-    if "runs" in full and ended:
-        for run in ended:
-            for name in ("summary", "error", "metadata"):
-                del run[name]
-        deduped.append("runs.summary/error/metadata")
-    heartbeats = [e for e in payload["events"] if e["kind"] == "heartbeat"]
-    if heartbeats:
-        payload["events"] = [e for e in payload["events"] if e["kind"] != "heartbeat"]
-        payload["heartbeats"] = {
-            "count": len(heartbeats), "last_at": max(e["created_at"] or 0 for e in heartbeats)}
-        deduped.append("events.heartbeat")
-    payload["events"] = payload["events"][-_SHOW_EVENT_CAP:]
-    if deduped:
-        payload["deduped"] = deduped
-
-
-_SHOW_OTHER_CAP = 6000  # chars of JSON for a worker's show of another card
-_SHOW_OTHER_BODY = 2000
-_SHOW_OTHER_NOTE = ("Another worker's card, summarized: events, runs, earlier attempts, parent "
-                    "handoffs and older comments are omitted. Pass raw=true for the full card.")
-
-
-def _other_card_summary(conn, task, payload: dict, comment_rows: list, run_rows: list) -> dict:
-    """kanban_show of a card that is not the caller's own (t_b0d3e66a): the worker needs the
-    card text, not its event log. Task row without body/result/empty fields, plus
-    ``build_card_summary`` text; the body shrinks first to keep the JSON within ~6k chars."""
-    from hermes_cli.kanban_db_context import build_card_summary
-    payload["task"] = {k: v for k, v in payload["task"].items()
-                       if v is not None and k not in ("body", "result")}
-    payload["summary_note"] = _SHOW_OTHER_NOTE
-    payload["card"] = build_card_summary(conn, task, comment_rows, run_rows, _SHOW_OTHER_BODY)
-    over = len(json.dumps(payload)) - _SHOW_OTHER_CAP
-    if over > 0:
-        body_cap = max(200, _SHOW_OTHER_BODY - over)
-        payload["card"] = build_card_summary(conn, task, comment_rows, run_rows, body_cap)
-        over = len(json.dumps(payload)) - _SHOW_OTHER_CAP
-    if over > 0:  # still over with a short body: cut the tail (JSON escapes only add chars)
-        card = payload["card"]
-        payload["card"] = card[:max(0, len(card) - over - 60)] + "\n… [cut; pass raw=true for the full card]"
-    return payload
-
 
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
@@ -836,34 +717,25 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        from agent.provider_policy import resolve_data_class
-        task_fields = _fields(task, _TASK_FIELDS)
-        task_fields["data_class_resolved"] = resolve_data_class(task)
-        comment_rows = kb.list_comments(conn, tid)
-        run_rows = kb.list_runs(conn, tid)
-        payload = {
-            "task": task_fields,
+        shown = {
+            "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
             # gate is not holding it and kanban_complete will refuse.
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
-            "children": kb.child_ids(conn, tid)}
-        own = _default_task_id(None)
-        if own and tid != own and not args.get("raw"):
-            return json.dumps(_other_card_summary(conn, task, payload, comment_rows, run_rows))
-        payload.update({
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in comment_rows],
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)],
-            "runs": [_fields(r, _RUN_FIELDS) for r in run_rows],
+            "children": kb.child_ids(conn, tid),
+            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
+            # Capped; full log via CLI.
+            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
+            "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)})
-        if args.get("raw"):
-            payload["events"] = payload["events"][-_SHOW_EVENT_CAP:]  # capped; full log via CLI
-        else:
-            from hermes_cli.kanban_db_context import ctx_renders_in_full
-            _dedup_show_payload(payload, ctx_renders_in_full(task, comment_rows, run_rows))
-        return json.dumps(payload)
+            "worker_context": kb.build_worker_context(conn, tid)}
+        result = json.dumps(shown)
+        if len(result) > DEFAULT_RESULT_SIZE_CHARS:
+            # Every long field is in here twice; the context's copy is the one to shorten.
+            result = json.dumps({**shown, "worker_context": kb.build_worker_context(conn, tid, compact=True)})
+        return result
 
 
 @_kanban_handler("kanban_list")
@@ -922,7 +794,8 @@ def _handle_complete(args: dict, **kw) -> str:
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
-                created_cards=created_cards, expected_run_id=_worker_run_id(tid))
+                created_cards=created_cards, expected_run_id=_worker_run_id(tid),
+                caller_cwd=_caller_cwd(kw))
         except kb.ArtifactPreservationError as artifact_err:
             # Structured rejection — surface the phantom ids so the worker can retry with a corrected list
             # or drop the field. Audit event already landed in the DB. The task itself was NOT mutated (the
@@ -931,8 +804,9 @@ def _handle_complete(args: dict, **kw) -> str:
             # blocks or crashes the run instead of retrying. See #22923.
             return tool_error(
                 f"kanban_complete could not preserve the declared artifacts: {artifact_err}. "
-                f"Your task is still in-flight; fix or drop the listed artifact path and call "
-                f"kanban_complete again with the same handoff.")
+                f"Your task is still in-flight and its workspace was kept. Fix the "
+                f"artifact path or storage error, then retry kanban_complete with the same "
+                f"handoff.")
         except kb.LiveClaimError as claim_err:
             # Env-less caller (orchestrator, another session) on a card a dispatcher
             # worker is executing: refusing here is what keeps that worker's run open.
@@ -987,7 +861,6 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
-    metadata = _stamp_worker_session_metadata(tid, None)
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
@@ -1007,8 +880,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid),
-                           metadata=metadata)
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
@@ -1025,16 +897,21 @@ def _handle_block(args: dict, **kw) -> str:
 
 @_kanban_handler("kanban_schedule")
 def _handle_schedule(args: dict, **kw) -> str:
-    """Park the current task; with ``until`` the dispatcher wakes it on that date
-    (``then=start`` -> ready, ``ask`` -> blocked for a human), with ``wait_unit``
-    as soon as that systemd user unit ends."""
+    """Park the current task until an orchestrator re-gates it."""
     tid = _worker_guard("kanban_schedule", args)
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
-    for key in ("until", "then", "wait_unit"):
-        _check(args.get(key) is None or isinstance(args[key], str), f"{key} must be a string")
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
-    metadata = _stamp_worker_session_metadata(tid, None)
+    raw_until = args.get("until")
+    _check(raw_until is None or isinstance(raw_until, str), "until must be a string")
+    until = raw_until.strip() if raw_until else None
+    # A park with neither a deadline nor a reason never wakes (no timer) and
+    # explains nothing, so the worker run would end with the card silently
+    # parked forever. An event park needs a reason; a timed park needs `until`.
+    _check(reason or until,
+           "kanban_schedule needs `until` or a `reason`: pass an ISO8601 `until` for a "
+           "timed wake, or a `reason` describing the external event that must unblock "
+           "the card (use `SCHEDULED_UNTIL=<ISO8601>` in it if the wake is time-based).")
     with _board(args.get("board")) as (kb, conn):
         # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
         # parking would bypass the completion judge (see kanban_block, #38696).
@@ -1043,32 +920,12 @@ def _handle_schedule(args: dict, **kw) -> str:
                "goal_mode tasks cannot be scheduled: use kanban_block with kind "
                f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
                "blocker, or kanban_complete so the completion judge can evaluate it.")
-        # An undated park wakes as a human ask a week later (t_3d253842 sat 7 days
-        # on a 45-min wait); a worker that needs a human has kanban_block.
-        # Malformed until/then/wait_unit raises ValueError before any write.
-        from hermes_cli.kanban_db_schedule import format_until, require_running_unit, resolve_park
-        worker_task = os.environ.get("HERMES_KANBAN_TASK")
-        until_ts, mode, unit = resolve_park(reason, args.get("until"), args.get("then"), args.get("wait_unit"))
-        _check(until_ts is not None or not worker_task,
-               "kanban_schedule refused: no wake date. Pass until=\"YYYY-MM-DDTHH:MM\" "
-               "(local time) and then=\"start\" to resume yourself, or use kanban_block "
-               "to wait for a human.")
-        # A clock park outsleeps a parent that finishes early (t_d8731434).
-        parents = kb.unsatisfied_parents(conn, tid) if worker_task and mode == "start" else []
-        _check(not parents,
-               f"kanban_schedule refused: open parents {', '.join(f'{p} ({s})' for p, s in parents)}. "
-               "Use kanban_block(kind='dependency'): it resumes when they are done.")
-        if unit:
-            require_running_unit(unit)
-        ok = kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), metadata=metadata,
-            until=args.get("until"), then=args.get("then"), wait_unit=unit)
+        try:
+            ok = kb.schedule_task(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
+        except ValueError as e:
+            raise _Reject(str(e)) from e
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
-        landed = kb.get_task(conn, tid)
-        if landed and landed.scheduled_until:
-            extra = {"wait_unit": unit} if unit else {}
-            return _ok_landed(kb, conn, tid, "scheduled", reason=reason,
-                              until=format_until(landed.scheduled_until), then=landed.scheduled_then, **extra)
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 
@@ -1102,15 +959,16 @@ def _handle_request_review(args: dict, **kw) -> str:
         try:
             ok, fail_reason = kb.request_review(
                 conn, tid, summary=summary, metadata=metadata, reviewer=reviewer,
-                expected_run_id=_worker_run_id(tid), with_reason=True)
+                expected_run_id=_worker_run_id(tid), with_reason=True, caller_cwd=_caller_cwd(kw))
         except kb.ArtifactPreservationError as artifact_err:
             # Same contract as kanban_complete (#22923): the transition rolled
             # back, the task is untouched and retryable — say so explicitly or
             # the model treats the tool_error as terminal.
             return tool_error(
                 f"kanban_request_review could not preserve the declared artifacts: {artifact_err}. "
-                f"Your task is still in-flight (no state change); fix or drop the listed "
-                f"artifact path and call kanban_request_review again with the same handoff.")
+                f"Your task is still in-flight (no state change) and its workspace was "
+                f"kept. Fix the artifact path or storage error, then retry "
+                f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
                    f"{fail_reason or 'unknown id or not in running/ready'}")
         return _ok_landed(kb, conn, tid, "review")
@@ -1122,10 +980,9 @@ def _handle_request_changes(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_request_changes", args)
     reason = _redact(
         _require_text(args, "reason", "reason is required — describe the changes needed"))
-    metadata = _stamp_worker_session_metadata(tid, None)
     with _board(args.get("board")) as (kb, conn):
         ok, detail = kb.request_changes(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), metadata=metadata)
+            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 
@@ -1142,8 +999,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
         # claimer covers locally-driven workers that bypassed the dispatcher.
         kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
         ok = kbd.heartbeat_worker(
-            conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid),
-            worker_session_id=_own_task_env(tid, "HERMES_SESSION_ID"))
+            conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
         return _ok(task_id=tid)
 
@@ -1160,6 +1016,7 @@ def _handle_comment(args: dict, **kw) -> str:
             "task_id is required: comments are per-task and this session has no "
             "dispatcher-assigned task to default to. Discover task ids with "
             "kanban_list, or pass the task id you mean.")
+    _reject_inherited_task_mutation(str(tid))
     body = _redact(_require_text(args, "body"))
     # Author comes from the worker's runtime identity (``_persisted_identity``), never
     # caller args: comments are injected into future workers' system prompts, so an
@@ -1172,15 +1029,6 @@ def _handle_comment(args: dict, **kw) -> str:
     author = _persisted_identity()
     with _board(args.get("board")) as (kb, conn):
         cid = kb.add_comment(conn, tid, author=author, body=str(body))
-        _own_comment_ids.add((tid, int(cid)))
-        # A done/archived card never spawns again, so a hand-off comment there is
-        # read by nobody. Warn, never refuse: record-only notes on done cards are legit.
-        status = kb.get_task(conn, tid).status
-        if status in ("done", "archived"):
-            return _ok(task_id=tid, comment_id=cid, status=status, warning=(
-                f"{tid} is {status}: no worker spawns on a done or archived card, so nobody "
-                "will act on this comment. Fine for a record-only note; to hand off work, "
-                "kanban_create a follow-up instead."))
         return _ok(task_id=tid, comment_id=cid)
 
 
@@ -1215,12 +1063,11 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges; the client checks
+    again as it connects, so a name that rebinds in between is refused too. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
     while streaming, so nothing oversize is buffered)."""
     from urllib.parse import urljoin, urlparse
-    import httpx
-    from tools.url_safety import is_safe_url
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1231,8 +1078,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
+        with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"}, timeout=30) as client, \
+                client.stream("GET", current_url) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:
@@ -1284,6 +1131,23 @@ def _handle_attachments(args: dict, **kw) -> str:
                 _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
 
 
+def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return a session id only when it is present in this profile's state.db."""
+    if not session_id:
+        return None
+    with ExitStack() as handles:
+        try:
+            from hermes_constants import get_hermes_home
+            from persistence_assembly import open_persistence_reader
+
+            state = handles.enter_context(open_persistence_reader(get_hermes_home()))
+            state.ready()
+        except Exception:  # state.db may not exist for a CLI/dashboard invocation
+            logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+            return None
+        return session_id if state.sessions.get(session_id) else None
+
+
 @_kanban_handler("kanban_create")
 def _handle_create(args: dict, **kw) -> str:
     """Create a (child) task; orchestrator workers use this to fan out."""
@@ -1303,14 +1167,12 @@ def _handle_create(args: dict, **kw) -> str:
     triage, skills, goal_mode = (
         _parse_bool_arg(args, "triage"), _coerce_str_list(args.get("skills"), "skills", "skill names"),
         _parse_bool_arg(args, "goal_mode"))
-    allow_shared = _parse_bool_arg(args, "allow_shared")
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
-        from hermes_cli.kanban_origin import persisted_session_id as _persisted_session_id
-        from tools.async_delegation import _current_origin_session_id
+        from agent.subagents.background import _current_origin_session_id
         self_tid = (os.environ.get("HERMES_KANBAN_TASK")
                     if _is_dispatcher_owned_worker() else None)
         self_task = kb.get_task(conn, self_tid) if self_tid else None
@@ -1322,24 +1184,20 @@ def _handle_create(args: dict, **kw) -> str:
                       or (self_task.session_id if self_task else None)
                       or _persisted_session_id(_current_origin_session_id())
                       or _persisted_session_id(get_session_env("HERMES_SESSION_ID", "")))
-        if project_id is None and workspace_kind is None and workspace_path is None:
-            if self_task is not None and self_task.project_id:
+        if project_id is None and self_task is not None and self_task.project_id:
+            # A worker's own projects.db is per-profile while the board is shared, so
+            # the parent card is handed over as the source the DB can re-check. The
+            # explicit workspace counts as the parent's only when both are the same
+            # ``dir``; a child pointed anywhere else must not acquire the project.
+            if (workspace_kind is None and workspace_path is None) or same_dir_workspace(
+                    workspace_kind, workspace_path, self_task.workspace_kind, self_task.workspace_path):
                 project_id, project_source_task_id = self_task.project_id, self_task.id
-        tenant, body = args.get("tenant") or os.environ.get("HERMES_TENANT"), args.get("body")
-        initial_status = str(args.get("initial_status") or "running")
-        # A sandboxed worker may not start a run outside its sandbox: such a card waits for MB.
-        held = None
-        if os.environ.get(SANDBOX_ENV) == SANDBOX_BWRAP:
-            held = host_run_reason(tenant, skills)
-        if held:
-            body = hold_for_host_run(held, os.environ.get("HERMES_KANBAN_TASK"), str(assignee), body)
-            assignee, initial_status = None, "blocked"
         new_tid = kb.create_task(
-            conn, title=str(title).strip(), body=body, assignee=str(assignee) if assignee else None,
-            parents=tuple(parents), tenant=tenant,
-            priority=_opt_int(args.get("priority")),
+            conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
+            assignee=str(assignee),
+            parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
+            priority=_opt_int(args.get("priority"), 0),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
-            allow_shared=allow_shared, data_class=args.get("data_class"),
             # Board-project inheritance must read the board this call opened, not the
             # session's current board.
             board=args.get("board"),
@@ -1348,19 +1206,87 @@ def _handle_create(args: dict, **kw) -> str:
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,
-            complexity=args.get("complexity"),
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
-            initial_status=initial_status,
+            initial_status=str(args.get("initial_status") or "running"),
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
-        if held and landed["status"] == "blocked":
-            gate["held"] = (f"{held}: the card is blocked and unassigned until MB unblocks it. "
-                            "Do not file it again; leave the tenant and skills out for work that fits the sandbox.")
         return _ok(task_id=new_tid, **landed, **gate,
                    subscribed=_maybe_auto_subscribe(conn, new_tid))
+
+
+def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
+    """Re-resolve a TUI session key at subscribe time: the inherited ``HERMES_SESSION_KEY``
+    can name a session already superseded by a compaction fork, and a subscription bound to
+    the dead key silently drops every later completion notification (#110068). Maps the key
+    to its continuation tip via the session store's lineage walk. Best-effort, fail-open:
+    any error (or an unresolvable key) returns *session_key* unchanged."""
+    home = None
+    if profile and profile != "default":
+        try:
+            from pathlib import Path
+            from hermes_cli.profiles import get_profile_dir, profile_exists
+            if profile_exists(profile):
+                home = Path(get_profile_dir(profile))
+        except Exception:
+            home = None
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        persistence = open_persistence(profile_scope(home=home))
+        try:
+            return persistence.lineage.resolve_resume_target(session_key) or session_key
+        finally:
+            persistence.close()
+    except Exception:
+        return session_key
+
+
+def _resolve_notify_target() -> Optional[dict[str, Any]]:
+    """``kanban_db.add_notify_sub`` kwargs for the calling session, or None (CLI/cron/tests).
+    Gateway sessions: ``HERMES_SESSION_PLATFORM``/``CHAT_ID`` ContextVars. TUI/desktop:
+    those are cleared but the subprocess inherits ``HERMES_SESSION_KEY`` -> ``platform="tui"``
+    for the TUI poller. ``HERMES_SESSION_ID`` is deliberately NOT a fallback: it is set for
+    every CLI/ACP invocation and would auto-subscribe every CLI run."""
+    from gateway.session_context import get_session_env as env
+    platform, chat_id = env("HERMES_SESSION_PLATFORM", ""), env("HERMES_SESSION_CHAT_ID", "")
+    if not platform or not chat_id:
+        session_key = env("HERMES_SESSION_KEY", "") or os.environ.get("HERMES_SESSION_KEY", "")
+        if not session_key:
+            return None
+        platform, chat_id = "tui", session_key
+    chat_type = env("HERMES_SESSION_CHAT_TYPE", "") or None
+    thread_id = env("HERMES_SESSION_THREAD_ID", "") or None
+    message_id = env("HERMES_SESSION_MESSAGE_ID", "") or ""
+    notifier_profile = env("HERMES_SESSION_PROFILE", "")
+    if not notifier_profile:
+        from hermes_cli.profiles import current_profile_name
+        notifier_profile = current_profile_name("default")
+    if platform == "tui":
+        # The inherited key can be stale after a compaction fork (#110068): bind the
+        # subscription to the live continuation tip, not the key the process started with.
+        chat_id = _live_tui_session_key(chat_id, notifier_profile)
+    delivery_metadata: dict[str, Any] = {
+        k: v for k, v in (
+            ("thread_id", thread_id), ("chat_type", chat_type),
+            ("scope_id", env("HERMES_SESSION_SCOPE_ID", "")),
+            ("parent_chat_id", env("HERMES_SESSION_PARENT_CHAT_ID", "")),
+        ) if v}
+    if (platform.lower() == "telegram" and thread_id
+            and (chat_type or "").lower() in {"dm", "direct", "private"}):
+        delivery_metadata["telegram_dm_topic_reply_fallback"] = True
+        if str(thread_id) not in {"", "1"}:
+            delivery_metadata["direct_messages_topic_id"] = str(thread_id)
+        if message_id:
+            delivery_metadata["telegram_reply_to_message_id"] = str(message_id)
+    return dict(
+        platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
+        user_id=env("HERMES_SESSION_USER_ID", "") or None,
+        user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
+        notifier_profile=notifier_profile,
+        delivery_mode="notify+wake" if platform != "tui" else None,
+        delivery_metadata=delivery_metadata or None)
 
 
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
@@ -1375,8 +1301,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         pass  # unreadable config keeps the user-friendly default (True)
     target = None
     try:
-        from hermes_cli.kanban_origin import resolve_notify_target
-        target = resolve_notify_target()
+        target = _resolve_notify_target()
         if target is None:
             return False  # CLI / cron / test — no persistent channel
         from hermes_cli import kanban_db_notify as _kbn
@@ -1405,7 +1330,7 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked, held for a person, or unknown)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 
@@ -1447,16 +1372,10 @@ _TOOLS = (
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
-# Fork: the registered schemas carry the fork's description text (tools/kanban_tools_slim.py).
-from tools.kanban_tools_slim import slim as _slim
-
-# Run-type-specific lifecycle tools: loaded only on the worker runs that can use them.
-_RUN_GATED_TOOLS = {"kanban_request_changes": _check_kanban_review_mode}
-# These two run the card's ``test:`` contract inside the call: the generic sequential deadline would
-# report a timeout while the gate runs on and moves the card. 300 s covers the work around the gate.
-_EXECUTION_TIMEOUTS = dict.fromkeys(("kanban_complete", "kanban_request_review"), _TEST_GATE_TIMEOUT_S + 300)
 for _name, _sch, _handler, _emoji in _TOOLS:
-    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _RUN_GATED_TOOLS.get(
-        _name, _check_kanban_mode)
-    registry.register(name=_name, toolset="kanban", schema=_slim(_sch), handler=_handler, emoji=_emoji,
-                      check_fn=_gate, execution_timeout=_EXECUTION_TIMEOUTS.get(_name))
+    _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
+                      check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
+                      # _kanban_handler rejects unknown keys before anything else and each handler
+                      # words its own missing-field errors, so required arguments stay with it.
+                      self_checked_args=_sch["parameters"].get("required", ()))

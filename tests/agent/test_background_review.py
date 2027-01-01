@@ -874,7 +874,7 @@ def _interrupt_scoped_agent() -> AIAgent:
 def test_supersede_hard_interrupt_targets_review_fork_only():
     """Regression for #118693: a live turn superseding the background review must
     flag only the fork. The foreground agent's instance flags and its execution
-    thread's ``tools.interrupt`` bit must stay untouched, or a user-facing stream
+    thread's ``tools.context`` bit must stay untouched, or a user-facing stream
     mid-flight is exactly what gets killed."""
     import time
 
@@ -883,7 +883,7 @@ def test_supersede_hard_interrupt_targets_review_fork_only():
         finish_background_review_run,
         prepare_background_review_run,
     )
-    from tools.interrupt import (
+    from tools.context import (
         _interrupt_reasons,
         _interrupted_threads,
         is_thread_interrupted,
@@ -996,50 +996,3 @@ def test_turn_exit_log_carries_fork_origin_tag():
     assert len(records) == 2
     assert "origin=" not in records[0], records[0]
     assert "origin=background_review" in records[1], records[1]
-
-
-_POLICY_CONFIG = """
-kanban:
-  data_policies:
-    default: internal
-    classes:
-      internal: {providers: any, fallback: true, auxiliary: any}
-      local-only: {providers: [custom], fallback: false, auxiliary: same_provider_or_fail}
-"""
-
-
-def _review_route_under(tmp_path, monkeypatch, data_class):
-    """``_resolve_review_runtime`` for a local ``custom`` parent with the review task pinned to anthropic."""
-    import agent.background_review as bg
-    from agent.provider_policy import bind_data_class, reset_data_class
-    from types import SimpleNamespace
-
-    (tmp_path / "config.yaml").write_text(_POLICY_CONFIG, encoding="utf-8")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    for name in ("HERMES_KANBAN_TASK", "HERMES_DATA_CLASS"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: {
-        "provider": kw["requested"], "model": kw["target_model"], "base_url": "https://api.anthropic.com"})
-    agent = SimpleNamespace(
-        provider="custom", model="huihui-local.gguf",
-        _current_main_runtime=lambda: {"base_url": "http://127.0.0.1:8081/v1", "api_key": "no-key"})
-    task_cfg = {"provider": "anthropic", "model": "claude-sonnet-5-5"}
-    token = bind_data_class(data_class) if data_class else None
-    try:
-        return bg._resolve_review_runtime(agent, task_cfg)
-    finally:
-        if token is not None:
-            reset_data_class(token)
-
-
-def test_review_route_outside_bound_class_keeps_parent_runtime(tmp_path, monkeypatch):
-    runtime = _review_route_under(tmp_path, monkeypatch, "local-only")
-    assert runtime["routed"] is False
-    assert runtime["provider"] == "custom"
-    assert runtime["base_url"] == "http://127.0.0.1:8081/v1"
-
-
-def test_review_route_unbound_still_routes(tmp_path, monkeypatch):
-    runtime = _review_route_under(tmp_path, monkeypatch, None)
-    assert runtime["routed"] is True
-    assert runtime["provider"] == "anthropic"

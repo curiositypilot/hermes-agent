@@ -60,11 +60,6 @@ class TestIsCodingContext:
         assert cc.is_coding_context(platform="cli", cwd=tmp_path, config=cfg) is True
 
 
-    def test_default_mode_is_auto(self, tmp_path):
-        # Unknown/missing value normalizes to auto.
-        _git_init(tmp_path)
-        assert cc.is_coding_context(platform="cli", cwd=tmp_path, config={}) is True
-
 
 # ── toolset substitution ────────────────────────────────────────────────────
 
@@ -112,6 +107,55 @@ class TestWorkspaceBlock:
         block = cc.build_coding_workspace_block(tmp_path)
         assert "untracked" in block
         assert "clean" not in block.split("Status:")[1].splitlines()[0]
+
+
+class TestStatusProbeTakesNoOptionalIndexLock:
+    """A bounded status probe killed at its timeout must not orphan ``.git/index.lock``.
+
+    git writes the index only through ``index.lock``, so a byte-identical index after a probe
+    over stale stat data means the lock was never taken. The plain ``git status`` control in the
+    same fixture proves the stat data was stale enough to make git refresh (and lock) the index.
+    """
+
+    @staticmethod
+    def _stale_repo(tmp_path):
+        _git_init(tmp_path)
+        stamp = os.stat(tmp_path / "main.py").st_mtime - 3600
+        os.utime(tmp_path / "main.py", (stamp, stamp))
+        return tmp_path / ".git" / "index"
+
+    @staticmethod
+    def _status_argv(repo):
+        return ["git", "-C", str(repo), "status", "--porcelain=2", "--branch"]
+
+    @pytest.mark.parametrize("probe", ["default_env", "repo_env", "workspace_block", "coding_rail"])
+    def test_status_probe_leaves_index_byte_identical(self, tmp_path, monkeypatch, probe):
+        from hermes_cli import web_git
+        from hermes_cli._subprocess_compat import bounded_git_probe, noninteractive_repo_git_env
+
+        monkeypatch.delenv("GIT_OPTIONAL_LOCKS", raising=False)
+        index = self._stale_repo(tmp_path)
+        before = index.read_bytes()
+
+        if probe == "default_env":
+            assert bounded_git_probe(self._status_argv(tmp_path), timeout=30)
+        elif probe == "repo_env":
+            env = noninteractive_repo_git_env(tmp_path)
+            assert env is not None
+            assert bounded_git_probe(self._status_argv(tmp_path), timeout=30, env=env)
+        elif probe == "workspace_block":
+            assert "Branch: main" in cc.build_coding_workspace_block(tmp_path)
+        else:  # the polled coding rail and Review pane: ``diff --numstat`` ignores GIT_OPTIONAL_LOCKS
+            assert web_git.repo_status(str(tmp_path))["changed"] == 0
+            assert web_git.review_list(str(tmp_path), "uncommitted", None)["files"] == []
+
+        assert index.read_bytes() == before
+        assert not (tmp_path / ".git" / "index.lock").exists()
+
+        # Control: plain git status on the same stale fixture refreshes (rewrites) the index.
+        subprocess.run([shutil.which("git"), *self._status_argv(tmp_path)[1:]], check=True,
+                       capture_output=True)
+        assert index.read_bytes() != before
 
 
 # ── project facts (verify-loop detection) ───────────────────────────────────
@@ -200,56 +244,6 @@ class TestHomeDotfilesGuard:
         (proj / "package.json").write_text("{}")
         cfg = {"agent": {"coding_context": "auto"}}
         assert cc.is_coding_context(platform="cli", cwd=proj, config=cfg) is True
-
-
-class TestHermesRootGuard:
-    """``~/.hermes`` under git (backups) is config, not a project: a Kanban scratch workspace
-    (``<root>/kanban/workspaces/<task>``) must not inherit the coding posture from it."""
-
-    def _hermes_root_repo(self, tmp_path, monkeypatch):
-        home = tmp_path / "home"
-        root = home / ".hermes"
-        root.mkdir(parents=True)
-        _git_init(root)  # commits a main.py: the repo "holds code" like a real backup does (scripts/)
-        monkeypatch.setattr(Path, "home", lambda: home)
-        monkeypatch.setenv("HERMES_HOME", str(root))
-        import hermes_constants
-        hermes_constants._default_hermes_root_memo = None
-        return root
-
-    def test_kanban_scratch_workspace_under_hermes_root_is_general(self, tmp_path, monkeypatch):
-        root = self._hermes_root_repo(tmp_path, monkeypatch)
-        ws = root / "kanban" / "workspaces" / "t_abc"
-        ws.mkdir(parents=True)
-        (ws / "notes.md").write_text("findings\n")
-        cfg = {"agent": {"coding_context": "auto"}}
-        assert cc.is_coding_context(platform="cli", cwd=ws, config=cfg) is False
-        assert cc.is_coding_context(platform="cli", cwd=root, config=cfg) is False
-
-    def test_profile_home_resolves_to_the_same_root(self, tmp_path, monkeypatch):
-        root = self._hermes_root_repo(tmp_path, monkeypatch)
-        profile = root / "profiles" / "coder"
-        profile.mkdir(parents=True)
-        monkeypatch.setenv("HERMES_HOME", str(profile))
-        import hermes_constants
-        hermes_constants._default_hermes_root_memo = None
-        ws = root / "kanban" / "workspaces" / "t_def"
-        ws.mkdir(parents=True)
-        assert cc.is_coding_context(platform="cli", cwd=ws, config={"agent": {"coding_context": "auto"}}) is False
-
-    def test_real_project_under_hermes_root_still_detects(self, tmp_path, monkeypatch):
-        root = self._hermes_root_repo(tmp_path, monkeypatch)
-        proj = root / "hermes-agent" / ".worktrees" / "t_xyz"
-        proj.mkdir(parents=True)
-        (proj / "pyproject.toml").write_text("[project]\nname='x'\n")
-        assert cc.is_coding_context(platform="cli", cwd=proj, config={"agent": {"coding_context": "auto"}}) is True
-
-    def test_hermes_root_marker_file_is_not_a_project(self, tmp_path, monkeypatch):
-        root = self._hermes_root_repo(tmp_path, monkeypatch)
-        (root / "Makefile").write_text("backup:\n\t@true\n")
-        ws = root / "kanban" / "workspaces" / "t_mk"
-        ws.mkdir(parents=True)
-        assert cc.is_coding_context(platform="cli", cwd=ws, config={"agent": {"coding_context": "auto"}}) is False
 
 
 
@@ -389,25 +383,3 @@ class TestDetection:
         cfg = {"agent": {"coding_context": "auto"}}
         assert cc.is_coding_context(platform="cli", cwd=sub, config=cfg) is True
 
-    def test_bare_dir_is_not_coding(self, tmp_path):
-        cfg = {"agent": {"coding_context": "auto"}}
-        assert cc.is_coding_context(platform="cli", cwd=tmp_path, config=cfg) is False
-
-
-class TestWorkspaceBlockStatusFailure:
-    """A failed git status must never be reported as a clean tree (false-Done)."""
-
-    def test_failed_status_is_not_reported_clean(self, tmp_path):
-        _git_init(tmp_path)
-        (tmp_path / "untracked.txt").write_text("dirty")
-        (tmp_path / ".git" / "index").write_bytes(b"not an index")
-        assert subprocess.run(["git", "-C", str(tmp_path), "status"], capture_output=True, check=False).returncode != 0
-        line = cc.build_coding_workspace_block(tmp_path).split("Status:")[1].splitlines()[0]
-        assert "clean" not in line and "unknown" in line
-
-    def test_timed_out_status_is_not_reported_clean(self, tmp_path, monkeypatch):
-        _git_init(tmp_path)
-        (tmp_path / "untracked.txt").write_text("dirty")
-        monkeypatch.setattr(cc, "_GIT_TIMEOUT", 1e-6)  # a real kill of the status probe
-        line = cc.build_coding_workspace_block(tmp_path).split("Status:")[1].splitlines()[0]
-        assert "clean" not in line and "unknown" in line

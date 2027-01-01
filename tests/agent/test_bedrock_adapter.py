@@ -1094,13 +1094,6 @@ class TestOpenAIBedrockClassifier:
         assert is_openai_bedrock_model(model_id) is True
 
     @pytest.mark.parametrize("model_id", [
-        "openai.gpt-6-astra", "openai.gpt-6-sol", "openai.gpt-6-luna", "openai.gpt-6.1-sol",
-    ])
-    def test_gpt6_generation_is_allowlisted(self, model_id):
-        from agent.bedrock_adapter import is_openai_bedrock_model
-        assert is_openai_bedrock_model(model_id) is True
-
-    @pytest.mark.parametrize("model_id", [
         "openai.gpt-oss-120b", "us.openai.gpt-oss-120b-1:0", "anthropic.claude-opus-5",
         "us.anthropic.claude-opus-5", "openai.gpt-99", "bogus.openai.gpt-6.1-sol", "", None,
     ])
@@ -1115,10 +1108,6 @@ class TestBedrockContextLength:
     def setup_method(self):
         from agent import bedrock_adapter
         bedrock_adapter.reset_client_cache()
-
-    def test_unknown_model_gets_default(self):
-        from agent.bedrock_adapter import get_bedrock_context_length, BEDROCK_DEFAULT_CONTEXT_LENGTH
-        assert get_bedrock_context_length("unknown.model-v1:0") == BEDROCK_DEFAULT_CONTEXT_LENGTH
 
     def test_unknown_model_fallback_is_reported_once_with_the_override(self, caplog):
         """A silent 128K fallback turned a 1M model into a 96K compression trigger; the static
@@ -1145,16 +1134,11 @@ class TestBedrockContextLength:
         bare = model_id.split(".", 1)[1] if not model_id.startswith("openai.") else model_id
         assert get_bedrock_context_length(model_id, probe=False) == get_bedrock_context_length(bare, probe=False)
 
-    def test_gpt61_sol_profile_gets_the_card_window(self):
-        # model-card-openai-gpt-6-1-sol: "Context window: 1M tokens" (272K is the pricing tier).
-        from agent.bedrock_adapter import get_bedrock_context_length
-        assert get_bedrock_context_length("us.openai.gpt-6.1-sol", probe=False) == 1_000_000
-
     def test_gpt61_sol_profile_compression_trigger_honours_the_configured_cap(self):
         """Field report: a 400K-capped session on us.openai.gpt-6.1-sol compressed at 96,000
         (128K fallback x the small-window 75% floor). Through the real resolver and compressor,
         with the live probe unavailable, the trigger is the operator's cap."""
-        from agent.context_compressor import ContextCompressor
+        from agent.compaction.context_compressor import ContextCompressor
         compressor = ContextCompressor(
             model="us.openai.gpt-6.1-sol", provider="bedrock", threshold_percent=0.5,
             base_url="https://bedrock-runtime.us-east-1.amazonaws.com", api_key="aws-sdk",
@@ -1516,7 +1500,7 @@ class TestStreamingAccessDeniedDetection:
 
 
 class TestAgentBedrockStreamRecovery:
-    """The agent loop streams through ``chat_completion_helpers_bedrock._bedrock_converse_call``;
+    """The agent loop streams through ``chat_completion_helpers._bedrock_converse_call``;
     pin the recovery ladder on that live path:
     IAM streaming denial → ``_BedrockStream._fall_back_to_converse`` (non-streaming
     converse, streaming disabled for the session, client kept), stale connection →
@@ -1562,7 +1546,7 @@ class TestAgentBedrockStreamRecovery:
     @pytest.mark.parametrize("retry_fails", [False, True])
     def test_redacted_reasoning_recovery_on_agent_call_path(self, stream, retry_fails):
         from copy import deepcopy
-        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
+        from agent.chat_completion_helpers import _bedrock_converse_call
 
         kwargs = deepcopy(self._KW)
         kept_blocks = [
@@ -1606,7 +1590,7 @@ class TestAgentBedrockStreamRecovery:
 
     def test_unrelated_validation_error_is_not_retried_on_agent_stream_path(self):
         from copy import deepcopy
-        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
+        from agent.chat_completion_helpers import _bedrock_converse_call
 
         client = MagicMock()
         error = RuntimeError("ValidationException: invalid model identifier")
@@ -1621,7 +1605,7 @@ class TestAgentBedrockStreamRecovery:
     def test_stale_connection_evicts_client_on_agent_stream_path(self):
         pytest.importorskip("botocore.exceptions", reason="botocore (with working exceptions module) required")
         from agent.bedrock_adapter import _bedrock_runtime_client_cache, reset_client_cache
-        from agent.chat_completion_helpers_bedrock import _bedrock_converse_call
+        from agent.chat_completion_helpers import _bedrock_converse_call
         from botocore.exceptions import ConnectionClosedError
 
         reset_client_cache()

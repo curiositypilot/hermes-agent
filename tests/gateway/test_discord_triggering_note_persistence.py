@@ -68,11 +68,12 @@ async def test_queued_followup_persists_authored_text():
     runner._reply_anchor_for_event = MagicMock(return_value=None)
     runner._delivery_adapter_for = MagicMock(return_value=None)
     runner._refresh_agent_cache_message_count = AsyncMock()
+    runner._is_session_run_current = MagicMock(return_value=True)  # this turn still owns the session
     source = _discord_source()
     turn_ctx = SimpleNamespace(
         source=source, session_id="sid", session_key="agent:main:discord:dm:dm1", run_generation=1,
         _interrupt_depth=0, history=[], _status_thread_metadata=None, context_prompt=None,
-        result_holder=[None], board_wake=None,
+        result_holder=[None],
     )
     pending_event = SimpleNamespace(
         source=source, message_id="6002", channel_prompt=None, message_type=None, internal=False, metadata={},

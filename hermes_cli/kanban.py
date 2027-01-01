@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.runtime_cwd import process_cwd
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -29,11 +30,12 @@ from hermes_cli.kanban_output import (
     _task_to_dict,
 )
 from hermes_cli.kanban_boards import _dispatch_boards
-from hermes_cli.kanban_host_seal import approve_and_unblock, seal_existing
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_triage.hold import HELD_REASON, is_loop_parked
+from utils import is_truthy_value
 
 
 # --- Flag parsing helpers ---
@@ -53,6 +55,8 @@ def _parse_metadata_flag(raw: Optional[str]) -> tuple[Optional[dict], int]:
             raise ValueError("must be a JSON object")
     except (ValueError, json.JSONDecodeError) as exc:
         return None, _err(f"kanban: --metadata: {exc}", 2)
+    # Set by the board while it stages files; taken from here it would register any file as its attachment.
+    metadata.pop("_staged_artifacts", None)
     return metadata, 0
 
 
@@ -62,7 +66,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
+    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -175,12 +179,6 @@ def kanban_command(args: argparse.Namespace) -> int:
         if normed != kb.DEFAULT_BOARD and not kb.board_exists(normed):
             return _err(f"kanban: board {normed!r} does not exist. "
                         f"Create it with `hermes kanban boards create {normed}`.")
-        # A fenced worker naming another board fails here, before any action can report
-        # the pinned board's data as if it were the requested one (t_20d642ad).
-        try:
-            kb.kanban_db_path(board=normed)
-        except kb.KanbanBoardFenced as exc:
-            return _err(f"kanban: {exc}")
         board_scope = kb.scoped_current_board(normed)
 
     with board_scope:
@@ -214,12 +212,11 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "set-complexity",
-    "claim", "comment", "comment-redact", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
-    "gc", "seal-existing",
+    "gc",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -238,6 +235,42 @@ def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
     from agent.delegation_context import kanban_path_is_fenced
 
     return kanban_path_is_fenced(kb.kanban_home()) or kanban_path_is_fenced(kb.kanban_db_path())
+
+
+def _host_path_form(args: argparse.Namespace) -> Optional[str]:
+    """The form of a parsed invocation that names a path on the machine running Hermes, controls
+    the dispatcher or its workers there, or deletes files as maintenance, under its full spelling; None
+    for every other form. Read from the parsed arguments, so an abbreviated option (``--body-f``) is the
+    same form."""
+    action = getattr(args, "kanban_action", None)
+    if action == "boards":
+        sub = getattr(args, "boards_action", None)
+        if sub in {"export", "import"}:
+            return f"boards {sub}"
+        if sub == "set-default-workdir" and getattr(args, "path", None):
+            return "boards set-default-workdir <path>"
+        if sub == "delete" or getattr(args, "delete", False):
+            return "boards rm --delete"
+        if getattr(args, "default_workdir", None):
+            return f"boards {sub} --default-workdir"
+        return None
+    # ``dispatch --dry-run`` too: its reclaim phase stops workers and moves cards like a real pass.
+    if action in {"daemon", "attach", "dispatch", "reclaim", "gc"}:
+        return action
+    if action == "reassign" and getattr(args, "reclaim", False):
+        return "reassign --reclaim"
+    if action == "create":
+        if getattr(args, "body_file", None) is not None:
+            return "create --body-file"
+        if (getattr(args, "workspace", None) or "").strip().startswith(("dir:", "worktree:")):
+            return "create --workspace <path>"
+    return None
+
+
+def _handoff_files(args: argparse.Namespace) -> dict[str, Any]:
+    """``deliver_files=False`` under ``run_slash(host_paths=False)``, else no argument at all: a gateway
+    not restarted since an update can hold an older ``kanban_db`` that does not take it."""
+    return {} if getattr(args, "host_paths", True) else {"deliver_files": False}
 
 
 def _joined_words(words) -> Optional[str]:
@@ -364,50 +397,28 @@ def _cmd_create(args: argparse.Namespace) -> int:
         max_runtime = _parse_duration(getattr(args, "max_runtime", None))
     except ValueError as exc:
         return _err(f"kanban: --max-runtime: {exc}", 2)
-    if getattr(args, "until", None) or getattr(args, "then", None):
-        from hermes_cli.kanban_db_schedule import parse_until
-        if not getattr(args, "until", None):
-            return _err("kanban: --then needs --until YYYY-MM-DD[THH:MM]", 2)
-        if getattr(args, "initial_status", "running") == "blocked" or getattr(args, "triage", False):
-            return _err("kanban: --until cannot be combined with --initial-status blocked or --triage", 2)
-        try:
-            parse_until(args.until)
-        except ValueError as exc:
-            return _err(f"kanban: --until: {exc}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
-    from hermes_cli.kanban_origin import cli_origin, subscribe_origin
-    # Run from a gateway chat's terminal: record the chat as the card's origin so the
-    # notifier can push batch status back to it (cron, workers and plain CLI get None).
-    origin = cli_origin()
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
             created_by=args.created_by or _profile_author(),
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
-            project_id=getattr(args, "project", None), tenant=args.tenant,
-            data_class=getattr(args, "data_class", None), priority=args.priority,
+            project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
-            complexity=getattr(args, "complexity", None),
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
             initial_status=getattr(args, "initial_status", "running"),
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
-            scheduled_until=getattr(args, "until", None),
-            scheduled_then=getattr(args, "then", None),
-            allow_shared=bool(getattr(args, "allow_shared", False)),
-            session_id=origin["session_id"] if origin else None,
         )
-        if origin:
-            subscribe_origin(conn, task_id, origin)
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
         _print_json(_task_to_dict(task))
@@ -458,8 +469,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
             include_archived=args.archived, order_by=getattr(args, "sort", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
-        from hermes_cli.kanban_db_schedule import schedule_label
-        when = {t.id: schedule_label(conn, t) for t in tasks if t.status == "scheduled"}
     if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
@@ -475,7 +484,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         print("(no matching tasks)")
         return 0
     for t in tasks:
-        print(_fmt_task_line(t, when.get(t.id, "")))
+        print(_fmt_task_line(t))
     return 0
 
 
@@ -520,17 +529,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
         runs = kb.list_runs(conn, args.task_id, **rsk)
         # Workers hand off via task_runs.summary; tasks.result stays NULL unless set.
         latest_summary = kb.latest_summary(conn, args.task_id)
-        schedule = None
-        if task.status == "scheduled":
-            from hermes_cli.kanban_db_schedule import schedule_label
-            schedule = schedule_label(conn, task)
         if not want_json:
             graph = kb.task_graph_context(conn, task.id)
 
     if want_json:
         _print_json({
-            "task": _task_to_dict(task), "latest_summary": latest_summary, "schedule": schedule,
-            "parents": parents, "children": children,
+            "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
             "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
             "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
             "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
@@ -541,7 +545,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         print(f"  {label + ':':<11}{value}")
 
     print(f"Task {task.id}: {task.title}")
-    field("status", f"{task.status}  {schedule}" if schedule else task.status)
+    field("status", task.status)
     field("assignee", task.assignee or "-")
     if task.tenant:
         field("tenant", task.tenant)
@@ -553,8 +557,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if task.model_override:
         _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
         field("model", f"{task.model_override}{_prov}")
-    if task.complexity:
-        field("complexity", task.complexity)
     # Effective retry threshold (task > config > default) explains auto-blocks.
     if task.max_retries is not None:
         print(f"  max-retries: {task.max_retries} (task)")
@@ -634,249 +636,6 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
         print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
-    return 0
-
-
-def _cmd_set_complexity(args: argparse.Namespace) -> int:
-    raw = (args.complexity or "").strip()
-    try:
-        with kbc.connect_closing() as conn:
-            if raw.lower() == "auto":
-                from hermes_cli import kanban_routing as kr
-                task = kb.get_task(conn, args.task_id)
-                if task is None:
-                    return _err(f"no such task: {args.task_id}")
-                est = kr.estimate_complexity(task.title, task.body, task_id=task.id)
-                if not (est.get("ok") and est.get("complexity")):
-                    return _err(f"kanban: estimate failed: {est.get('reason') or 'no complexity in reply'}", 1)
-                ok = kb.set_complexity(conn, args.task_id, est["complexity"], source="estimator")
-                if ok:
-                    why = f" — {est['rationale']}" if est.get("rationale") else ""
-                    print(f"Estimated {args.task_id}: {est['complexity']} (~{est.get('est_tokens') or '?'} tokens){why}")
-                    return 0
-            else:
-                ok = kb.set_complexity(conn, args.task_id, raw)
-    except (ValueError, RuntimeError) as exc:
-        return _err(f"kanban: {exc}", 2)
-    if not ok:
-        return _err(f"no such task: {args.task_id}")
-    value = kb.normalize_complexity(raw)
-    print(f"Set complexity on {args.task_id}: {value} (applies on next dispatch)" if value
-          else f"Cleared complexity on {args.task_id}")
-    return 0
-
-
-def _quota_gate_view(ctx: Any, cfg: Any, task: Any) -> dict:
-    """``kanban.routing.quota_gate`` state for ``route``: the mode, file age and, per
-    provider in the headroom file, headroom and the priority the gate requires."""
-    from hermes_cli import kanban_routing as kr
-
-    gate = cfg.quota_gate
-    snap = ctx.quota()
-    mode = ctx.quota_mode()
-    providers = []
-    for name in sorted(snap.providers):
-        req = kr.gate_requirement(snap, name)
-        if req is None:  # pragma: no cover - name comes from snap.providers
-            continue
-        if name == kr.MODE_PROVIDER and mode.active:
-            providers.append({"provider": name, "headroom": req.headroom, "required_priority": mode.min_priority,
-                              "mode": mode.mode, "resets_at": int(mode.resets_at) if mode.resets_at else None})
-            continue
-        providers.append({
-            "provider": name, "headroom": req.headroom, "required_priority": req.required,
-            "band_below": req.below, "resets_at": int(req.resets_at) if req.resets_at else None,
-            **_quota_windows_view(snap, name)})
-    for name, why in sorted(snap.unknown.items()):
-        providers.append({"provider": name, "headroom": None, "required_priority": 0,
-                          "band_below": None, "resets_at": None, "unknown": why})
-    if task is None:
-        own, gate_p, via = None, None, ""
-    else:
-        own, gate_p, ids = ctx.gate_priority(task)
-        via = kr.format_gate_via(ids)
-    return {
-        "mode": {"file": mode.path, "status": mode.status, "mode": mode.mode, "active": mode.active,
-                 "min_priority": mode.min_priority, "reason": mode.reason, "since": mode.since,
-                 "age_seconds": int(mode.age_seconds) if mode.age_seconds is not None else None,
-                 "spend_down": gate.enabled and mode.spend_down, "line": mode.describe()},
-        "enabled": gate.enabled, "file": snap.path, "status": snap.status,
-        "age_seconds": int(snap.age_seconds) if snap.age_seconds is not None else None,
-        "max_age_seconds": gate.max_age_seconds, "payg_providers": list(gate.payg_providers),
-        "level_gate": [{"below": below, "min_priority": prio} for below, prio in kr.LEVEL_GATE],
-        "card_priority": own,
-        "gate_priority": gate_p,
-        "gate_via": via,
-        "providers": providers,
-        **_session_inflight_view(ctx, gate),
-    }
-
-
-def _session_inflight_view(ctx: Any, gate: Any) -> dict:
-    """``in_flight`` (per capped provider: running / cap) and ``session`` (Anthropic
-    session floor: headroom, floor, P3 when below, ``old_reading`` when only a reading
-    past ``max_age_seconds`` holds it; None = no usable session window)."""
-    from hermes_cli import kanban_routing as kr
-
-    counts = ctx.in_flight()
-    window = ctx.session_window()
-    session = None if window is None else {
-        "headroom": window.headroom, "floor": gate.session_floor,
-        "resets_at": int(window.resets_at) if window.resets_at else None,
-        "required_priority": kr.SESSION_FLOOR_PRIORITY if window.headroom < gate.session_floor else 0,
-        "old_reading": kr.MODE_PROVIDER not in ctx.quota().sessions}
-    return {"in_flight": [{"provider": p, "running": counts.get(p, 0), "cap": cap} for p, cap in gate.max_in_flight],
-            "session": session, "session_floor": gate.session_floor}
-
-
-def _quota_windows_view(snap: Any, provider: str) -> dict:
-    """``{"windows": [...]}`` for a provider whose headroom file carries ``match``
-    windows (each gates its own models), else ``{}``."""
-    from hermes_cli import kanban_routing as kr
-
-    rows = []
-    for w in snap.windows.get(provider, []):
-        required, below = kr.required_priority(w.headroom)
-        rows.append({"name": w.name, "match": w.match if w.match == "*" else list(w.match),
-                     "headroom": w.headroom, "required_priority": required, "band_below": below,
-                     "resets_at": int(w.resets_at) if w.resets_at else None})
-    return {"windows": rows} if rows else {}
-
-
-def _card_gate_line(q: dict) -> Optional[str]:
-    """``card P{n}:`` or, when a descendant raised the gate, ``card P{own}, gate P{eff} via {ids}:``."""
-    own = q.get("card_priority")
-    if own is None:
-        return None
-    via = q.get("gate_via") or ""
-    if via:
-        return f"card P{own}, gate P{q['gate_priority']} via {via}:"
-    return f"card P{own}:"
-
-
-def _print_quota_gate(q: dict) -> None:
-    m = q.get("mode") or {}
-    if m:
-        off = "" if q["enabled"] else " [advisory: gate disabled]"
-        spend = " — spend-down: Opus first, quota parks woken" if m.get("spend_down") else ""
-        print(f"\nQuota mode: {m['line']}{spend}{off}")
-    if not q["enabled"]:
-        print("\nQuota gate: disabled (kanban.routing.quota_gate.enabled: false)")
-        return
-    age = f", age {q['age_seconds']}s" if q["age_seconds"] is not None else ""
-    s = q.get("session")
-    floor_note = " except the session floor" if s and s["old_reading"] else ""
-    open_note = "" if q["status"] == "ok" else f" — headroom unknown, gate OPEN{floor_note}"
-    print(f"\nQuota gate: {q['file']} ({q['status']}{age}, max {q['max_age_seconds']}s){open_note}")
-    print("  level gate: " + ", ".join(f"< {lv['below'] * 100:.0f}% needs P{lv['min_priority']}"
-                                       for lv in q.get("level_gate", [])))
-    if q["payg_providers"]:
-        print(f"  no paid fallthrough after a gate skip: {', '.join(q['payg_providers'])}")
-    for row in q.get("in_flight", []):
-        full = " (full: held)" if row["running"] >= row["cap"] else ""
-        print(f"  in-flight cap {row['provider']}: {row['running']}/{row['cap']}{full}")
-    if s is None:
-        print(f"  session floor {q.get('session_floor', 0) * 100:.0f}%: no fresh anthropic session window -> inert")
-    else:
-        need = f"needs P{s['required_priority']}" if s["required_priority"] else "no requirement"
-        old = " (old reading, holds until the reset)" if s["old_reading"] else ""
-        print(f"  session floor {s['floor'] * 100:.0f}%: anthropic session {s['headroom'] * 100:.0f}% left -> {need}{old}")
-    card_line = _card_gate_line(q)
-    if card_line:
-        print(f"  {card_line}")
-    gate_p = q["gate_priority"]
-    for p in q["providers"]:
-        if p["headroom"] is None:
-            print(f"  ?  {p['provider']}: unknown ({p.get('unknown')}) -> gate open"
-                  f"{floor_note if p['provider'] == 'anthropic' else ''}")
-            continue
-        mark = "ok " if gate_p is None or gate_p >= p["required_priority"] else "-- "
-        if p.get("mode"):
-            print(f"  {mark}{p['provider']}: headroom {p['headroom'] * 100:.0f}% -> quota mode {p['mode']} "
-                  f"needs P{p['required_priority']} (level gate not used)")
-            continue
-        band = f" (< {p['band_below'] * 100:.0f}%)" if p["band_below"] is not None else ""
-        print(f"  {mark}{p['provider']}: headroom {p['headroom'] * 100:.0f}%{band} -> needs P{p['required_priority']}")
-        for w in p.get("windows", []):
-            wmark = "ok " if gate_p is None or gate_p >= w["required_priority"] else "-- "
-            wband = f" (< {w['band_below'] * 100:.0f}%)" if w["band_below"] is not None else ""
-            match = w["match"] if w["match"] == "*" else ", ".join(f"{m}*" for m in w["match"])
-            print(f"      {wmark}{w['name']} [{match}]: headroom {w['headroom'] * 100:.0f}%{wband} "
-                  f"-> needs P{w['required_priority']}")
-
-
-def _cmd_route(args: argparse.Namespace) -> int:
-    """Routing preview: tier table with live availability, plus one task's decision."""
-    from hermes_cli import kanban_routing as kr
-
-    cfg = kr.load_routing_config(_kanban_config())
-    with kbc.connect_closing() as conn:
-        task = kb.get_task(conn, args.task_id) if args.task_id else None
-        if args.task_id and task is None:
-            return _err(f"no such task: {args.task_id}")
-        ctx = kr.RoutingContext(conn, cfg)
-        home = kr.resolve_profile_home(task.assignee if task else None)
-        tiers = []
-        for tier in kr.TIER_ORDER:
-            rows = []
-            # Effective walk order: Opus first in spend-down, else the configured order.
-            for cand in ctx.order_tier(cfg.tiers.get(tier, ())):
-                avail = ctx.availability(cand, home)
-                rows.append({**cand.as_dict(), "available": avail.available, "reason": avail.reason,
-                             "until": int(avail.until) if avail.until else None})
-            tiers.append({"tier": tier, "candidates": rows})
-        review = []
-        for cand in ctx.spend_down_order(cfg.review):
-            avail = ctx.availability(cand, home)
-            review.append({**cand.as_dict(), "available": avail.available, "reason": avail.reason,
-                           "until": int(avail.until) if avail.until else None})
-        lane = "review" if task is not None and task.status == "review" else "ready"
-        decision = ctx.decide_for_lane(task, lane, home) if task is not None else None
-        queued = ctx.queued_priority_work() if decision is not None and decision.source == "upkeep_held" else []
-        quota = _quota_gate_view(ctx, cfg, task)
-    if getattr(args, "json", False):
-        _print_json({
-            "enabled": cfg.enabled, "unlabeled": cfg.unlabeled, "escalate": cfg.escalate,
-            "on_exhausted": cfg.on_exhausted, "cooldown_seconds": cfg.cooldown_seconds,
-            "auto_label": cfg.auto_label, "tiers": tiers, "review": review,
-            "quota_gate": quota,
-            "task": None if task is None else {
-                "id": task.id, "complexity": task.complexity, "lane": lane,
-                **({"decision": decision.label(), **decision.event_payload()} if decision is not None
-                   else {"decision": "pinned / profile model (no kanban.routing.review)"}),
-            },
-        })
-        return 0
-    state = "ENABLED" if cfg.enabled else "disabled (kanban.routing.enabled: false — dispatch ignores tiers)"
-    print(f"Routing: {state}")
-    print(f"  unlabeled={cfg.unlabeled}  escalate={cfg.escalate}  on_exhausted={cfg.on_exhausted}  "
-          f"cooldown={cfg.cooldown_seconds}s  auto_label={cfg.auto_label}")
-    def _rows(heading: str, cands: list[dict], empty: str) -> None:
-        print(f"\n{heading}:" + ("" if cands else f"  ({empty})"))
-        for c in cands:
-            mark = "ok " if c["available"] else "-- "
-            label = f"{c['provider']}:{c['model']}" if c["provider"] else c["model"]
-            extra = f" reasoning={c['reasoning']}" if c["reasoning"] else ""
-            until = f" until {_fmt_ts(c['until'])}" if c["until"] else ""
-            print(f"  {mark}{label}{extra}  [{c['reason']}{until}]")
-
-    for t in tiers:
-        _rows(f"Tier {t['tier']}", t["candidates"], "no candidates")
-    _rows("Review lane", review, "not set: reviewers use the card pin / profile model")
-    _print_quota_gate(quota)
-    if task is not None:
-        print(f"\nTask {task.id} (lane={lane}, complexity={task.complexity or '-'}, assignee={task.assignee or '-'}):")
-        if decision is None:
-            print("  -> pinned / profile model (no kanban.routing.review)")
-            return 0
-        print(f"  -> {decision.label()}")
-        if decision.source in ("quota_held", "upkeep_held") and decision.retry_at:
-            print(f"     retry ~{_fmt_ts(int(decision.retry_at))}")
-        if queued:
-            print(f"     queued: {', '.join(queued[:5])}")
-        for s in decision.skipped:
-            where = f"{s['tier']} " if s.get("tier") else ""
-            print(f"     skipped {where}{s.get('provider') or ''}:{s['model']} ({s['reason']})")
     return 0
 
 
@@ -1021,6 +780,9 @@ def _cmd_claim(args: argparse.Namespace) -> int:
             existing = kb.get_task(conn, args.task_id)
             if existing is None:
                 return _err(f"no such task: {args.task_id}")
+            if existing.status in ("ready", "review") and (holder := kbw.workspace_holder(conn, args.task_id)):
+                return _err(f"cannot claim {args.task_id}: the worker of {holder} is still in the same directory "
+                            f"({existing.workspace_path})")
             return _err(f"cannot claim {args.task_id}: status={existing.status} "
                         f"lock={existing.claim_lock or '(none)'}")
         workspace = kbw.resolve_workspace(task)
@@ -1041,18 +803,6 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         kb.add_comment(conn, args.task_id, author, body)
     print(f"Comment added to {args.task_id}")
-    return 0
-
-
-def _cmd_comment_redact(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
-        res = kb.redact_comment(conn, args.task_id, args.comment_id, pattern=args.pattern,
-                                actor=args.author or _profile_author())
-    if not res["changed"]:
-        print(f"Comment {args.comment_id} on {args.task_id}: nothing to redact")
-    else:
-        print(f"Redacted comment {args.comment_id} on {args.task_id} "
-              f"({res['before_len']}→{res['after_len']} chars)")
     return 0
 
 
@@ -1178,7 +928,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     applied to every terminal handoff so request-review can't bypass it. Returns the error line, or
     None to allow."""
     verdict, rejection = _goal_mode_handoff_rejection(kb.get_task(conn, tid), evidence)
-    if verdict == "blocked":
+    if verdict in ("blocked", "needs_user", "needs_external"):
         return (f"kanban: goal {handoff} of {tid} rejected: judge ruled "
                 f"the goal unachievable — {rejection}. {blocked_hint}")
     if rejection is not None:
@@ -1215,11 +965,15 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             try:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
+                                        force=bool(getattr(args, "force", False)), caller_cwd=process_cwd(),
+                                        **_handoff_files(args))
             except kb.LiveClaimError:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
                                  f"--force to close its run and complete anyway.")
+                return False
+            except kb.ArtifactPreservationError as artifact_err:
+                fail_msg[tid] = f"cannot complete {tid}: {artifact_err}. Nothing changed; fix the path and retry."
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
@@ -1233,11 +987,6 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                     fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
                                      f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
-                else:
-                    # A completion gate (test: or PR contract) records its refusal here.
-                    task = kb.get_task(conn, tid)
-                    if task is not None and task.status != "done" and task.last_failure_error:
-                        fail_msg[tid] = f"cannot complete {tid}: {task.last_failure_error}"
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
@@ -1250,32 +999,22 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
-    contract = getattr(args, "completion_contract", None)
-    tenant = getattr(args, "tenant", None)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    for flag, value in (("--completion-contract", contract), ("--tenant", tenant)):
-        if value is not None and result is not None:
-            return _err(f"kanban edit: {flag} cannot be combined with --result", 2)
-    if all(value is None for value in (title, body, priority, result, contract, tenant)):
-        return _err("kanban edit: provide --title, --body, --priority, --result, --completion-contract, "
-                    "or --tenant", 2)
+    if all(value is None for value in (title, body, priority, result)):
+        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
     with kbc.connect_closing() as conn:
-        try:
-            ok = kb.edit_task(
-                conn, args.task_id, title=title, body=body, priority=priority,
-                result=result, summary=summary, metadata=metadata, completion_contract=contract,
-                tenant=tenant,
-            )
-        except ValueError as exc:
-            return _err(f"kanban edit: {exc}", 2)
+        ok = kb.edit_task(
+            conn, args.task_id, title=title, body=body, priority=priority,
+            result=result, summary=summary, metadata=metadata,
+            **_handoff_files(args),
+        )
     return _ok_or_err(
         ok,
-        f"cannot edit {args.task_id} (unknown id, --result used on a task that is not done, "
-        "--completion-contract used on a done/archived task, or --tenant used on a running task)",
+        f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
         f"Edited {args.task_id}",
     )
 
@@ -1317,36 +1056,31 @@ def _cmd_block(args: argparse.Namespace) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_db_schedule import format_until, require_running_unit, resolve_park, unit_prefix
+    from hermes_cli.kanban_db_schedule import resolve_deadline
 
-    words = list(args.reason or [])
-    until = then = wait_unit = None
-    if getattr(args, "until", None):
-        until, *rest = args.until
-        words += rest
-    if getattr(args, "then", None):
-        then, *rest = args.then
-        words += rest
-    if getattr(args, "wait_unit", None):
-        wait_unit, *rest = args.wait_unit
-        words += rest
-    reason = _joined_words(words)
+    reason = _joined_words(args.reason)
+    until = getattr(args, "until", None)
+    try:
+        # Validate before any write so a bad --until never half-applies a bulk park.
+        resolve_deadline(reason, until)
+    except ValueError as e:
+        return _err(f"kanban schedule: {e}")
     author = _profile_author()
     ids = _bulk_ids(args)
-    try:
-        until_ts, mode, unit = resolve_park(reason, until, then, wait_unit)
-        if unit:
-            require_running_unit(unit)
-    except ValueError as exc:
-        return _err(f"kanban: {exc}", 2)
-    when = f" (⏱ → {unit_prefix(unit)}{format_until(until_ts)} {mode})" if until_ts else ""
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until, then=then,
-            wait_unit=unit))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{when}{suffix}",
-                           lambda tid: f"cannot schedule {tid}")
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+
+
+def _acts_for_a_person() -> bool:
+    """False in a scheduled job, its script, anything they start, or a board worker: nobody is there to
+    decide about a held card."""
+    from agent.session_client_env import CRON_SCRIPT_ENV, session_env
+    from gateway.session_context import get_session_env
+    return not (os.environ.get("HERMES_KANBAN_TASK") or session_env(CRON_SCRIPT_ENV)
+                or is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")))
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -1358,28 +1092,13 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
+    allow_loop_parked = len(ids) == 1 and _acts_for_a_person()
     with kbc.connect_closing() as conn:
-        unblock = approve_and_unblock if getattr(args, "approve_host_run", False) else kb.unblock_task
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: unblock(conn, tid))
+        op = _commented(conn, reason, author, "UNBLOCK",
+                        lambda tid: kb.unblock_task(conn, tid, allow_loop_parked=allow_loop_parked))
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
-
-
-def _cmd_seal_existing(args: argparse.Namespace) -> int:
-    """Approve every open host-side card of one board (``--board``) or of all boards."""
-    if os.environ.get("HERMES_KANBAN_TASK"):
-        return _err("kanban seal-existing is orchestrator-only; workers cannot approve host runs")
-    dry_run = bool(getattr(args, "dry_run", False))
-    board = getattr(args, "board", None)
-    boards = [board] if board else [b["slug"] for b in kb.list_boards(include_archived=False)]
-    for slug in boards:
-        with kbc.connect_closing(board=slug) as conn:
-            sealed, held = seal_existing(conn, dry_run=dry_run)
-        print(f"{slug}: {'would seal' if dry_run else 'sealed'} {len(sealed)}, skipped {len(held)} held for approval")
-        for verb, ids in (("seal", sealed), ("held", held)):
-            for tid in ids:
-                print(f"  {verb} {tid}")
-    return 0
+                           lambda tid: f"cannot unblock {tid} ({HELD_REASON})" if is_loop_parked(conn, tid)
+                           else f"cannot unblock {tid} (not blocked/scheduled?)")
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1395,9 +1114,13 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
             "Provide acceptance evidence matching the task.")
         if gate_err:
             return _err(gate_err)
-        ok, reason = kb.request_review(
-            conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
-            expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
+        try:
+            ok, reason = kb.request_review(
+                conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
+                expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True,
+                caller_cwd=process_cwd(), **_handoff_files(args))
+        except kb.ArtifactPreservationError as artifact_err:
+            ok, reason = False, f"{artifact_err}. Nothing changed; fix the path and retry."
         if not ok:
             return _err(f"cannot request review for {tid}: {reason or 'not running/ready?'}")
         persisted_run = kb.latest_run(conn, tid)
@@ -1502,17 +1225,21 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_sandbox_selftest(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_sandbox import run_selftest
-
-    return run_selftest(as_json=bool(getattr(args, "json", False)), tenant=getattr(args, "tenant", None),
-                        card=getattr(args, "card", None))
-
-
-def _cmd_egress_report(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_egress import run_report
-
-    return run_report(project=getattr(args, "tenant", None), as_json=bool(getattr(args, "json", False)))
+def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
+    """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
+    in when the target IS that session's chat and no id was given. An agent running this command
+    from a group chat omits ``--user-id``; under ``group_sessions_per_user`` the wake would then key
+    a second, participant-less session (#147522). Another chat's (or topic's) subscription is
+    never stamped with the caller's identity."""
+    if user_id or user_id_alt:  # an explicit recipient is never paired with the caller's other id
+        return user_id, user_id_alt
+    from gateway.session_context import get_session_env
+    if (str(get_session_env("HERMES_SESSION_PLATFORM", "")).lower() != str(platform or "").lower()
+            or str(get_session_env("HERMES_SESSION_CHAT_ID", "")) != str(chat_id or "")
+            or str(get_session_env("HERMES_SESSION_THREAD_ID", "")) != str(thread_id or "")):
+        return user_id, user_id_alt
+    return (get_session_env("HERMES_SESSION_USER_ID", "") or None,
+            get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
 
 
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
@@ -1524,19 +1251,22 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         )
         if value
     }
+    from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
     with kbc.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
+        thread_id = resolve_subscribe_thread(conn, args)
+        user_id, user_id_alt = _caller_identity_for_target(
+            args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
         kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-            chat_type=args.chat_type, thread_id=args.thread_id, user_id=args.user_id,
-            user_id_alt=getattr(args, "user_id_alt", None),
+            chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
+            user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_author(),
             delivery_mode=getattr(args, "delivery_mode", None),
             delivery_metadata=delivery_metadata or None,
         )
-    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{args.thread_id}" if args.thread_id else "")
-          + f" to {args.task_id}")
+    print(f"Subscribed {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "") + f" to {args.task_id}")
     return 0
 
 
@@ -1562,9 +1292,10 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
     with kbc.connect_closing() as conn:
         ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-                                  thread_id=args.thread_id)
+                                  thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
@@ -1615,7 +1346,7 @@ def _cmd_context(args: argparse.Namespace) -> int:
 def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_key: str,
                       json_fields: tuple[str, ...], human_ok) -> int:
     """Shared driver for ``specify`` / ``decompose``: validate ids (one task id XOR ``--all``), run
-    ``run_one(tid, author=...)`` per id, print JSON or human lines, exit code."""
+    ``run_one`` per id, print JSON or human lines, exit code. ``--all`` never takes a held card."""
     all_flag = bool(getattr(args, "all_triage", False))
     author = getattr(args, "author", None) or _profile_author()
     want_json = bool(getattr(args, "json", False))
@@ -1636,8 +1367,9 @@ def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_ke
         return _err(f"kanban: {verb} requires a task id or --all", 2)
 
     ok_count = 0
+    allow_loop_parked = not all_flag and _acts_for_a_person()
     for tid in ids:
-        outcome = run_one(tid, author=author)
+        outcome = run_one(tid, author=author, allow_loop_parked=allow_loop_parked)
         if outcome.ok:
             ok_count += 1
         if want_json:
@@ -1684,11 +1416,10 @@ _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
-    "set-complexity": _cmd_set_complexity, "route": _cmd_route,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
-    "comment": _cmd_comment, "comment-redact": _cmd_comment_redact, "attach": _cmd_attach,
+    "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
@@ -1696,12 +1427,11 @@ _HANDLERS = {
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
-    "sandbox-selftest": _cmd_sandbox_selftest, "egress-report": _cmd_egress_report,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
-    "gc": _cmd_gc, "seal-existing": _cmd_seal_existing,
+    "gc": _cmd_gc,
 }
 
 
@@ -1719,7 +1449,7 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [--until DATE --then start|ask] [reason]` parks time-delay work (dispatcher wakes it on DATE); `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts
@@ -1732,9 +1462,12 @@ Read-only commands are safe while an agent is running.\
 """
 
 
-def run_slash(rest: str) -> str:
+def run_slash(rest: str, *, host_paths: bool = True) -> str:
     """Execute a ``/kanban …`` string (``rest`` = everything after ``/kanban``) and return captured
-    stdout/stderr. Shared by the interactive CLI and the gateway so formatting is identical."""
+    stdout/stderr. Shared by the interactive CLI and the gateway so formatting is identical.
+    ``host_paths=False`` refuses the forms that act on this machine (:func:`_host_path_form`) and marks
+    a handoff so the notifier attaches no file it names: the gateway passes it for a chat sender its
+    slash policy does not count as an admin."""
     import io
 
     # Non-posix split (Windows) keeps backslashes as path separators but
@@ -1787,6 +1520,10 @@ def run_slash(rest: str) -> str:
     except argparse.ArgumentError as exc:
         return f"⚠ /kanban usage error\n{_usage_for_error()}\n{exc}"
 
+    if not host_paths and (form := _host_path_form(args)):
+        return f"⛔ /kanban {form} is admin-only here: it uses files or processes on the machine running Hermes."
+
+    args.host_paths = host_paths
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:
             kanban_command(args)

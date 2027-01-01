@@ -5,7 +5,6 @@ config.
 """
 
 import asyncio
-import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,7 +35,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda *, home=None: root)
     set_multiplex_active(True)
     try:
         yield SimpleNamespace(root=root, alpha=alpha)
@@ -62,14 +61,13 @@ def test_worker_for_served_profile_gets_its_own_env_and_toolset_pin(served, monk
         return SimpleNamespace(pid=4242)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(kbd, "_open_worker_log", lambda task, board: open(os.devnull, "wb"))
-    monkeypatch.setattr(kbd, "_hermes_argv", lambda: ["hermes"], raising=False)
+    monkeypatch.setattr(kbd, "_open_worker_log", lambda task, board: open("/dev/null", "w"))
     kbd._default_spawn(task, str(served.alpha), board=None)
 
     env = spawned["env"]
     assert env["HERMES_HOME"] == str(served.alpha)
     assert "HERMES_MODEL" not in env and "TERMINAL_ENV" not in env
-    assert spawned["argv"][-2:] == ["-m", "hermes_cli.kanban_worker_client"]
+    assert spawned["argv"][-3:] == ["-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 class RecordingAdapter:

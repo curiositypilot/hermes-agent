@@ -42,12 +42,6 @@ def test_cron_accept_hooks_flag_on_run_and_tick():
     assert ns2.accept_hooks is True
 
 
-def test_cron_run_inline_flag():
-    parser = _build()
-    assert parser.parse_args(["cron", "run", "x", "--inline"]).inline is True
-    assert parser.parse_args(["cron", "run", "x"]).inline is False
-
-
 def test_cron_timezone_and_grace_flags():
     parser = _build()
     created = parser.parse_args(

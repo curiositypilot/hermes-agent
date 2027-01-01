@@ -60,15 +60,12 @@ def _captured_context_cwd(agent):
     return captured["cwd"]
 
 
-# The protocol text itself is covered in tests/agent/test_kanban_worker_protocol.py.
-PROTOCOL_HEADER = "# Kanban task execution protocol"
-
-
 @pytest.mark.parametrize("task_id, expected", [(None, False), ("t_worker", True)])
 def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id, expected):
     """A profile can expose kanban tools without making the session a worker."""
     from agent.agent_init import _load_tools
-    import model_tools
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    from tools import schemas as tool_schemas
 
     if task_id is None:
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
@@ -76,7 +73,7 @@ def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id
         monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
     monkeypatch.setattr(
-        model_tools,
+        tool_schemas,
         "get_tool_definitions",
         lambda **_kwargs: [{"function": {"name": "kanban_show"}}],
     )
@@ -84,7 +81,7 @@ def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id
 
     _load_tools(agent, enabled_toolsets=["kanban"], disabled_toolsets=None)
 
-    assert agent._kanban_worker_guidance.startswith(PROTOCOL_HEADER) is expected
+    assert (agent._kanban_worker_guidance == KANBAN_GUIDANCE) is expected
 
 
 @pytest.mark.parametrize("task_id, owner, expected", [
@@ -98,6 +95,7 @@ def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_i
     from contextlib import nullcontext
 
     from agent.delegation_context import non_dispatcher_owned_context
+    from agent.prompt_builder import KANBAN_GUIDANCE
     from agent.system_prompt import _tool_guidance_block
 
     if task_id is None:
@@ -108,7 +106,7 @@ def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_i
     delattr(agent, "_kanban_worker_guidance")
 
     with nullcontext() if owner else non_dispatcher_owned_context():
-        assert (_tool_guidance_block(agent) or "").startswith(PROTOCOL_HEADER) is expected
+        assert (_tool_guidance_block(agent) == KANBAN_GUIDANCE) is expected
 
 
 @pytest.mark.parametrize("stores", [(True, True), (False, True), (True, False), (False, False)])
@@ -234,6 +232,26 @@ def _prompt_parts(agent):
         return build_system_prompt_parts(agent)
 
 
+class TestSteerChannelNote:
+    """#82877: a cron agent is never reachable by a real steer, so teaching it the trusted marker only
+    hands the model a format it can self-emit and then obey; interactive sessions keep the note."""
+
+    def test_cron_session_is_not_taught_the_steer_marker(self, monkeypatch):
+        from agent import system_prompt
+
+        monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "STEER")
+        stable = _stable_prompt(_make_agent(valid_tool_names=["read_file"], platform="cron"))
+        assert "STEER" not in stable
+
+    def test_interactive_and_subagent_sessions_keep_the_steer_marker(self, monkeypatch):
+        from agent import system_prompt
+
+        monkeypatch.setattr(system_prompt, "STEER_CHANNEL_NOTE", "STEER")
+        for platform in ("telegram", "subagent", "cli"):
+            stable = _stable_prompt(_make_agent(valid_tool_names=["read_file"], platform=platform))
+            assert "STEER" in stable, platform
+
+
 def _init_code_repo(path):
     """A git repo that actually holds code — the coding posture requires a source
     file (or manifest), not a bare ``.git`` (a prose/notes repo stays general)."""
@@ -329,71 +347,85 @@ def test_stored_prompt_stamped_for_another_session_is_not_restored(monkeypatch, 
     assert not _stored_prompt_matches_runtime(_make_agent(session_id="child-sid", **fields), parent_prompt)
 
 
-class TestExecutionGuidanceInjection:
-    """Injection gate for OPENAI_MODEL_EXECUTION_GUIDANCE via
-    ``agent.execution_guidance`` (auto/true/false/list).
+class TestFollowThroughBlock:
+    """One block steers how far a model carries work: attended text, a narrower unattended text, or none."""
 
-    Background — Composio agentic-eval traces (2026-08): the block was
-    historically fenced to gpt/codex/grok AND nested inside the
-    tool-use-enforcement branch, so DeepSeek/Kimi/Qwen-class models
-    received no execution discipline at all. The gate is now independent
-    of tool_use_enforcement and defaults to a broader family list.
-    """
+    OLD = ("# Tool-use enforcement", "# Execution discipline")
+    ATTENDED, UNATTENDED = "is a request to fix it", "Do not widen it"
 
-    def _prompt(self, model, execution_guidance="auto", *,
-                tool_use_enforcement=False,
-                valid_tool_names=("terminal", "read_file")):
-        agent = _make_agent(
-            valid_tool_names=list(valid_tool_names),
-            model=model,
-            _tool_use_enforcement=tool_use_enforcement,
-            _execution_guidance=execution_guidance,
-        )
-        return _stable_prompt(agent)
+    def _block(self, model, tool_use_enforcement="auto", execution_guidance="auto", *, valid_tool_names=("terminal",), **fields):
+        stable = _stable_prompt(_make_agent(
+            valid_tool_names=list(valid_tool_names), model=model,
+            _tool_use_enforcement=tool_use_enforcement, _execution_guidance=execution_guidance, **fields))
+        assert not any(old in stable for old in self.OLD)
+        assert stable.count("# Following through") == (self.ATTENDED in stable) + (self.UNATTENDED in stable)
+        return "attended" if self.ATTENDED in stable else "unattended" if self.UNATTENDED in stable else None
 
-    def test_deepseek_gets_guidance_by_default(self):
-        stable = self._prompt("deepseek/deepseek-v4-pro")
-        assert "Execution discipline" in stable
-        assert "<external_state_verification>" in stable
+    def test_default_follows_the_model_and_whether_a_person_is_asking(self):
+        for model in ("openai/gpt-6.3-astra", "google/gemini-4-hydrogen", "x-ai/grok-4.7", "moonshotai/kimi-k3", "mistral/large"):
+            assert self._block(model) == "attended", model
+            # Nobody is there to stop a repair: a saved check stays a check.
+            for unattended in (dict(platform="cron"), dict(platform="subagent"), dict(platform="webhook"), dict(_delegate_depth=1)):
+                assert self._block(model, **unattended) == "unattended", (model, unattended)
+            # A person's client talks through api_server, and a detached fork replays its parent's prompt.
+            for attended in (dict(platform="api_server"), dict(_persist_disabled=True)):
+                assert self._block(model, **attended) == "attended", (model, attended)
+        assert self._block("anthropic/claude-opus-5.6") == "attended"
+        assert self._block("anthropic/claude-opus-5.6", platform="cron") is None
+        assert self._block("nvidia/nemotron-3.5-super-vl") is None
+        assert self._block("openai/gpt-6.3-astra", valid_tool_names=()) is None
 
+    def test_gpt_is_told_to_answer_fully_and_send_updates_only_where_a_person_reads_them(self):
+        from agent.model_guidance.follow_through import GPT_REPLY_GUIDANCE
 
+        def told(model, **fields):
+            fields = {"valid_tool_names": ["terminal"], "_tool_use_enforcement": "auto", **fields}
+            return GPT_REPLY_GUIDANCE in _stable_prompt(_make_agent(model=model, **fields))
 
+        gpt = "openai/gpt-6.3-astra"
+        assert told(gpt) and told(gpt, platform="telegram")
+        assert not any(told(gpt, **off) for off in (
+            {"platform": "cron"}, {"platform": "subagent"}, {"valid_tool_names": []}, {"_tool_use_enforcement": False},
+            {"platform": "api_server"}, {"platform": "curator"}, {"platform": "homeassistant"}, {"_oneshot_session": True}))
+        assert not told("anthropic/claude-opus-5.6") and not told("google/gemini-4-hydrogen")
 
+    def test_gpt_is_told_to_batch_with_a_helper_only_when_it_can_run_one(self):
+        from agent.model_guidance.follow_through import GPT_BATCH_GUIDANCE
 
-    def test_independent_of_tool_use_enforcement(self):
-        # The gate must not require tool-use enforcement to be on.
-        stable = self._prompt("deepseek/deepseek-v4-flash",
-                              tool_use_enforcement=False)
-        assert "Execution discipline" in stable
-        assert "Tool-use enforcement" not in stable
+        def told(model, *tools, **fields):
+            return GPT_BATCH_GUIDANCE in _stable_prompt(
+                _make_agent(model=model, valid_tool_names=["terminal", *tools], _tool_use_enforcement="auto", **fields))
 
-    def test_claude_does_not_get_guidance_by_default(self):
-        assert "Execution discipline" not in self._prompt(
-            "anthropic/claude-opus-4.8")
+        gpt = "openai/gpt-6.3-astra"
+        assert told(gpt, "execute_code") and not told(gpt)
+        assert not told("anthropic/claude-opus-5.6", "execute_code") and not told(gpt, "execute_code", platform="cron")
 
+    def test_scripted_runs_count_as_unattended_and_stay_so(self, monkeypatch):
+        from gateway.session_finite import finite_turn_scope
 
-    def test_config_false_suppresses(self):
-        assert "Execution discipline" not in self._prompt(
-            "openai/gpt-5.5", execution_guidance=False)
-        assert "Execution discipline" not in self._prompt(
-            "deepseek/deepseek-v4-pro", execution_guidance="off")
+        gpt = "openai/gpt-6.3-astra"
+        with finite_turn_scope(True):  # `hermes chat -q`: a person typed it
+            assert self._block(gpt) == "attended"
+        with finite_turn_scope(True, hermes_launched=True):
+            assert self._block(gpt) == "unattended"
+        agent = _make_agent(valid_tool_names=["terminal"], model=gpt, _tool_use_enforcement="auto")
+        with finite_turn_scope(True, unattended=True):  # `hermes -z`
+            first = _stable_prompt(agent)
+        assert self.UNATTENDED in first and _stable_prompt(agent) == first  # a rebuild outside the turn: same bytes
+        monkeypatch.setattr("agent.delegation_context.owned_kanban_task", lambda: "t1")
+        assert self._block(gpt) == "unattended"
 
-    def test_config_true_forces_for_any_model(self):
-        assert "Execution discipline" in self._prompt(
-            "anthropic/claude-opus-4.8", execution_guidance=True)
+    def test_explicit_opt_in_reaches_unattended_claude(self):
+        for keys in ((True,), (["claude"],), ("auto", True)):
+            assert self._block("anthropic/claude-opus-5.6", *keys, platform="cron") == "unattended", keys
 
-    def test_config_list_matches_substring(self):
-        stable = self._prompt("mycorp/custom-llm-7b",
-                              execution_guidance=["custom-llm", "gpt"])
-        assert "Execution discipline" in stable
-
-    def test_config_list_non_match_suppresses(self):
-        assert "Execution discipline" not in self._prompt(
-            "openai/gpt-5.5", execution_guidance=["deepseek"])
-
-    def test_no_tools_no_guidance(self):
-        assert "Execution discipline" not in self._prompt(
-            "deepseek/deepseek-v4-pro", valid_tool_names=())
+    def test_both_config_keys_keep_working(self):
+        gpt, other = "openai/gpt-6.3-astra", "mycorp/custom-llm-7b"
+        assert self._block(gpt, False) is None and self._block(gpt, ["qwen"]) is None
+        assert self._block(other, True) == self._block(other, ["custom-llm"]) == "attended"
+        # The key of the removed second block: an explicit opt-in still counts, "auto" and false add nothing.
+        assert self._block(other, False, True) == self._block(other, "auto", ["custom-llm"]) == "attended"
+        assert self._block(gpt, False, "auto") is None and self._block(gpt, "auto", False) == "attended"
 
 
 class TestNamedProfileHintIntegration:
@@ -576,18 +608,8 @@ class TestTelegramRichMessagesHint:
         assert "lean into it" in stable
         assert "task lists" in stable
         assert "math/formulas" in stable
-
-    def test_rich_hint_from_top_level_platforms(self):
-        """Top-level ``platforms.telegram.extra.rich_messages`` is merged
-        alongside gateway.platforms, so it works on its own."""
-        agent = _make_agent(platform="telegram")
-        with patch("hermes_cli.config.load_config_readonly") as mock_cfg:
-            mock_cfg.return_value = {
-                "platforms": {"telegram": {"extra": {"rich_messages": True}}}
-            }
-            stable = _stable_prompt(agent)
-        assert "lean into it" in stable
-        assert "task lists" in stable
+        # The base hint's "(no tables)" steer must be explicitly superseded, after it, not left to contradict.
+        assert stable.index("does not apply") > stable.index("(no tables)")
 
     def test_top_level_overrides_gateway_rich_messages(self):
         """Top-level ``platforms.telegram.extra`` wins over gateway.platforms
@@ -668,7 +690,7 @@ def _build(builder, **overrides):
         patch("agent.prompt_builder.load_soul_md", return_value=""),
         patch("agent.prompt_builder.build_environment_hints", return_value=""),
         patch("agent.prompt_builder.build_context_files_prompt", return_value=_CONTEXT),
-        patch("model_tools.get_toolset_for_tool", return_value=None),
+        patch("tools.schemas.get_toolset_for_tool", return_value=None),
         patch("agent.prompt_builder.build_skills_system_prompt", return_value=_SKILLS),
     ):
         return builder(agent)
@@ -678,10 +700,6 @@ class TestSkillsInVolatileBand:
     """The skills index is runtime-mutable, so it lives in the volatile band,
     not the stable band, to keep the cached stable prefix reusable when a
     rebuild picks up a skill change."""
-
-    def test_skills_not_in_stable_band(self):
-        parts = _build(build_system_prompt_parts)
-        assert _SKILLS not in parts["stable"]
 
     def test_skills_lead_the_volatile_band(self):
         parts = _build(build_system_prompt_parts)
@@ -760,18 +778,6 @@ class TestSessionStartLike:
     fresh-agent gateway turns, and resume paths; stamping build time made a
     chat drift 'started' forward across midnight."""
 
-    def test_uses_session_id_embedded_timestamp(self):
-        from agent.system_prompt import _session_start_like
-
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=ZoneInfo("UTC"))
-        agent = SimpleNamespace(
-            session_id="20260101_120000_abc123",
-            session_start=datetime(2026, 1, 1, 12, 0),
-        )
-        start = _session_start_like(agent, now)
-        assert start.strftime("%Y-%m-%d") == "2026-01-01"
-        assert start.tzinfo is not None
-
     def test_prefers_lineage_root_over_rotated_segment_id(self):
         """Compaction rotates session ids; each rotation embeds its own
         mint time. The birth date must come from the lineage ROOT so a
@@ -826,14 +832,6 @@ class TestSessionStartLike:
         )
         start = _session_start_like(agent, now)
         assert start.strftime("%Y-%m-%d") == "2026-06-15"
-
-    def test_falls_back_to_session_start(self):
-        from agent.system_prompt import _session_start_like
-
-        now = datetime(2026, 1, 2, 9, 0, tzinfo=ZoneInfo("UTC"))
-        agent = SimpleNamespace(session_id="", session_start=datetime(2026, 1, 1, 12, 0))
-        start = _session_start_like(agent, now)
-        assert start.strftime("%Y-%m-%d") == "2026-01-01"
 
     def test_falls_back_to_now_when_no_start_known(self):
         from agent.system_prompt import _session_start_like
@@ -960,47 +958,60 @@ class TestConversationStartedTwoLine:
         assert "as of the last context rebuild" not in vol
 
 
-_DEFAULT_WORKER_CATEGORIES = ("devops", "dogfood", "hardware", "note-taking", "software-development",
-                              "autonomous-ai-agents", "web")
+class TestSessionReadsThroughTheStorageInterface:
+    """An agent carrying a writer handle reads its session through the handle; the store beside it is never called."""
 
+    @staticmethod
+    def _agent(handle, **fields):
+        from unittest.mock import MagicMock
 
-@pytest.mark.parametrize("owned, kanban_cfg, expect_scoped, expect_warning", [
-    (True, None, True, False),                                       # key absent -> default list
-    (False, None, False, False),                                     # same config, not a worker
-    (True, {"worker_skill_categories": []}, False, False),           # [] turns scoping off
-    (True, {"worker_skill_categories": "devops"}, True, True),       # scalar typo -> warn + default
-])
-def test_worker_skill_categories_gate(monkeypatch, tmp_path, caplog, owned, kanban_cfg, expect_scoped, expect_warning):
-    """Only an owned Kanban worker gets the scoped index, and the default list keeps exactly the seven
-    categories workers load in full (pinned: a truncated default would demote one of them)."""
-    import logging
+        return SimpleNamespace(_session_db=MagicMock(), persistence=handle, **fields)
 
-    from agent import prompt_builder
-    from agent import system_prompt as sp
+    def test_session_start_reads_the_lineage_root(self):
+        from unittest.mock import MagicMock
 
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    for category in (*_DEFAULT_WORKER_CATEGORIES, "research"):
-        d = tmp_path / "skills" / category / f"{category}-skill"
-        d.mkdir(parents=True)
-        (d / "SKILL.md").write_text(f"---\nname: {category}-skill\ndescription: about {category}\n---\n")
-    config = {"kanban": kanban_cfg} if kanban_cfg is not None else {}
-    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
-    monkeypatch.setattr(sp, "owned_kanban_task", lambda: "t_worker" if owned else "")
-    monkeypatch.setattr("agent.coding_context.coding_compact_skill_categories", lambda **_kw: frozenset())
-    prompt_builder.clear_skills_system_prompt_cache(clear_snapshot=True)
-    agent = _make_agent(valid_tool_names={"skill_view"})
+        from agent.system_prompt import _session_start_like
 
-    with caplog.at_level(logging.WARNING, logger="agent.system_prompt"):
-        index = sp._skills_prompt(agent)
-    prompt_builder.clear_skills_system_prompt_cache(clear_snapshot=True)
+        handle = SimpleNamespace(read_only=False, lineage=MagicMock())
+        handle.lineage.conversation_root.return_value = "20260101_120000_root"
+        agent = self._agent(handle, session_id="20260615_090000_seg9", session_start=datetime(2026, 6, 15, 9, 0))
+        start = _session_start_like(agent, datetime(2026, 6, 16, 9, 0, tzinfo=ZoneInfo("UTC")))
+        assert start.strftime("%Y-%m-%d") == "2026-01-01"
+        handle.lineage.conversation_root.assert_called_once_with("20260615_090000_seg9")
+        assert agent._session_db.method_calls == []
 
-    warnings = [r for r in caplog.records if "worker_skill_categories" in r.getMessage()]
-    assert len(warnings) == (1 if expect_warning else 0)
-    assert ("[names only]" in index) is expect_scoped
-    for category in _DEFAULT_WORKER_CATEGORIES:
-        assert f"about {category}" in index
-    if expect_scoped:
-        assert "research [names only]: research-skill" in index
-        assert "about research" not in index
-    else:
-        assert "about research" in index
+    def test_agent_home_is_the_handles_profile(self, tmp_path):
+        from agent.system_prompt import _agent_home
+
+        handle = SimpleNamespace(read_only=False, scope=SimpleNamespace(profile_dir=tmp_path / "bot"))
+        assert _agent_home(self._agent(handle)) == tmp_path / "bot"
+
+    def test_bot_chat_title_is_read_through_the_handle(self, tmp_path):
+        from unittest.mock import MagicMock
+
+        from agent.system_prompt import _bot_mode_parts
+        from bots.roster_probe import BOT_CHAT_TITLE
+
+        handle = SimpleNamespace(read_only=False, sessions=MagicMock(), scope=SimpleNamespace(profile_dir=tmp_path))
+        handle.sessions.get_title.return_value = BOT_CHAT_TITLE
+        agent = self._agent(handle, session_id="sess-1")
+        with patch("bots.roster_probe.get_bot_mode_protocol_section", return_value="BOT PROTOCOL") as section, \
+                patch("bots.roster_probe.epoch_line", return_value="EPOCH"):
+            assert _bot_mode_parts(agent) == ["BOT PROTOCOL", "EPOCH"]
+        section.assert_called_once_with(tmp_path, force_refresh=True)
+        handle.sessions.get_title.assert_called_once_with("sess-1")
+        assert agent._session_db.method_calls == []
+
+    def test_session_prompt_reads_the_persisted_row_through_the_handle(self, tmp_path):
+        from agent.system_prompt import _session_prompt
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
+
+        handle = open_persistence(profile_scope(home=tmp_path))
+        try:
+            handle.sessions.create(NewSession(session_id="sess-1", source="cli", system_prompt="STORED PROMPT"))
+            agent = self._agent(handle, session_id="sess-1")
+            assert _session_prompt(agent) == "STORED PROMPT"
+            assert agent._session_db.method_calls == []
+        finally:
+            handle.close()

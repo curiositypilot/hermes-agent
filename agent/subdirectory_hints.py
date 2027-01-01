@@ -5,6 +5,7 @@ touching the system prompt (prompt caching preserved). Complements the startup
 CWD-only loading in ``prompt_builder.py``."""
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -14,7 +15,6 @@ from typing import Dict, Any, Optional, Set
 
 from agent.prompt_builder import _read_text_with_timeout, _scan_context_content, _truncate_content
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
-from agent.tool_result_classification import FILE_MUTATING_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,38 @@ _EXCLUDED_DIR_NAMES = SEARCH_PRUNE_DIR_NAMES
 
 def _digest(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _result_dict(result: Any) -> dict[str, Any]:
+    """The JSON object a tool result starts with (a guardrail note may follow it), else {}."""
+    try:
+        data, _end = json.JSONDecoder().raw_decode(result) if isinstance(result, str) else (None, 0)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _shown_text(result: Any) -> str:
+    """The text a tool result shows the model, plain and without ``read_file``'s ``N|`` line numbers:
+    ``content`` (``read_file``) or ``output`` (``terminal``) of the JSON a guardrail note may follow."""
+    data = _result_dict(result)
+    if isinstance(content := data.get("content"), str):
+        text = re.sub(r"^\d+\|", "", content, flags=re.MULTILINE)
+    else:
+        text = data.get("output")
+    return text.replace("\r\n", "\n") if isinstance(text, str) else ""
+
+
+def _containment_root(anchor: Path, directory: Path) -> Path:
+    """Directory a context/hint file found in *directory* must resolve inside: *anchor* (the project's git
+    root or the session's working dir), unless *anchor* is ``$HOME`` or above. A dotfiles repo at ``$HOME``,
+    or a session rooted at ``$HOME`` or ``/``, contains every file below it, including a download the agent
+    unpacked, so such a file must stay inside its own *directory*."""
+    try:
+        wide = Path.home().resolve().is_relative_to(anchor)
+    except (OSError, RuntimeError):  # no resolvable home: fail closed
+        wide = True
+    return directory if wide else anchor
 
 
 def _resolved_hint_target(hint_path: Path, working_dir: Path) -> Optional[Path]:
@@ -116,72 +148,6 @@ def _nav_targets(cmd: str) -> list:
     return targets
 
 
-# A look (read, search, `ls`) gets a one-line pointer; a write gets the file. A `terminal` command writes when it
-# edits in place, applies a patch, tees, redirects to a real file, or runs inline Python that writes. `execute_code`
-# takes no path argument, so it yields no directory here and is never a write-path call.
-_INPLACE_FLAG = {"sed": re.compile(r"^(?:-[nEersuz]*i|--in-place)"), "perl": re.compile(r"^-[pnla]*i")}
-_GIT_WRITE_SUBCOMMANDS = frozenset({"apply", "am", "cherry-pick", "merge", "restore"})
-_GIT_OPTIONS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
-_REDIRECT_OPERATORS = frozenset({">", ">>", "&>", "&>>", ">|", ">&"})
-_PYTHON_WRITE_MARKERS = ("write_text(", ".write(")
-
-
-def _git_writes(args: list) -> bool:
-    """True for `git [-C dir] apply|am|cherry-pick|merge|restore|stash pop|stash apply`."""
-    rest = iter(args)
-    for token in rest:
-        if token in _GIT_OPTIONS_WITH_VALUE:
-            next(rest, None)
-        elif not token.startswith("-"):
-            if token == "stash":
-                return next((t for t in rest if not t.startswith("-")), "") in ("pop", "apply")
-            return token in _GIT_WRITE_SUBCOMMANDS
-    return False
-
-
-def _redirect_writes(operator: str, following: list) -> bool:
-    """`>`/`>>` to anything but /dev/null; `2>&1` and `>&2` duplicate a descriptor, not a file."""
-    target = following[0] if following else ""
-    if operator == ">&" and (target.isdigit() or target == "-"):
-        return False
-    return target != "/dev/null"
-
-
-def _segment_writes(segment: list) -> bool:
-    for idx, token in enumerate(segment):
-        name = token.rsplit("/", 1)[-1]
-        if name in _INPLACE_FLAG and any(_INPLACE_FLAG[name].match(t) for t in segment[idx + 1:]):
-            return True
-        if name == "tee" and (idx == 0 or segment[idx - 1] in ("sudo", "xargs")):
-            return True
-        if name == "git" and _git_writes(segment[idx + 1:]):
-            return True
-        if token in _REDIRECT_OPERATORS and _redirect_writes(token, segment[idx + 1:idx + 2]):
-            return True
-    return False
-
-
-def _command_writes(cmd: str) -> bool:
-    """Whether a shell command changes files. Redirects are judged on lexer tokens, so a quoted `'a>b'` is prose."""
-    if any(marker in cmd for marker in _PYTHON_WRITE_MARKERS):
-        return True
-    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    segment: list = []
-    for token in tokens + [";"]:
-        if token not in _SHELL_OPERATORS:
-            segment.append(token)
-        elif segment:
-            if _segment_writes(segment):
-                return True
-            segment = []
-    return False
-
-
 # A container cwd is not a host path: a docker/local session whose working dir is the backend
 # container's default /home (or /root) home must not start hint discovery either — the same
 # vacuous-containment hazard as the desktop home pin, just container-shaped (#76902).
@@ -212,6 +178,12 @@ class SubdirectoryHintTracker:
         # ``enabled=False`` mirrors ``skip_context_files``: a session that opted out of
         # AGENTS.md/CLAUDE.md injection at startup must not get the same files spliced into
         # tool results later — cron jobs relaying exact stdout leaked them to chat (#9441).
+        from tools.context import host_feature_enabled
+        if not host_feature_enabled("subdirectory_hints"):
+            # Hosted: the working dir names the agent's sandbox. Nothing is resolved or read here.
+            self.enabled, self.working_dir, self._home_is_working_dir = False, Path(working_dir or "/"), True
+            self._loaded_dirs, self._loaded_digests = {self.working_dir}, set()
+            return
         self.enabled = enabled
         self.working_dir = Path(working_dir or os.getcwd()).resolve()
         # $HOME is not a project (#76902): the packaged Desktop app with no default project
@@ -223,9 +195,6 @@ class SubdirectoryHintTracker:
         self._home_is_working_dir = _is_home_like_working_dir(self.working_dir)
         # The working dir is pre-marked loaded (startup context handles it).
         self._loaded_dirs: set[Path] = {self.working_dir}
-        # Directories whose hint file was named by a one-line pointer but not delivered. A later write
-        # promotes them to loaded (the file arrives once); nothing demotes a loaded directory.
-        self._pointed_dirs: set[Path] = set()
         # Content digests already injected: the same file reached through
         # symlinks/hardlinks/copies is never re-sent. Seeded with the CWD hint
         # file prompt_builder already loaded.
@@ -236,6 +205,9 @@ class SubdirectoryHintTracker:
 
     def rebind_working_dir(self, working_dir: str) -> None:
         """Re-anchor hint discovery to *working_dir* (a session workspace adoption)."""
+        from tools.context import host_feature_enabled
+        if not host_feature_enabled("subdirectory_hints"):
+            return
         try:
             new_dir = Path(working_dir).expanduser().resolve()
             if not new_dir.is_dir() or _is_home_like_working_dir(new_dir):
@@ -250,55 +222,50 @@ class SubdirectoryHintTracker:
         # Fresh anchor, fresh bookkeeping: the new project's directories get their
         # own first-visit hints (startup never loaded context files for it).
         self._loaded_dirs = {self.working_dir}
-        self._pointed_dirs = set()
         self._loaded_digests = set()
         found = _first_hint_file(self.working_dir)
         if found and found[1]:
             self._loaded_digests.add(_digest(found[1]))
 
-    def check_tool_call(self, tool_name: str, tool_args: dict[str, Any]) -> Optional[str]:
-        """Hint text for newly visited directories, or None. A write (``patch``/``write_file``, or a
-        ``terminal`` command that edits files) delivers each directory's file once; any other call
-        appends a one-line pointer per directory. A write touching several unvisited ancestor levels
-        delivers every file (each at most once per session, ``_MAX_HINT_CHARS`` apiece)."""
+    def check_tool_call(self, tool_name: str, tool_args: dict[str, Any], result: Any = None) -> Optional[str]:
+        """Return formatted hint text for newly visited directories, or None. A hint file whose whole
+        text is already in *result* (the row the model gets) is not repeated: reading
+        ``apps/desktop/AGENTS.md`` doubled it. Judged by the text, never by the arguments, so a slice,
+        a patch, a cut, failed or background call still gets the hint."""
         from agent.safe_worker_policy import safe_worker_enabled
+        from tools.context import host_feature_enabled
 
-        if not self.enabled or safe_worker_enabled():
-            return None
+        if not self.enabled or safe_worker_enabled() or not host_feature_enabled("subdirectory_hints"):
+            return None  # hosted: the paths name the agent's sandbox; nothing is resolved here
         if self._home_is_working_dir:
             return None
-        write = self._is_write_call(tool_name, tool_args)
-        directories = sorted(self._extract_directories(tool_name, tool_args, write), key=str)
-        all_hints = [h for d in directories if (h := self._load_hints_for_directory(d, deliver=write))]
-        return "\n\n" + ("\n\n" if write else "\n").join(all_hints) if all_hints else None
+        directories = self._extract_directories(tool_name, tool_args, result)
+        shown = _shown_text(result) if directories else ""
+        all_hints = [h for d in directories if (h := self._load_hints_for_directory(d, shown))]
+        return "\n\n" + "\n\n".join(all_hints) if all_hints else None
 
-    @staticmethod
-    def _is_write_call(tool_name: str, args: dict[str, Any]) -> bool:
-        if tool_name in FILE_MUTATING_TOOL_NAMES:
-            return True
-        cmd = args.get("command") if tool_name in _COMMAND_TOOLS else None
-        return isinstance(cmd, str) and _command_writes(cmd)
-
-    def _extract_directories(self, tool_name: str, args: dict[str, Any], write: bool = False) -> list:
-        """Extract directory paths from tool call arguments. A look skips pointed directories (already
-        named); a write keeps them, because the file is still owed."""
+    def _extract_directories(self, tool_name: str, args: dict[str, Any], result: Any = None) -> list:
+        """Extract directory paths from tool call arguments."""
         candidates: set[Path] = set()
-        skip = self._loaded_dirs if write else self._loaded_dirs | self._pointed_dirs
         for key in _PATH_ARG_KEYS:
             val = args.get(key)
             if isinstance(val, str) and val.strip():
-                self._add_path_candidate(val, candidates, skip)
-        if tool_name in FILE_MUTATING_TOOL_NAMES:
-            # V4A patches carry their targets in the patch body, not in a path argument.
-            from agent.tool_dispatch_helpers import _extract_file_mutation_targets
-            for target in _extract_file_mutation_targets(tool_name, args):
-                self._add_path_candidate(target, candidates, skip)
+                self._add_path_candidate(val, candidates)
         cmd = args.get("command", "") if tool_name in _COMMAND_TOOLS else None
         if isinstance(cmd, str):
-            self._extract_paths_from_command(cmd, candidates, skip)
+            self._extract_paths_from_command(cmd, candidates)
+        # A V4A patch names its files only in its ``*** Update File:`` headers, never in ``path``. The result
+        # lists them resolved (a relative header follows the terminal's ``cd``); a failed patch has only the headers.
+        v4a = args.get("patch") if tool_name == "patch" else None
+        if isinstance(v4a, str) and v4a.strip():
+            from tools.builtin.files.tool import _collect_v4a_header_paths
+            collected = _collect_v4a_header_paths(v4a)
+            headers = collected[0] if isinstance(collected, tuple) else ()  # a string is a refusal
+            for raw in _result_dict(result).get("files_modified") or headers:
+                self._add_path_candidate(raw, candidates)
         return list(candidates)
 
-    def _add_path_candidate(self, raw_path: str, candidates: set[Path], skip: Optional[set[Path]] = None):
+    def _add_path_candidate(self, raw_path: str, candidates: set[Path]):
         """Add a raw path's directory and its ancestors (up to ``_MAX_ANCESTOR_WALK``
         levels, stopping at the first already-loaded dir) so reading
         ``project/src/main.py`` still discovers ``project/AGENTS.md``."""
@@ -309,9 +276,8 @@ class SubdirectoryHintTracker:
             p = p.resolve()
             if p.suffix or (p.exists() and p.is_file()):
                 p = p.parent
-            skip = self._loaded_dirs if skip is None else skip
             for _ in range(_MAX_ANCESTOR_WALK):
-                if p in skip:
+                if p in self._loaded_dirs:
                     break
                 if self._is_valid_subdir(p):
                     candidates.add(p)
@@ -321,7 +287,7 @@ class SubdirectoryHintTracker:
         except (OSError, ValueError, RuntimeError):
             pass
 
-    def _extract_paths_from_command(self, cmd: str, candidates: set[Path], skip: Optional[set[Path]] = None):
+    def _extract_paths_from_command(self, cmd: str, candidates: set[Path]):
         """Extract path-like tokens (contain / or .; not flags or URLs) from a shell command."""
         try:
             tokens = shlex.split(cmd)
@@ -332,11 +298,11 @@ class SubdirectoryHintTracker:
         # START of a shell segment counts (`echo cd backend` is prose); punctuation-aware tokenizing keeps
         # a quoted `'backend;'` literal while splitting bare `backend;ls` at the operator.
         for target in _nav_targets(cmd):
-            self._add_path_candidate(target, candidates, skip)
+            self._add_path_candidate(target, candidates)
         for token in tokens:
             if token.startswith(("-", "http://", "https://", "git@")) or ("/" not in token and "." not in token):
                 continue
-            self._add_path_candidate(token, candidates, skip)
+            self._add_path_candidate(token, candidates)
 
     def _within_working_dir(self, path: Path) -> bool:
         """Reject paths outside the working-dir tree: loading ~/.codex/AGENTS.md
@@ -369,11 +335,9 @@ class SubdirectoryHintTracker:
             return True  # outside the tree — already rejected upstream
         return any(part in _EXCLUDED_DIR_NAMES for part in rel_parts)
 
-    def _load_hints_for_directory(self, directory: Path, deliver: bool = True) -> Optional[str]:
-        """Load the first hint file in *directory*: formatted text, or with ``deliver=False`` a one-line
-        pointer (the file stays owed, so a later write still delivers it). None when nothing is owed."""
-        self._pointed_dirs.discard(directory)
-        self._loaded_dirs.add(directory)  # decided, unless a pointer is returned below
+    def _load_hints_for_directory(self, directory: Path, shown: str = "") -> Optional[str]:
+        """Load the first hint file in *directory*; formatted text or None."""
+        self._loaded_dirs.add(directory)
         if self._home_is_working_dir or not self._within_working_dir(directory):
             logger.debug("Skipping hint files in %s — outside working_dir %s", directory, self.working_dir)
             return None
@@ -384,7 +348,7 @@ class SubdirectoryHintTracker:
                     continue
             except OSError:
                 continue
-            if (target := _resolved_hint_target(hint_path, self.working_dir)) is None:
+            if (target := _resolved_hint_target(hint_path, _containment_root(self.working_dir, directory))) is None:
                 continue
             try:
                 content = (_read_text_with_timeout(target) or "").strip()
@@ -394,12 +358,10 @@ class SubdirectoryHintTracker:
                 if digest in self._loaded_digests:
                     logger.debug("Skipping duplicate hint content at %s (digest %s)", hint_path, digest[:12])
                     return None
-                if not deliver:
-                    line = self._pointer_line(directory, filename, target)
-                    self._loaded_dirs.discard(directory)
-                    self._pointed_dirs.add(directory)
-                    return line
-                self._loaded_digests.add(digest)
+                self._loaded_digests.add(digest)  # a later visit stays quiet: the model has the text either way
+                if content in shown:
+                    logger.debug("Skipping hint %s: the tool result shows the file itself", hint_path)
+                    return None
                 # Same security scan as startup context loading.
                 content = _scan_context_content(content, filename)
                 rel_path = self._display_path(hint_path)
@@ -411,12 +373,6 @@ class SubdirectoryHintTracker:
             except Exception as exc:
                 logger.debug("Could not read %s: %s", hint_path, exc)
         return None
-
-    def _pointer_line(self, directory: Path, filename: str, target: Path) -> str:
-        """The look-path stand-in for a hint file. It must tell the worker to read the file first: an edit
-        made through `terminal` that names no directory sees only this line."""
-        size_kb = target.stat().st_size / 1024
-        return f"[{filename} in {self._display_path(directory)}/ ({size_kb:.1f} KB): read it before changing or running code there]"
 
     def _display_path(self, hint_path: Path) -> str:
         """Working-dir-relative, else ``~/``-relative (POSIX rendering so Windows

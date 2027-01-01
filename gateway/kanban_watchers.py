@@ -10,12 +10,12 @@ in ``kanban_watchers_common``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway import kanban_wake_hold
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
     _kanban_dispatch_allowed,
@@ -31,13 +31,12 @@ from gateway.kanban_watchers_dispatcher import (
     _log_spawn_results,
     _resolve_dispatcher_settings,
 )
+from gateway.run_common import interruptible_sleep
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
-# Stuck warning: at least this many bad ticks in a row, spanning at least this long.
 _HEALTH_WINDOW = 6
-_HEALTH_WINDOW_SECONDS = 300
 
 
 class GatewayKanbanWatchersMixin:
@@ -53,12 +52,8 @@ class GatewayKanbanWatchersMixin:
         _release_singleton_lock(handle)
 
     async def _sleep_between_ticks(self, interval: float) -> None:
-        """Sleep *interval* (floored to 1s) in 1s slices so stop() never waits a full interval."""
-        interval = max(interval, 1.0)
-        slept = 0.0
-        while slept < interval and self._running:
-            await asyncio.sleep(min(1.0, interval - slept))
-            slept += 1.0
+        """Sleep *interval* (floored to 1s); stop() ends it at once."""
+        await interruptible_sleep(self, max(interval, 1.0))
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -121,7 +116,6 @@ class GatewayKanbanWatchersMixin:
                     ).deliver()
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
-            await kanban_wake_hold.retry_held_wakes(self)
             await self._sleep_between_ticks(interval)
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
@@ -191,30 +185,33 @@ class GatewayKanbanWatchersMixin:
             return
 
         from urllib.parse import quote as _quote
+        from gateway.platforms.docker_media_paths import stage_docker_media
 
-        # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
-        image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
-        other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
-        if image_paths:
-            try:
-                batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: image batch upload failed: %s", exc)
-        for path in other_paths:
-            try:
-                if Path(path).suffix.lower() in _VIDEO_EXTS:
-                    await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
-                else:
-                    await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
+        async with contextlib.AsyncExitStack() as cleanup:
+            _, candidates = await stage_docker_media([], candidates, cleanup)
+            # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
+            image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
+            other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
+            if image_paths:
+                try:
+                    batch = [(f"file://{_quote(p)}", "") for p in image_paths]
+                    await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: image batch upload failed: %s", exc)
+            for path in other_paths:
+                try:
+                    if Path(path).suffix.lower() in _VIDEO_EXTS:
+                        await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
+                    else:
+                        await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
 
     def _kanban_dispatcher_boot(self) -> Optional[tuple]:
         """Resolve config, kanban_db and the singleton lock; None when the dispatcher must not run.
 
         Config is read once at boot (restart to apply), except the auto-decompose
-        toggle which is re-read every tick. The env var is an escape hatch to
+        toggle and the concurrency caps, which are re-read every tick. The env var is an escape hatch to
         disable without editing YAML.
         """
         try:
@@ -278,11 +275,9 @@ class GatewayKanbanWatchersMixin:
         await asyncio.sleep(5)
 
         # Health telemetry (mirrors `_cmd_daemon`): warn when the ready queue
-        # is non-empty but spawns are 0 for N consecutive ticks and
-        # _HEALTH_WINDOW_SECONDS — usually a broken PATH, missing venv, or
-        # credential loss.
+        # is non-empty but spawns are 0 for N consecutive ticks — usually a
+        # broken PATH, missing venv, or credential loss.
         bad_ticks = 0
-        bad_since = 0
         last_warn_at = 0
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
@@ -293,7 +288,6 @@ class GatewayKanbanWatchersMixin:
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
                 from hermes_cli import kanban_db_dispatch as _kbd
-                from hermes_cli import kanban_db_dispatch_holds as _holds
                 pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
                 if pids:
                     logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
@@ -301,38 +295,28 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
-                # Emergency stop (`hermes pause`) or a `gateway restart --when-idle` hold:
-                # no auto-decompose or dispatch; running workers finish naturally.
+                # Emergency stop (`hermes pause`): no auto-decompose or
+                # dispatch while paused; running workers finish naturally.
                 if not _kanban_dispatch_allowed():
                     bad_ticks = 0
                 else:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
                     _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
+                    # Same agreement for the concurrency caps — an edit to
+                    # kanban.max_in_progress must apply without a restart, which
+                    # is what strands in-flight workers.
+                    await _to_thread_process_service(dispatcher.refresh_caps, _load_config)
                     # See #49638.
                     if _ad_enabled:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
-                    # kanban.routing.auto_label: estimate S/M/L for unlabeled
-                    # ready/todo cards BEFORE dispatch so this tick routes them.
-                    # Optional pre-pass: it must never cost the tick itself.
-                    _auto_label = getattr(dispatcher, "auto_label_tick", None)
-                    if _auto_label is not None:
-                        try:
-                            await _to_thread_process_service(_auto_label)
-                        except Exception:
-                            logger.exception("kanban auto-label: pre-pass failed; dispatching anyway")
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    # A card the quota gate holds with a retry ahead is a deliberate hold, not stuck.
-                    held_ids = _holds.quota_held_ids(res for _slug, res in (results or []))
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty, held_ids)
+                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
-                if bad_ticks <= 1:  # no streak, or its first tick
-                    bad_since = now
-                stuck = bad_ticks >= _HEALTH_WINDOW and now - bad_since >= _HEALTH_WINDOW_SECONDS
-                if stuck and now - last_warn_at >= 300:
-                    held = _holds.describe_suppression(res for _slug, res in (results or []))
+                if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
+                    held = _kbd.describe_suppression(res for _slug, res in (results or []))
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
                         "%d consecutive ticks but 0 workers spawned.%s Check "

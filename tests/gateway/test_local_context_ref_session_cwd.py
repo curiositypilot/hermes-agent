@@ -14,7 +14,7 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 
 
-async def _context_length(_source, _session_key, _message_id=None):
+async def _context_length(_source, _session_key):
     return 128000
 
 

@@ -436,8 +436,7 @@ class TestCronRunBackgroundDispatch:
     """
 
     def _run_cmd(self, capsys):
-        # --inline: these pin the in-process (synchronous / background-dispatch) report shape.
-        rc = cron_command(Namespace(cron_command="run", job_id="job-1", inline=True))
+        rc = cron_command(Namespace(cron_command="run", job_id="job-1"))
         return rc, capsys.readouterr().out
 
     def test_background_dispatch_with_delegation_id_does_not_report_failed(
@@ -528,137 +527,21 @@ class TestCronRunBackgroundDispatch:
         assert rc == 1
         assert "Ran now: failed." in out
 
-    def test_delegation_id_alone_counts_as_background(self, monkeypatch, capsys):
-        # Some dispatchers may not set execution_mode but always return the
-        # delegation_id — either marker alone must suppress the verdict.
+    def test_run_stopped_by_a_cancel_reports_cancelled_not_failed(self, monkeypatch, capsys):
         monkeypatch.setattr(
             cron_cli,
             "_cron_api",
             lambda **kwargs: {
                 "success": True,
-                "job": {"id": "job-1", "name": "Watchdog", "delegation_id": "del-xyz"},
+                "job": {"id": "job-1", "name": "Watchdog", "executed": True,
+                        "execution_success": False, "last_status": "cancelled"},
             },
         )
 
         rc, out = self._run_cmd(capsys)
 
         assert rc == 0
-        assert "Running in background (delegation del-xyz)." in out
-        assert "failed" not in out.lower()
-
-
-class TestCronRunHandoff:
-    """Regression for intake t_0120e3f5: `hermes cron run` ran the job inside the calling CLI, so
-    a killed caller (`timeout 60 hermes cron run …`) left the execution `unknown` half-done while
-    a live gateway ticker could have owned it. With a live builtin scheduler the CLI queues the
-    run for the ticker; `--inline`, an external provider or no live scheduler keep the
-    in-process run."""
-
-    @pytest.fixture()
-    def wiring(self, tmp_cron_dir, monkeypatch):
-        import cron.jobs as jobs_mod
-
-        calls = {"api": [], "trigger": []}
-        real_trigger = jobs_mod.trigger_job
-
-        def _trigger(job_id, *a, **kw):
-            calls["trigger"].append(job_id)
-            return real_trigger(job_id, *a, **kw)
-
-        def _api(**kwargs):
-            calls["api"].append(kwargs)
-            return {"success": True, "job": {"id": kwargs["job_id"], "name": "Brief",
-                                             "executed": True, "execution_success": True}}
-
-        monkeypatch.setattr(jobs_mod, "trigger_job", _trigger)
-        monkeypatch.setattr(cron_cli, "_cron_api", _api)
-        monkeypatch.setattr("tools.cronjob_tools._notify_provider_jobs_changed_safe", lambda: None)
-        monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "builtin")
-        monkeypatch.setattr(cron_cli, "_builtin_gateway_liveness", lambda: True)
-        return calls
-
-    @staticmethod
-    def _run(capsys, job_ref, inline=False):
-        rc = cron_command(Namespace(cron_command="run", job_id=job_ref, inline=inline))
-        return rc, capsys.readouterr().out
-
-    def test_live_scheduler_queues_instead_of_running(self, wiring, capsys):
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 0
-        assert wiring["trigger"] == [job["id"]] and wiring["api"] == []
-        assert "Queued job" in out and f"hermes cron runs {job['id']}" in out
-        # The ticker sees it as due now.
-        assert get_job(job["id"])["manual_run_at"]
-
-    def test_inline_flag_runs_in_process_even_with_live_scheduler(self, wiring, capsys):
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        rc, out = self._run(capsys, job["id"], inline=True)
-        assert rc == 0
-        assert [c["action"] for c in wiring["api"]] == ["run"] and wiring["trigger"] == []
-        assert "Ran now: succeeded." in out
-
-    @pytest.mark.parametrize("liveness", [False, None])
-    def test_no_live_scheduler_runs_in_process_with_warning(
-        self, wiring, capsys, monkeypatch, liveness
-    ):
-        monkeypatch.setattr(cron_cli, "_builtin_gateway_liveness", lambda: liveness)
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 0
-        assert [c["action"] for c in wiring["api"]] == ["run"] and wiring["trigger"] == []
-        assert "running here" in out
-
-    def test_paused_job_refused_not_resumed(self, wiring, capsys):
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        pause_job(job["id"])
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 1
-        assert "Job is paused/disabled; resume it before running." in out
-        assert wiring["trigger"] == [] and wiring["api"] == []
-        assert get_job(job["id"])["enabled"] is False
-
-    def test_external_provider_keeps_in_process_path(self, wiring, capsys, monkeypatch):
-        monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "chronos")
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 0
-        assert [c["action"] for c in wiring["api"]] == ["run"] and wiring["trigger"] == []
-        assert "running here" not in out
-
-    def test_terminal_oneshot_valueerror_reported(self, wiring, capsys, monkeypatch):
-        def _terminal(job_id, *a, **kw):
-            raise ValueError("Cannot run: job 'Brief' is completed (terminal).")
-
-        monkeypatch.setattr("cron.jobs.trigger_job", _terminal)
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 1
-        assert "Cannot run: job 'Brief' is completed (terminal)." in out
-        assert "Queued job" not in out
-
-    def test_unknown_job_reports_not_found(self, wiring, capsys):
-        rc, out = self._run(capsys, "no-such-job")
-        assert rc == 1
-        assert "not found" in out and wiring["trigger"] == []
-
-    def test_recoverable_error_recurring_job_is_queued(self, wiring, capsys):
-        """Diff-critique verdict t_25e9b675#1: a recurring job in state=error (next-run compute
-        failed) is runnable in-process, so the queue path must not refuse it as terminal."""
-        from unittest import mock
-
-        from cron.jobs import mark_job_run
-
-        job = create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-        with mock.patch("cron.jobs.compute_next_run", return_value=None):
-            mark_job_run(job["id"], success=True)
-        assert get_job(job["id"])["state"] == "error"
-
-        rc, out = self._run(capsys, job["id"])
-        assert rc == 0, out
-        assert "Queued job" in out and wiring["trigger"] == [job["id"]]
-        assert get_job(job["id"])["state"] == "scheduled"
-
+        assert "Ran now: cancelled." in out
 
 class TestSlashCronListLastStatus:
     """The in-chat ``/cron list`` (cli_commands_mixin) renders every
@@ -797,84 +680,3 @@ class TestSlashCronRunSkipped:
         out = capsys.readouterr().out
         assert "Job is paused/disabled; resume it before running." in out
         assert "Triggered" not in out and "next scheduler tick" not in out
-
-
-class TestSlashCronRunHandoff:
-    """Intake t_ca9f6764: the in-chat ``/cron run`` called the cronjob tool directly, so the job
-    ran on the chat thread and a quit chat orphaned it (same failure as `hermes cron run`,
-    t_0120e3f5). It now takes the same route: queue for a live builtin scheduler; ``--inline``,
-    an external provider or no live scheduler keep the in-process run."""
-
-    @pytest.fixture()
-    def wiring(self, tmp_cron_dir, monkeypatch):
-        from cron.jobs import get_due_jobs
-
-        executed = []
-
-        def _execute(job, extra_prompt=None):
-            executed.append(job["id"])
-            return {"claimed": True, "success": True}
-
-        monkeypatch.setattr("tools.cronjob_tools._execute_job_now", _execute)
-        monkeypatch.setattr("tools.cronjob_tools._notify_provider_jobs_changed_safe", lambda: None)
-        monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "builtin")
-        monkeypatch.setattr(cron_cli, "_builtin_gateway_liveness", lambda: True)
-        return SimpleNamespace(executed=executed, due=lambda: [j["id"] for j in get_due_jobs()])
-
-    @staticmethod
-    def _slash(capsys, line):
-        from hermes_cli.cli_commands_mixin import CLICommandsMixin
-
-        class _Host(CLICommandsMixin):
-            pass
-
-        _Host()._handle_cron_command(line)
-        return capsys.readouterr().out
-
-    @staticmethod
-    def _job():
-        return create_job(prompt="Daily brief", schedule="every 1h", name="Brief")
-
-    def test_live_scheduler_queues_instead_of_running(self, wiring, capsys):
-        job = self._job()
-        out = self._slash(capsys, f"/cron run {job['id']}")
-        assert "Queued job" in out and f"hermes cron runs {job['id']}" in out
-        assert job["id"] in wiring.due()
-        assert wiring.executed == []
-
-    def test_inline_flag_runs_in_process_even_with_live_scheduler(self, wiring, capsys):
-        job = self._job()
-        out = self._slash(capsys, f"/cron run {job['id']} --inline")
-        assert wiring.executed == [job["id"]]
-        assert "Queued job" not in out and "Ran now: succeeded." in out
-
-    @pytest.mark.parametrize("liveness", [False, None])
-    def test_no_live_scheduler_warns_then_runs_in_process(
-        self, wiring, capsys, monkeypatch, liveness
-    ):
-        monkeypatch.setattr(cron_cli, "_builtin_gateway_liveness", lambda: liveness)
-        job = self._job()
-        out = self._slash(capsys, f"/cron run {job['id']}")
-        assert "No live scheduler for this profile; running here." in out
-        assert wiring.executed == [job["id"]] and "Queued job" not in out
-
-    def test_external_provider_runs_in_process_without_warning(self, wiring, capsys, monkeypatch):
-        monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "chronos")
-        job = self._job()
-        out = self._slash(capsys, f"/cron run {job['id']}")
-        assert wiring.executed == [job["id"]]
-        assert "running here" not in out and "Queued job" not in out
-
-    def test_paused_job_refused_not_queued(self, wiring, capsys):
-        job = self._job()
-        pause_job(job["id"])
-        out = self._slash(capsys, f"/cron run {job['id']}")
-        assert "Job is paused/disabled; resume it before running." in out
-        assert get_job(job["id"])["enabled"] is False
-        assert job["id"] not in wiring.due() and wiring.executed == []
-
-    def test_inline_flag_does_not_affect_pause(self, wiring, capsys):
-        job = self._job()
-        self._slash(capsys, f"/cron pause {job['id']} --inline")
-        assert get_job(job["id"])["enabled"] is False
-        assert wiring.executed == []

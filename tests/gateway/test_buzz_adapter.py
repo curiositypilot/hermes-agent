@@ -21,7 +21,6 @@ _buzz_mod = load_plugin_adapter("buzz")
 
 BuzzAdapter = _buzz_mod.BuzzAdapter
 hex_to_npub = _buzz_mod.hex_to_npub
-npub_to_hex = _buzz_mod.npub_to_hex
 _normalize_user_ref = _buzz_mod._normalize_user_ref
 _cli_error_message = _buzz_mod._cli_error_message
 _MAX_CLI_MESSAGE_CHARS = _buzz_mod._MAX_CLI_MESSAGE_CHARS
@@ -112,28 +111,12 @@ class _ScriptedCli:
             return queue[0]
         return 0, "[]", ""
 
-def _media_get_cli(payload, *, code=0, calls=None):
-    """Fake ``_run_cli`` for ``buzz media get -o <path> <url>``: writes *payload* (unless None) and exits *code*."""
-
-    async def cli(args, *, input_text=None):
-        assert args[:2] == ["media", "get"], args
-        if calls is not None:
-            calls.append(list(args))
-        if payload is not None:
-            Path(args[args.index("-o") + 1]).write_bytes(payload)
-        return code, "", ""
-
-    return cli
-
 # ── bech32 / identity helpers ─────────────────────────────────────────────
 
 class TestBech32Helpers:
 
     def test_hex_to_npub_known_pair(self):
         assert hex_to_npub(SELF_PUBKEY) == SELF_NPUB
-
-    def test_npub_to_hex_known_pair(self):
-        assert npub_to_hex(SELF_NPUB) == SELF_PUBKEY
 
 # ── Adapter init / config precedence ──────────────────────────────────────
 
@@ -411,24 +394,6 @@ class TestMultiplexProfileScope:
         )
         assert result.get("success") is True
         assert calls["relay"] == "https://profile.relay"
-
-    def test_secondary_partial_extra_fills_missing_keys_from_defaults(
-        self, multiplex_scope, default_profile_env
-    ):
-        """Partial config: configured keys win, unconfigured keys fall back to
-        their own defaults — never to the default profile's env values."""
-        from gateway.config import PlatformConfig
-
-        multiplex_scope()
-        adapter = BuzzAdapter(
-            PlatformConfig(enabled=True, extra={"relay_url": "https://profile.relay"})
-        )
-        assert adapter.relay_url == "https://profile.relay"
-        assert adapter.channels == []
-        assert adapter.home_channel == ""
-        assert adapter.poll_interval == _buzz_mod._DEFAULT_POLL_INTERVAL
-        assert adapter.transport == "auto"
-        assert adapter._allowed_pubkeys == set()
 
     def test_ws_auth_tag_not_borrowed_from_default_profile_env(
         self, multiplex_scope, default_profile_env
@@ -746,12 +711,30 @@ class TestInboundAttachments:
         assert sum(item["size"] for item in attachments) <= 20 * 1024 * 1024
 
     @pytest.mark.asyncio
-    async def test_download_caches_only_exact_size_and_sha256(self):
+    async def test_download_caches_only_exact_size_and_sha256(self, monkeypatch):
+        import httpx
+
         payload = b"verified Buzz attachment"
         digest = hashlib.sha256(payload).hexdigest()
-        calls = []
+        real_async_client = httpx.AsyncClient
+
+        def handler(request):
+            assert request.url.host == "test.relay"
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"content-length": str(len(payload))},
+            )
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: real_async_client(
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            ),
+        )
         adapter = _make_adapter()
-        adapter._run_cli = _media_get_cli(payload, calls=calls)
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay/media/verified.bin",
@@ -765,15 +748,16 @@ class TestInboundAttachments:
         assert cached.kind == "document"
         assert cached.media_type == "text/plain"
         assert Path(cached.path).read_bytes() == payload
-        assert [call[:3] for call in calls] == [["media", "get", "-o"]]
-        assert calls[0][-1] == "https://test.relay/media/verified.bin"
-        # The temp download name is derived from the digest, never the sender's filename.
-        assert Path(calls[0][3]).name == f"buzz_{digest[:12]}.txt"
 
     @pytest.mark.asyncio
-    async def test_download_rejects_untrusted_attachment_host_before_network(self):
+    async def test_download_rejects_untrusted_attachment_host_before_network(self, monkeypatch):
+        import httpx
+
+        def must_not_create_client(**kwargs):
+            raise AssertionError("network client must not be created")
+
+        monkeypatch.setattr(httpx, "AsyncClient", must_not_create_client)
         adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(side_effect=AssertionError("buzz media get must not run"))
 
         cached = await adapter._download_attachment({
             "url": "https://untrusted.example/media/file.bin",
@@ -786,9 +770,14 @@ class TestInboundAttachments:
         assert cached is None
 
     @pytest.mark.asyncio
-    async def test_download_rejects_unconfigured_nondefault_port_before_network(self):
+    async def test_download_rejects_unconfigured_nondefault_port_before_network(self, monkeypatch):
+        import httpx
+
+        def must_not_create_client(**kwargs):
+            raise AssertionError("network client must not be created")
+
+        monkeypatch.setattr(httpx, "AsyncClient", must_not_create_client)
         adapter = _make_adapter()
-        adapter._run_cli = AsyncMock(side_effect=AssertionError("buzz media get must not run"))
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay:8443/media/file.bin",
@@ -801,11 +790,25 @@ class TestInboundAttachments:
         assert cached is None
 
     @pytest.mark.asyncio
-    async def test_download_allows_explicitly_configured_nondefault_port(self):
+    async def test_download_allows_explicitly_configured_nondefault_port(self, monkeypatch):
+        import httpx
+
         payload = b"x"
-        calls = []
+        real_async_client = httpx.AsyncClient
+
+        def handler(request):
+            assert request.url.port == 8443
+            return httpx.Response(200, content=payload, headers={"content-length": "1"})
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: real_async_client(
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            ),
+        )
         adapter = _make_adapter({"attachment_hosts": ["test.relay:8443"]})
-        adapter._run_cli = _media_get_cli(payload, calls=calls)
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay:8443/media/file.bin",
@@ -816,7 +819,6 @@ class TestInboundAttachments:
         })
 
         assert cached is not None
-        assert calls[0][-1] == "https://test.relay:8443/media/file.bin"
 
     @pytest.mark.asyncio
     async def test_unaddressed_channel_attachment_is_not_downloaded(self):
@@ -1032,15 +1034,31 @@ class TestInboundAttachments:
 
     @pytest.mark.asyncio
     async def test_cache_write_failure_is_treated_as_failed_attachment(self, monkeypatch):
+        import httpx
+
         payload = b"x"
         digest = hashlib.sha256(payload).hexdigest()
+        real_async_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: real_async_client(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(
+                        200,
+                        content=payload,
+                        headers={"content-length": "1"},
+                    )
+                ),
+                **kwargs,
+            ),
+        )
         monkeypatch.setattr(
             _buzz_mod,
             "cache_media_bytes_async",
             AsyncMock(side_effect=OSError(36, "File name too long")),
         )
         adapter = _make_adapter()
-        adapter._run_cli = _media_get_cli(payload)
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay/media/file.bin",
@@ -1053,14 +1071,30 @@ class TestInboundAttachments:
         assert cached is None
 
     @pytest.mark.asyncio
-    async def test_download_cli_timeout_is_failed_attachment(self):
-        # _exec_buzz kills a CLI run past _CLI_TIMEOUT and reports exit 124.
+    async def test_download_has_total_deadline(self, monkeypatch):
+        import httpx
+
+        payload = b"x"
+        real_async_client = httpx.AsyncClient
+
+        async def slow_handler(_request):
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, content=payload, headers={"content-length": "1"})
+
+        monkeypatch.setattr(_buzz_mod, "_ATTACHMENT_DOWNLOAD_TIMEOUT", 0.01)
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: real_async_client(
+                transport=httpx.MockTransport(slow_handler),
+                **kwargs,
+            ),
+        )
         adapter = _make_adapter()
-        adapter._run_cli = _media_get_cli(b"x", code=124)
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay/media/file.bin",
-            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "sha256": hashlib.sha256(payload).hexdigest(),
             "size": 1,
             "filename": "file.bin",
             "mime_type": "application/octet-stream",
@@ -1106,24 +1140,38 @@ class TestInboundAttachments:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("code", "payload", "declared_size", "expected_digest"),
+        ("status", "payload", "headers", "declared_size", "expected_digest"),
         [
-            (1, None, 1, "a" * 64),
-            (0, None, 1, "a" * 64),
-            (0, b"x", 2, hashlib.sha256(b"x").hexdigest()),
-            (0, b"xx", 1, hashlib.sha256(b"xx").hexdigest()),
-            (0, b"x", 1, "a" * 64),
+            (302, b"", {}, 1, "a" * 64),
+            (200, b"x", {"content-length": "invalid"}, 1, hashlib.sha256(b"x").hexdigest()),
+            (200, b"x", {}, 2, hashlib.sha256(b"x").hexdigest()),
+            (200, b"xx", {}, 1, hashlib.sha256(b"xx").hexdigest()),
+            (200, b"x", {}, 1, "a" * 64),
         ],
     )
-    async def test_download_rejects_failed_fetch_or_integrity(
+    async def test_download_rejects_invalid_response_or_integrity(
         self,
-        code,
+        monkeypatch,
+        status,
         payload,
+        headers,
         declared_size,
         expected_digest,
     ):
+        import httpx
+
+        real_async_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: real_async_client(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(status, content=payload, headers=headers)
+                ),
+                **kwargs,
+            ),
+        )
         adapter = _make_adapter()
-        adapter._run_cli = _media_get_cli(payload, code=code)
 
         cached = await adapter._download_attachment({
             "url": "https://test.relay/media/file.bin",
@@ -1948,35 +1996,6 @@ class TestDmClassification:
         assert [d["message_id"] for d in adapter._dispatched] == ["e1"]
         assert adapter._dispatched[0]["chat_type"] == "dm"
 
-class TestThreadRoots:
-
-    @pytest.mark.asyncio
-    async def test_inbound_root_e_tag_propagates_to_session_source(self):
-        adapter = _make_adapter()
-        adapter._channel_state[CHANNEL] = {
-            "chat_type": "group",
-            "last_ts": 0,
-            "seen": {},
-        }
-        dispatched = []
-
-        async def capture(event):
-            dispatched.append(event)
-
-        adapter._message_handler = AsyncMock()
-        adapter.handle_message = capture
-        adapter._run_cli = _ScriptedCli()
-        adapter.send_reaction = AsyncMock(return_value=True)
-        event = _tagged_event("latest-child", CHANNEL, content="@Chip follow-up")
-        event["tags"] += [
-            ["e", "stable-root", "", "root"],
-            ["e", "latest-parent", "", "reply"],
-        ]
-
-        await adapter._handle_event(CHANNEL, adapter._channel_state[CHANNEL], event)
-
-        assert dispatched[0].source.thread_id == "stable-root"
-
 # ── Sending ───────────────────────────────────────────────────────────────
 
 class TestBuzzAdapterSend:
@@ -2274,26 +2293,9 @@ class TestThreadAnchoring:
         ev = self._event("m2", ["e", "root1", "", "reply"])
         assert a._extract_thread_root(ev) == "root1"
 
-    def test_in_thread_message_uses_root_marker_not_parent(self):
-        a = _make_adapter()
-        ev = self._event("m3", ["e", "root1", "", "root"], ["e", "m2", "", "reply"])
-        assert a._extract_thread_root(ev) == "root1"
-
     def test_legacy_unmarked_etag_treated_as_parent(self):
         a = _make_adapter()
         assert a._extract_thread_root(self._event("m4", ["e", "root1"])) == "root1"
-
-    def test_reply_to_top_level_still_opens_a_thread(self):
-        """Regression guard: the original (correct) behaviour must survive."""
-        a = _make_adapter()
-        a._record_thread_root("m1", self._event("m1"))
-        assert a._resolve_reply_anchor("m1") == "m1"
-
-    def test_reply_inside_thread_joins_that_thread(self):
-        a = _make_adapter()
-        a._record_thread_root("m3", self._event(
-            "m3", ["e", "root1", "", "root"], ["e", "m2", "", "reply"]))
-        assert a._resolve_reply_anchor("m3") == "root1"
 
     def test_unknown_and_empty_anchors_pass_through(self):
         a = _make_adapter()
@@ -2307,21 +2309,6 @@ class TestThreadAnchoring:
         assert len(a._thread_roots) == a._THREAD_ROOT_CACHE
         assert "id0" not in a._thread_roots
         assert f"id{a._THREAD_ROOT_CACHE + 49}" in a._thread_roots
-
-    @pytest.mark.asyncio
-    async def test_send_anchors_to_root_not_trigger(self):
-        """End-to-end through send(): argv must carry the thread root."""
-        adapter = _make_adapter()
-        adapter._channel_state[CHANNEL] = {"chat_type": "dm", "last_ts": 0, "seen": {}}
-        adapter._record_thread_root("m3", self._event(
-            "m3", ["e", "root1", "", "root"], ["e", "m2", "", "reply"]))
-        cli = _ScriptedCli()
-        cli.script("messages", "send", {"accepted": True, "event_id": "e9", "message": ""})
-        adapter._run_cli = cli
-
-        await adapter.send(CHANNEL, "in-thread answer", reply_to="m3")
-        args, _stdin = cli.calls[0]
-        assert args[args.index("--reply-to") + 1] == "root1"
 
 # ── Inbound media localisation ─────────────────────────────────────────────────
 
@@ -2573,57 +2560,6 @@ class TestInboundMediaLocalisation:
         assert event.media_urls == []
         assert calls == []
 
-    @pytest.mark.asyncio
-    async def test_angle_link_document_is_localised_and_label_kept(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-        adapter = _make_adapter()
-        captured, calls = self._capture_dispatch(adapter)
-        media_url = f"https://test.relay/media/{'f' * 64}.pdf"
-
-        await adapter._dispatch_message(
-            text=f"Read this [report.pdf](<{media_url}>)", chat_id=CHANNEL, chat_type="dm",
-            user_id=OTHER_PUBKEY, user_name="Joel", message_id="angle-link-event", created_at=1003,
-        )
-
-        event = captured[0]
-        assert event.text == "Read this report.pdf"
-        assert event.message_type == MessageType.DOCUMENT
-        assert [call[-1] for call in calls] == [media_url]
-
-
-_SHELL_U = f"https://test.relay/media/{'b' * 64}"
-_SHELL_OTHER = f"https://other.relay/media/{'b' * 64}"
-
-
-@pytest.mark.parametrize(
-    ("text", "expected", "localised"),
-    [
-        (f"look\n\n![photo.png](<{_SHELL_U}.png>)", "look\n\nphoto.png", True),
-        (f"see [report.pdf](<{_SHELL_U}.pdf>)", "see report.pdf", True),
-        (f"\n[report.pdf]({_SHELL_U}.pdf)", "report.pdf", True),
-        (f"![image]({_SHELL_U}.png)", "image", True),
-        (f'![shot](<{_SHELL_U}.png> "title")', "shot", True),
-        (f"![voice-note-1796313600000.mp4](<{_SHELL_U}.mp4>)", "", True),
-        (f"\n[voice-note-1796313600000.mp4]({_SHELL_U}.mp4)", "", True),
-        (f"hi {_SHELL_U}.png", "hi", True),
-        (f"[voice-notes-agenda.pdf](<{_SHELL_U}.pdf>)", "voice-notes-agenda.pdf", True),
-        (f"[x](https://cdn.example/media/{'b' * 64}.png)", None, False),
-        ("[docs](https://test.relay/docs)", None, False),
-        (f"[voice-notes-agenda.pdf]({_SHELL_OTHER}.pdf)", None, False),
-    ],
-)
-def test_relay_media_refs_leave_no_markdown_shell(text, expected, localised):
-    urls, replacements = _buzz_mod._find_relay_media_refs(text, "https://test.relay")
-    output = _buzz_mod._replace_media_refs(text, replacements)
-
-    if localised:
-        assert len(urls) == 1 and urls[0].startswith(_SHELL_U) and "<" not in urls[0]
-        assert output == expected
-    else:
-        assert urls == [] and replacements == []
-    assert "]()" not in output and "](<>)" not in output
-
-
 class TestInboundMediaAuthorizationGate:
     """Authenticated retrieval must never run for an unauthorized sender.
 
@@ -2806,7 +2742,7 @@ class TestInboundMediaAuthorizationGate:
     @pytest.mark.asyncio
     async def test_send_to_platform_live_buzz_delivers_all_media(self, monkeypatch, tmp_path):
         from gateway.config import Platform
-        from tools.send_message_tool import _send_to_platform
+        from gateway.outbound.send import _send_to_platform
 
         first = tmp_path / "first.txt"
         second = tmp_path / "second.pdf"
@@ -2848,121 +2784,6 @@ class TestInboundMediaAuthorizationGate:
         )
 
 # ── Lifecycle ─────────────────────────────────────────────────────────────
-
-class TestVoiceNotes:
-    """Buzz clients send a voice note as a ``voice-note-<ms>.mp4`` ``video/mp4`` envelope; it must reach STT once."""
-
-    _ENVELOPE = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 64
-    _PNG = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    )
-
-    @staticmethod
-    async def _handle(monkeypatch, tmp_path, *, payload, filename, mime_type, body):
-        """Run one imeta event through the real ``_handle_event``; return (event, media-get calls, sha)."""
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
-        adapter = _make_adapter()
-        adapter._channel_state[DM_CHANNEL] = {"chat_type": "dm", "last_ts": 0, "seen": {}}
-        digest = hashlib.sha256(payload).hexdigest()
-        url = f"https://test.relay/media/{digest}{Path(filename).suffix}"
-        captured, media_calls = [], []
-
-        async def capture(event):
-            captured.append(event)
-
-        async def cli(args, *, input_text=None):
-            if args[:2] == ["users", "get"]:
-                return 0, json.dumps([{"display_name": "Joel"}]), ""
-            assert args[:2] == ["media", "get"], args
-            media_calls.append(list(args))
-            Path(args[args.index("-o") + 1]).write_bytes(payload)
-            return 0, "", ""
-
-        adapter.handle_message = capture
-        adapter._message_handler = AsyncMock()
-        adapter.send_reaction = AsyncMock(return_value=True)
-        adapter._run_cli = cli
-        event = _tagged_event("voice-event", DM_CHANNEL, content=body.format(name=filename, url=url), p=SELF_PUBKEY)
-        event["tags"].append([
-            "imeta", f"url {url}", f"m {mime_type}", f"x {digest}", f"size {len(payload)}", f"filename {filename}",
-        ])
-        await adapter._handle_event(DM_CHANNEL, adapter._channel_state[DM_CHANNEL], event)
-        assert len(captured) == 1
-        return captured[0], media_calls
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("body", ["![{name}](<{url}>)", "\n[{name}]({url})"])
-    async def test_voice_note_envelope_is_dispatched_as_voice(self, monkeypatch, tmp_path, body):
-        from gateway.run_inbound import GatewayInboundMixin
-
-        event, media_calls = await self._handle(
-            monkeypatch, tmp_path, payload=self._ENVELOPE, filename="voice-note-1796313600000.mp4",
-            mime_type="video/mp4", body=body,
-        )
-
-        assert event.message_type == MessageType.VOICE
-        assert len(event.media_urls) == 1 and event.media_urls[0].endswith(".m4a")
-        assert event.media_types == ["audio/mp4"]
-        assert len(media_calls) == 1
-        assert "could not be downloaded" not in event.text
-        assert event.text == "(attachment)"
-        _images, stt, audio_files, videos = GatewayInboundMixin._classify_inbound_media(event, False)
-        assert (len(stt), len(videos), len(audio_files)) == (1, 0, 0)
-
-    @pytest.mark.parametrize(
-        ("filename", "mime_type", "expected"),
-        [
-            ("voice-note-1.mp4", "video/mp4", True),
-            ("Voice-Note-1.MP4", "video/mp4", True),
-            ("voice-note-1.wav", "audio/wav", True),
-            ("voice-notes-agenda.pdf", "application/pdf", False),
-            ("voice-note-agenda.pdf", "application/pdf", False),
-            ("my-voice-note-1.mp4", "video/mp4", False),
-            ("clip.mp4", "video/mp4", False),
-            ("voice-note-1.mov", "video/quicktime", False),
-            ("song.mp3", "audio/mpeg", False),
-            ("voice-note-1.mp4", "image/png", False),
-        ],
-    )
-    def test_is_buzz_voice_note(self, filename, mime_type, expected):
-        assert _buzz_mod._is_buzz_voice_note(filename, mime_type) is expected
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("filename", "mime_type", "expected_type", "suffix"),
-        [
-            ("song.mp3", "audio/mpeg", MessageType.AUDIO, ".mp3"),
-            ("clip.mp4", "video/mp4", MessageType.VIDEO, ".mp4"),
-            ("voice-notes-agenda.pdf", "application/pdf", MessageType.DOCUMENT, ".pdf"),
-        ],
-    )
-    async def test_non_voice_media_keeps_its_type(
-        self, monkeypatch, tmp_path, filename, mime_type, expected_type, suffix,
-    ):
-        from gateway.run_inbound import GatewayInboundMixin
-
-        event, media_calls = await self._handle(
-            monkeypatch, tmp_path, payload=b"not a voice note " + filename.encode(), filename=filename,
-            mime_type=mime_type, body="\n[{name}]({url})",
-        )
-
-        assert event.message_type == expected_type
-        assert len(event.media_urls) == 1 and event.media_urls[0].endswith(suffix)
-        assert len(media_calls) == 1
-        _images, stt, _audio_files, _videos = GatewayInboundMixin._classify_inbound_media(event, False)
-        assert stt == []
-
-    @pytest.mark.asyncio
-    async def test_imeta_attachment_with_text_link_is_cached_once(self, monkeypatch, tmp_path):
-        event, media_calls = await self._handle(
-            monkeypatch, tmp_path, payload=self._PNG, filename="photo.png", mime_type="image/png",
-            body="![{name}](<{url}>)",
-        )
-
-        assert event.message_type == MessageType.PHOTO
-        assert len(event.media_urls) == 1
-        assert len(media_calls) == 1
-        assert event.text == "photo.png"
 
 class TestBuzzAdapterLifecycle:
 
@@ -3108,6 +2929,214 @@ class TestBuzzPluginRegistration:
         assert callable(kwargs["standalone_sender_fn"])
         assert callable(kwargs["env_enablement_fn"])
         assert set(kwargs["required_env"]) == {"BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY"}
+
+class TestStandaloneSend:
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_success(self, monkeypatch, tmp_path):
+        from gateway.config import PlatformConfig
+
+        fake_cli = tmp_path / "buzz"
+        fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
+        monkeypatch.setenv("BUZZ_PRIVATE_KEY", "nsec1x")
+        monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
+
+        captured = {}
+
+        async def fake_exec(cli_path, args, *, relay_url, private_key, auth_tag="", input_text=None, timeout=30.0):
+            captured.update(cli_path=cli_path, args=args, relay_url=relay_url, auth_tag=auth_tag, input_text=input_text)
+            return 0, json.dumps({"accepted": True, "event_id": "evt-cron", "message": ""}), ""
+
+        monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
+
+        result = await _standalone_send(PlatformConfig(enabled=True, extra={}), CHANNEL, "cron says hi")
+        assert result == {"success": True, "message_id": "evt-cron"}
+        assert captured["args"][:2] == ["messages", "send"]
+        assert captured["input_text"] == "cron says hi"
+        # The private key must never be part of argv
+        assert all("nsec1x" not in str(a) for a in captured["args"])
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_injects_owner_auth_tag_from_credentials_file(
+        self, monkeypatch, tmp_path
+    ):
+        """Cron/standalone path must load NIP-OA auth_tag from credentials JSON.
+
+        Main-line regression: when only BUZZ_PRIVATE_KEY is ambient and the
+        credentials file holds auth_tag, omitting injection causes relay 403
+        membership failures on owner-gated relays.
+        """
+        from gateway.config import PlatformConfig
+
+        tag = ["auth", "b" * 64, "", "c" * 128]
+        creds = tmp_path / "agent_credentials.json"
+        creds.write_text(
+            json.dumps({"nsec": "nsec1fromfile", "auth_tag": tag}),
+            encoding="utf-8",
+        )
+        fake_cli = tmp_path / "buzz"
+        fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
+        monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
+        monkeypatch.setenv("BUZZ_CREDENTIALS_FILE", str(creds))
+        monkeypatch.delenv("BUZZ_PRIVATE_KEY", raising=False)
+        monkeypatch.delenv("BUZZ_AUTH_TAG", raising=False)
+
+        captured = {}
+
+        async def fake_exec(
+            cli_path, args, *, relay_url, private_key, auth_tag="", input_text=None, timeout=30.0
+        ):
+            captured.update(
+                private_key=private_key,
+                auth_tag=auth_tag,
+                args=args,
+                input_text=input_text,
+            )
+            return 0, json.dumps({"accepted": True, "event_id": "evt-auth", "message": ""}), ""
+
+        monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
+
+        result = await _standalone_send(
+            PlatformConfig(enabled=True, extra={}), CHANNEL, "cron needs owner auth"
+        )
+        assert result == {"success": True, "message_id": "evt-auth"}
+        assert captured["private_key"] == "nsec1fromfile"
+        assert json.loads(captured["auth_tag"]) == tag
+        # Secrets stay out of argv (auth_tag is env-injected by _exec_buzz).
+        joined_args = " ".join(str(a) for a in captured["args"])
+        assert "nsec1fromfile" not in joined_args
+        assert tag[1] not in joined_args
+        assert tag[3] not in joined_args
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_key_only_does_not_invent_auth_tag(
+        self, monkeypatch, tmp_path
+    ):
+        """Direct private key without credentials_file must not invent an auth tag."""
+        from gateway.config import PlatformConfig
+
+        fake_cli = tmp_path / "buzz"
+        fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
+        monkeypatch.setenv("BUZZ_PRIVATE_KEY", "nsec1x")
+        monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
+        monkeypatch.delenv("BUZZ_AUTH_TAG", raising=False)
+        monkeypatch.delenv("BUZZ_CREDENTIALS_FILE", raising=False)
+        # Ambient credentials dir must not be borrowed when a direct key is set.
+        ambient = tmp_path / "ambient_credentials.json"
+        ambient.write_text(
+            json.dumps({"nsec": "nsec1ambient", "auth_tag": ["auth", "a" * 64, "", "d" * 128]}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(_buzz_mod, "_DEFAULT_CREDENTIALS_DIR", tmp_path)
+
+        captured = {}
+
+        async def fake_exec(
+            cli_path, args, *, relay_url, private_key, auth_tag="", input_text=None, timeout=30.0
+        ):
+            captured.update(private_key=private_key, auth_tag=auth_tag)
+            return 0, json.dumps({"accepted": True, "event_id": "evt-key", "message": ""}), ""
+
+        monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
+        result = await _standalone_send(
+            PlatformConfig(enabled=True, extra={}), CHANNEL, "key only"
+        )
+        assert result == {"success": True, "message_id": "evt-key"}
+        assert captured["private_key"] == "nsec1x"
+        assert captured["auth_tag"] == ""
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_retries_unresolved_presentation_mention(
+        self, monkeypatch, tmp_path
+    ):
+        from gateway.config import PlatformConfig
+
+        fake_cli = tmp_path / "buzz"
+        fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
+        monkeypatch.setenv("BUZZ_PRIVATE_KEY", "nsec1x")
+        monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
+        sent = []
+
+        async def fake_exec(
+            cli_path,
+            args,
+            *,
+            relay_url,
+            private_key,
+            auth_tag="",
+            input_text=None,
+            timeout=30.0,
+        ):
+            sent.append(input_text)
+            if len(sent) == 1:
+                return (
+                    1,
+                    "",
+                    "user_error: mention '@session' does not match a current "
+                    "channel member; retry with --mention <pubkey>",
+                )
+            return (
+                0,
+                json.dumps(
+                    {"accepted": True, "event_id": "evt-standalone", "message": ""}
+                ),
+                "",
+            )
+
+        monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
+
+        result = await _standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            CHANNEL,
+            "See @session:default/example.",
+        )
+
+        assert result == {"success": True, "message_id": "evt-standalone"}
+        assert sent == [
+            "See @session:default/example.",
+            "See @\u200bsession:default/example.",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_extracts_path_from_media_descriptor(self, monkeypatch, tmp_path):
+        from gateway.config import PlatformConfig
+
+        fake_cli = tmp_path / "buzz"
+        fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        document = tmp_path / "report.txt"
+        document.write_text("report", encoding="utf-8")
+        monkeypatch.setenv("BUZZ_RELAY_URL", "https://r")
+        monkeypatch.setenv("BUZZ_PRIVATE_KEY", "nsec1x")
+        monkeypatch.setenv("BUZZ_CLI_PATH", str(fake_cli))
+
+        captured = {}
+
+        async def fake_exec(cli_path, args, *, relay_url, private_key, auth_tag="", input_text=None, timeout=30.0):
+            captured["args"] = args
+            return 0, json.dumps({"accepted": True, "event_id": "evt-media"}), ""
+
+        monkeypatch.setattr(_buzz_mod, "_exec_buzz", fake_exec)
+
+        result = await _standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            CHANNEL,
+            "attached",
+            media_files=[(str(document), False)],
+        )
+
+        assert result == {
+            "success": True,
+            "message_id": "evt-media",
+            "media_delivered": True,
+        }
+        file_index = captured["args"].index("--file")
+        assert captured["args"][file_index + 1] == str(document)
+
+# ── Editing and deleting (streaming) ──────────────────────────────────
 
 class TestBuzzAdapterEdit:
 

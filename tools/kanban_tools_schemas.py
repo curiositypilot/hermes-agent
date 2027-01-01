@@ -5,21 +5,23 @@ from typing import Any
 
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
 
-_DESC_TASK_ID_DEFAULT = (
-    "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env. That "
-    "default only exists for a dispatcher-spawned worker; any other caller has "
-    "no default and must pass an explicit task_id (use kanban_list to discover ids)."
-)
+KANBAN_LIST_DEFAULT_LIMIT = 50
+KANBAN_LIST_MAX_LIMIT = 200
 
-_DESC_TASK_ID_SHOW = (
-    "Defaults to HERMES_KANBAN_TASK, your own task, for dispatcher-spawned workers "
-    "only; any other caller has no default and must pass an id (find ids with kanban_list)."
+_DESC_TASK_ID_DEFAULT = (
+    "Task id. If omitted, defaults to HERMES_KANBAN_TASK from the env — the "
+    "task the dispatcher spawned you to work on. That default only exists for "
+    "a dispatcher-spawned worker; any other caller has no default and must "
+    "pass an explicit task_id (use kanban_list to discover ids)."
 )
 
 _DESC_BOARD = (
-    "Omit to use the active board (HERMES_KANBAN_DB env, else HERMES_KANBAN_BOARD "
-    "env, else the 'current' symlink under the kanban home, else 'default'); pass "
-    "a slug only to override it for this one call."
+    "Kanban board slug to target. When omitted, the call resolves the "
+    "active board the usual way: HERMES_KANBAN_DB env → "
+    "HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban "
+    "home → 'default'. Pass an explicit slug only when the caller (e.g. "
+    "a Telegram routing layer) needs to override the env-pinned active "
+    "board for this one call."
 )
 
 
@@ -48,15 +50,16 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
-        "Read a task's state. The card is already in your first message; call this "
-        "to re-read after a compaction, to inspect another card, or with `raw: true` "
-        "for the full payload (body, comments, runs, heartbeat events). The response "
-        "includes a pre-formatted `worker_context` string. Outside a dispatcher-spawned "
-        "worker there is no default task: a bare call returns a pointer to `kanban_list`."
+        "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
+        "It also carries the title and recent events. Use this to (re)orient yourself before "
+        "starting work, especially on retries. The response includes a "
+        "pre-formatted ``worker_context`` string suitable for inclusion "
+        "verbatim in your reasoning. Outside a dispatcher-spawned worker "
+        "there is no default task: a bare call returns a pointer to "
+        "``kanban_list`` instead of task state."
     ),
     {
-        "task_id": _prop("string", _DESC_TASK_ID_SHOW),
-        "raw": _prop("boolean", "Return the full payload unchanged (body, comments, runs, heartbeat events). Default false: omits what worker_context already renders."),
+        "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
     },
     [],
 )
@@ -67,7 +70,7 @@ KANBAN_LIST_SCHEMA = _schema(
         "List Kanban task summaries so an orchestrator can discover work to route. Supports the same core filters as the CLI: assignee, "
         "status, tenant, include_archived, and limit. Returns compact rows "
         "with ids, title, status, assignee, priority, parent/child ids, and "
-        "counts. Bounded to 50 rows by default, 200 max, with truncation "
+        "counts. Bounded, with truncation "
         "metadata. Also recomputes ready tasks before listing, matching the "
         "CLI. Orchestrator-only — dispatcher-spawned task workers never see "
         "this tool."
@@ -80,8 +83,9 @@ KANBAN_LIST_SCHEMA = _schema(
             "description": "Optional task status filter.",
         },
         "tenant": _prop("string", "Optional tenant/project namespace filter."),
-        "include_archived": _prop("boolean", "Include archived tasks. Defaults to false."),
-        "limit": _prop("integer", "Optional maximum rows to return (default 50, max 200)."),
+        "include_archived": {**_prop("boolean", "Include archived tasks."), "default": False},
+        "limit": {**_prop("integer", "Optional maximum rows to return."),
+                  "default": KANBAN_LIST_DEFAULT_LIMIT, "maximum": KANBAN_LIST_MAX_LIMIT},
     },
     [],
 )
@@ -153,11 +157,11 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "else uploads as a file) so the deliverable "
                 "lands with the completion notification. Skip "
                 "intermediate scratch files and references that "
-                "are not the deliverable. Every declared path must be "
-                "an existing regular file ≤25 MB. It is copied into the "
-                "task's durable attachments, wherever it lives. A missing, "
-                "directory or oversize path refuses the call. "
-                "Paths in metadata are not uploaded."
+                "are not the deliverable. The path must exist "
+                "on disk at completion. Files inside a managed scratch "
+                "workspace are copied to durable task attachments before "
+                "cleanup; a missing declared scratch artifact keeps the "
+                "task in-flight so you can fix the path and retry."
             ),
         },
     },
@@ -202,36 +206,27 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' while it waits for a time or a systemd unit. This ends the current run and makes the "
-        "task non-dispatchable. With ``until`` the dispatcher wakes it on that date: ``then='start'`` "
-        "returns it to ready (todo while a parent is open) so a worker resumes it, ``then='ask'`` "
-        "(the default) lands it blocked for a human. A worker must pass ``until`` (with "
-        "``then='start'`` to resume itself): an undated park is refused for workers, so wait for a "
-        "human with kanban_block instead. To wait for another card, use kanban_link and then "
-        "kanban_block(kind='dependency'), not a clock time."
+        "Park your task as 'scheduled' while it waits for a time or external event. This ends the current run and makes the "
+        "task non-dispatchable. With an ``until`` deadline (or a "
+        "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher "
+        "wakes it automatically once the deadline passes; without one "
+        "(an event-park) an orchestrator must unblock it. At least one of "
+        "``until`` and ``reason`` is required: a park with neither would "
+        "neither wake nor explain itself. A marker or ``until`` that cannot "
+        "be read is refused instead of parked."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-            "Optional reason recorded on the completed run and scheduled event."
+            "Why or on what external marker the task waits, recorded on the "
+            "completed run and scheduled event; at least one of "
+            "``reason``/``until`` is required."
         )),
         "until": _prop("string", (
-            "Wake time: YYYY-MM-DD (local midnight) or YYYY-MM-DDTHH:MM (local time). "
-            "Required for workers. With ``wait_unit`` it is the fallback."
+            "ISO8601 wake deadline, e.g. 2026-10-14T09:30:00+03:00; a stamp "
+            "without an offset is in the configured Hermes timezone. Required "
+            "unless ``reason`` is given."
         )),
-        "wait_unit": _prop("string", (
-            "Running systemd user unit to wait for (e.g. a restart job started with systemd-run "
-            "--user): the task resumes when the unit ends, or at ``until`` if that comes first. "
-            "Implies ``then='start'``. The unit ending does not mean it succeeded: check its result."
-        )),
-        "then": {
-            "type": "string",
-            "enum": ["start", "ask"],
-            "description": (
-                "What happens at ``until``: 'start' resumes the work, 'ask' hands it to a "
-                "human. 'start' requires ``until``. Default 'ask'."
-            ),
-        },
     },
     [],
 )
@@ -274,12 +269,14 @@ KANBAN_REQUEST_REVIEW_SCHEMA = _schema(
                 "files this handoff names — generated charts, "
                 "PDFs, spreadsheets, images, archives. Examples: "
                 "['~/.hermes/cache/scratch/q3-revenue.png', '~/.hermes/cache/scratch/report.pdf']. "
-                "The gateway notifier uploads them as native "
-                "attachments to the subscribed chat. Every declared "
-                "path must be an existing regular file ≤25 MB. It is "
-                "copied into the task's durable attachments, wherever "
-                "it lives. A missing, directory or oversize path "
-                "refuses the call."
+                "A review handoff is the last implementer "
+                "transition, so the kernel copies these into the "
+                "task's durable attachments before the reviewer's "
+                "completion cleans the scratch workspace up, and "
+                "the gateway notifier uploads them as native "
+                "attachments to the subscribed chat. A missing "
+                "declared scratch artifact keeps the task in place "
+                "so you can fix the path and retry."
             ),
         },
     },
@@ -327,9 +324,7 @@ KANBAN_COMMENT_SCHEMA = _schema(
         "Append a comment to a task's thread. Use for durable notes "
         "that should outlive this run (questions for the next worker, "
         "partial findings, rationale). Ephemeral reasoning doesn't "
-        "belong here — use your normal response instead. A file others "
-        "should download goes through kanban_attach or kanban_attach_url, "
-        "not a link here."
+        "belong here — use your normal response instead."
     ),
     {
         "task_id": _prop("string", (
@@ -351,8 +346,7 @@ KANBAN_ATTACH_SCHEMA = _schema(
         "be able to download — generated reports, images, exports. The "
         "file is stored as a real attachment (not a comment link) under "
         "the task's attachments dir, capped at 25 MB. Prefer "
-        "kanban_attach_url when you only have a URL. A worker can attach "
-        "only to its own task."
+        "kanban_attach_url when you only have a URL."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -406,143 +400,137 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
 KANBAN_CREATE_SCHEMA = _schema(
     "kanban_create",
     (
-        "Create a kanban task, optionally as a child of the current one. "
-        "Pass the current task id in ``parents``. Orchestrators fan out "
-        "with it: child tasks with specific assignees, linked into a "
-        "pipeline, then complete your own task. The dispatcher picks new "
-        "tasks up on its next tick and spawns the assigned profiles."
+        "Create a kanban task, optionally a child of the current one (via ``parents``). Used by "
+        "orchestrator workers to fan out — decompose work into child "
+        "tasks with specific assignees, link them into a pipeline, "
+        "then complete your own task. The dispatcher picks up the new "
+        "tasks on its next tick and spawns the assigned profiles."
     ),
     {
         "title": _prop("string", "Short task title (required)."),
         "assignee": _prop("string", (
-                "Profile name that executes this task (e.g. 'researcher-a', "
-                "'reviewer'). Required: a task without one is never dispatched. "
-                "An unknown profile is silently never dispatched (the card sits "
-                "in 'ready' forever): take the name from hermes profile list, "
-                "or ask the user."
+                "Profile name that should execute this task "
+                "(e.g. 'researcher-a', 'reviewer', 'writer'). "
+                "Required — tasks without an assignee are never "
+                "dispatched."
         )),
         "body": _prop("string", (
-                "Opening post: full spec, acceptance criteria, links. "
-                "The assigned worker reads it as context."
+                "Opening post: full spec, acceptance criteria, "
+                "links. The assigned worker reads this as part of "
+                "its context."
         )),
         "parents": {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Parent task ids. The task waits in 'todo' until every "
-                "parent is 'done', then auto-promotes to 'ready' (fan-in: "
-                "list all researcher ids on a synthesizer task)."
+                "Parent task ids. The new task stays in 'todo' "
+                "until every parent reaches 'done'; then it "
+                "auto-promotes to 'ready'. Typical fan-in: list "
+                "all the researcher task ids when creating a "
+                "synthesizer task."
             ),
         },
         "tenant": _prop("string", (
                 "Optional namespace for multi-project isolation. "
                 "Defaults to HERMES_TENANT env if set."
         )),
-        "data_class": _prop("string", (
-            "Data policy class for this task. Omit to resolve from the tenant default, then kanban.data_policies.default."
-        )),
         "priority": _prop("integer", (
-                "Priority on the 0–3 scale; higher is picked sooner among "
-                "ready tasks sharing an assignee. Omit to inherit the maximum "
-                "parent priority, or one below the creator task for a worker "
-                "follow-up without parents (floor 0); otherwise defaults to 0."
+                "Dispatcher tiebreaker. Higher = picked sooner "
+                "when multiple ready tasks share an assignee."
         )),
         "workspace_kind": {
             "type": "string",
             "enum": ["scratch", "dir", "worktree"],
             "description": (
-                "'scratch' (fresh tmp dir, default), 'dir' (shared "
-                "directory, needs absolute workspace_path), 'worktree' "
-                "(git worktree)."
+                "Workspace flavor: 'scratch' (fresh tmp dir, "
+                "default), 'dir' (shared directory, requires "
+                "absolute workspace_path), 'worktree' (git worktree)."
             ),
         },
         "workspace_path": _prop("string", (
-                "Absolute path for 'dir' or 'worktree'; relative paths "
-                "are rejected at dispatch."
-        )),
-        "allow_shared": _prop("boolean", (
-                "Keep a 'dir' workspace on a git repo as a shared checkout "
-                "instead of converting it to a git worktree (the default). "
-                "Only when the task must run in that checkout itself."
+                "Absolute path for 'dir' or 'worktree' workspace. "
+                "Relative paths are rejected at dispatch."
         )),
         "project": _prop("string", (
-                "Optional project id or slug. The task then becomes a git "
-                "worktree under the project's primary repo on a "
-                "deterministic branch (project slug + task id)."
+                "Optional project id or slug to link the task to. When "
+                "set, the task becomes a git worktree under the project's "
+                "primary repo with a deterministic branch (project slug + "
+                "task id), instead of a random branch."
         )),
         "triage": _prop("boolean", (
-                "If true the task lands in 'triage' instead of 'todo', "
-                "for a specifier profile to flesh out the body first."
+                "If true, task lands in 'triage' instead of 'todo' "
+                "— a specifier profile is expected to flesh out "
+                "the body before work starts."
         )),
         "idempotency_key": _prop("string", (
-                "If a non-archived task with this key exists, return its "
-                "id instead of creating a duplicate (retry-safe automation)."
+                "If a non-archived task with this key already "
+                "exists, return that task's id instead of creating "
+                "a duplicate. Useful for retry-safe automation."
         )),
         "max_runtime_seconds": _prop("integer", (
-                "Runtime cap: past it the dispatcher SIGTERMs the worker "
-                "and re-queues the task with outcome='timed_out'."
+                "Per-task runtime cap. When exceeded, the "
+                "dispatcher SIGTERMs the worker and re-queues the "
+                "task with outcome='timed_out'."
         )),
         "initial_status": {
             "type": "string",
             "enum": ["running", "blocked"],
             "description": (
-                "Initial card status. 'blocked' for tasks needing "
-                "immediate human ops (R3 gate); default 'running' keeps "
-                "the usual dispatch path."
+                "Initial card status. Use 'blocked' for tasks that "
+                "require immediate human ops (R3 gate) to skip the "
+                "brief running-to-blocked transition. 'running' "
+                "preserves the usual dispatch path."
             ),
+            "default": "running",
         },
         "skills": {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "Skill names to force-load into the worker (the kanban "
-                "lifecycle is injected already), e.g. ['translation'] or "
-                "['github-code-review']. Must be installed on the "
-                "assignee's profile; an uninstalled name is refused at create."
+                "Skill names to force-load into the dispatched "
+                "worker. The kanban lifecycle is already injected "
+                "automatically; use this to pin a task to a specialist "
+                "context — e.g. ['translation'] for a translation "
+                "task, ['github-code-review'] for a reviewer task. "
+                "The names must match skills installed on the "
+                "assignee's profile."
             ),
         },
-        "goal_mode": _prop("boolean", (
-                "Run the worker in a goal loop: after each turn an "
-                "auxiliary judge checks the response against the card's "
-                "title/body and the worker keeps going in the same session "
-                "until the judge agrees it is done or the turn budget runs "
-                "out (which blocks the task for review). For open-ended "
-                "cards one shot rarely finishes. Default false."
-        )),
-        "completion_contract": _prop("string", (
-            "Declare at creation: local-only, test:<command> (the command must exit 0 in the task workspace "
-            "before complete/review; a dir/worktree workspace defaults to the repo's own test command when one "
-            "resolves), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
+        "goal_mode": {**_prop("boolean", (
+                "Run the dispatched worker in a goal loop. When true, "
+                "after each turn an auxiliary judge checks the worker's "
+                "response against this card's title/body; if the work "
+                "isn't done and budget remains, the worker keeps going "
+                "in the same session until the judge agrees it's "
+                "complete (or the goal-turn budget is exhausted, which "
+                "blocks the task for human review). Use this for "
+                "open-ended cards where one shot rarely finishes the "
+                "work. When false, the worker is a classic single-shot worker."
+        )), "default": False},
+        "completion_contract": {**_prop("string", (
+            "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
-        )),
+        )), "default": "local-only"},
         "goal_max_turns": _prop("integer", (
-                "Turn budget for goal_mode workers before the task is "
-                "blocked for review. Ignored unless goal_mode is true; "
-                "defaults to the goal-engine default (20)."
+                "Turn budget for goal_mode workers. Caps how many "
+                "continuation turns the worker may take before the task "
+                "is blocked for review. Ignored unless goal_mode is "
+                "true. Defaults to the goal-engine default (250)."
         )),
         "model": _prop("string", (
-                "Pin the worker to this model instead of the assignee "
-                "profile's. Use the exact name the provider expects."
+                "Pin the dispatched worker to this model instead of "
+                "the assignee profile's configured model. Use the "
+                "exact model name the target provider expects. Omit "
+                "to use the profile default."
         )),
         "provider": _prop("string", (
-                "Provider of 'model' (e.g. 'openrouter', 'anthropic', "
-                "'nous'). Required whenever the model is not from the "
-                "assignee profile's provider: a bare model name resolves "
-                "against the profile's provider and fails otherwise. "
-                "Requires 'model'."
+                "Provider the 'model' belongs to (e.g. 'openrouter', "
+                "'anthropic', 'nous'). Set this whenever the model "
+                "is not from the assignee profile's configured "
+                "provider — a model name alone is resolved against "
+                "the profile's provider and will fail if it belongs "
+                "to a different one. Requires 'model'."
         )),
-        "complexity": {
-            "type": "string",
-            "enum": ["S", "M", "L", "XL"],
-            "description": (
-                "Size label for model routing: 'S' (small, localized "
-                "change), 'M' (multi-file), 'L' (broad or ambiguous), "
-                "'XL' (research or architecture, not implementation). "
-                "When the board has tier routing enabled and no 'model' "
-                "is pinned, the dispatcher picks the worker model for "
-                "this tier and skips rate-limited providers. Set it on "
-                "every child card you create; omit only when unsure."),
-        },
     },
     ["title", "assignee"],
 )

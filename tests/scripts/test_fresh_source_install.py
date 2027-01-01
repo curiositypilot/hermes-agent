@@ -18,7 +18,6 @@ import tomllib
 import pytest
 
 from pm.store import current_target
-from pm.testenv import DEFAULT_TEST_EXTRAS
 from tests.pm._fixtures import _wheel, served as served  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,9 +48,10 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
            "UV_PYTHON_DOWNLOADS": "never", "UV_CACHE_DIR": str(tmp_path / "cache")}
     canary = tmp_path / "ambient-bin"
     canary.mkdir()
-    npm_called = tmp_path / "npm-called"
-    (canary / "npm").write_text(f'#!/bin/sh\nprintf called > "{npm_called}"\nexit 99\n', encoding="utf-8")
-    (canary / "npm").chmod(0o755)
+    manager_called = tmp_path / "package-manager-called"
+    for name in ("npm", "pnpm"):
+        (canary / name).write_text(f'#!/bin/sh\nprintf {name} >> "{manager_called}"\nexit 99\n', encoding="utf-8")
+        (canary / name).chmod(0o755)
     env["PATH"] = str(canary) + os.pathsep + env["PATH"]
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"):
         if key in os.environ:
@@ -66,9 +66,9 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     run([uv, "python", "install", "--no-bin", "--no-registry", minor])
     source = tmp_path / "fixture source"
     source.mkdir()
-    for name in ("pm", "hermes_cli", "hermes_platform"):
+    for name in ("pm", "hermes_cli", "hermes_platform", "hermes_agent", "utils"):
         shutil.copytree(ROOT / name, source / name, ignore=shutil.ignore_patterns("__pycache__"))
-    for name in ("utils.py", "hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py",
+    for name in ("hermes_constants.py", "home_retirement.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py",
                  "setup-hermes.sh"):
         shutil.copy2(ROOT / name, source / name)
     # The CLI's user-facing text resolves through the i18n kernel (agent.i18n + the English catalog),
@@ -77,7 +77,7 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     # a dependency on the agent runtime.
     (source / "agent").mkdir()
     for name in ("__init__.py", "jiter_preload.py", "i18n.py", "i18n_layers.py", "i18n_languages.py",
-                 "safe_worker_policy.py", "deadline.py"):
+                 "i18n_styles.py", "safe_worker_policy.py", "deadline.py", "header_merge.py"):
         shutil.copy2(ROOT / "agent" / name, source / "agent" / name)
     (source / "locales").mkdir()
     shutil.copy2(ROOT / "locales/en.yaml", source / "locales/en.yaml")
@@ -86,12 +86,10 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     _wheel(wheels, "installer_probe", "1.0")
     recipe = tomllib.loads((source / "pm/pyproject.toml").read_text())
     yaml_dep = next(d for d in recipe["project"]["dependencies"] if d.startswith("ruamel.yaml"))
-    # setup-hermes.sh also builds the test environment, which requests every default extra by name.
-    extras = "".join(f"{extra}=[]\n" for extra in DEFAULT_TEST_EXTRAS)
     (source / "pyproject.toml").write_text(
         '[project]\nname="installer-fixture"\nversion="1"\nrequires-python=">=3.14"\n'
         f'dependencies=["installer-probe==1.0",{json.dumps(yaml_dep)}]\n'
-        f'[project.optional-dependencies]\n{extras}[dependency-groups]\ndev=[]\ntest=[]\n'
+        '[project.optional-dependencies]\nall=[]\n[dependency-groups]\ndev=[]\ntest=[]\n'
         '[tool.uv]\npackage=false\n'
         '[tool.uv.sources]\ninstaller-probe={path="wheels/installer_probe-1.0-py3-none-any.whl"}\n',
         encoding="utf-8")
@@ -134,7 +132,7 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     command = ["bash", str(ROOT / "scripts/install.sh"), "--dir", str(install),
                "--branch", "fixture", "--commit", commit, "--non-interactive", "--json"]
     result = run(command, expected=1 if fault else 0)
-    assert not npm_called.exists()
+    assert not manager_called.exists()
     if fault:
         assert not (install / ".hermes-bootstrap-complete").exists()
         assert not (home / ".local/bin/hermes").exists()

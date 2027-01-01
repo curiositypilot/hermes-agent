@@ -26,11 +26,6 @@ export interface KanbanTask {
   current_run_started_at?: null | number
   worker_pid?: null | number
   last_heartbeat_at?: null | number
-  /** Dated schedule (epoch seconds): the dispatcher wakes a `scheduled` card
-   *  then. Null = undated (the backend still rechecks it; no date to show). */
-  scheduled_until?: null | number
-  /** What the wake does: `start` → ready/todo, `ask` → blocked for a human. */
-  scheduled_then?: 'ask' | 'start' | null
   /** Typed block reason set by the backend on kanban_block (one of
    *  VALID_BLOCK_KINDS — `dependency`, `needs_input`, `capability`,
    *  `transient`; null for legacy/un-typed blocks). Kept across unblock, so
@@ -52,18 +47,13 @@ export interface KanbanBoard {
   assignees: string[]
   latest_event_id: number
   now: number
-  /** Every done card on the board, also when the done column was capped. */
-  done_total?: number
-  /** The cap applied to the done column; null/absent when it holds them all. */
-  done_limit?: null | number
+  /** Set when the gateway answered with drawn fields only (`body` is then a preview). */
+  cards?: 'compact'
 }
 
-/** `GET /stats`: per-status and per-assignee counts (archived excluded). */
+/** `GET /stats`: the counts the status bar reads (archived cards excluded). */
 export interface KanbanStats {
   by_status: Record<string, number>
-  by_assignee: Record<string, Record<string, number>>
-  oldest_ready_age_seconds: null | number
-  now: number
 }
 
 /** A structured recovery action attached to a diagnostic. */
@@ -179,6 +169,10 @@ export interface BoardMeta {
   /** First-class Project the board is scoped to (id) + resolved name. */
   project_id?: null | string
   project_name?: null | string
+  /** Agent (profile) whose projects hold project_id; absent on boards made before it was recorded. */
+  project_profile?: null | string
+  /** The recorded owner agent no longer has the project (renamed away, deleted, archived). */
+  project_owner_missing?: boolean
 }
 
 /** POST /boards/{slug}/export — the archive the backend wrote. */
@@ -200,14 +194,12 @@ export interface BoardImportResult {
   warnings: string[]
 }
 
-/** GET /projects — first-class Hermes projects available to scope a board. */
-export interface KanbanProject {
+/** A project in some agent's store (`GET /projects?all_agents=1`): boards are shared by every agent. */
+export interface KanbanAgentProject {
   id: string
-  slug: string
   name: string
-  primary_path?: null | string
-  icon?: null | string
-  color?: null | string
+  /** Owning agent (canonical profile name). */
+  profile: string
 }
 
 /** POST /tasks/:id/estimate — rough auxiliary-model estimate (never dollars). */

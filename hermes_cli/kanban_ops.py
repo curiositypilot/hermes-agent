@@ -15,8 +15,8 @@ from pathlib import Path
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_dispatch_holds as kbd_holds
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli.kanban_constants import task_path_segment
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
 
 
@@ -41,19 +41,6 @@ def _poll_loop(interval: float, tick) -> int:
         return 0
 
 
-def _print_held(res) -> None:
-    """One line per card the tick held or guarded, each card once."""
-    held = {"quota_hold": res.quota_held, "upkeep_hold": res.upkeep_held}
-    for reason, rows in held.items():
-        for tid, why, retry in rows:
-            when = f", retry ~{_fmt_ts(retry)}" if retry else ""
-            print(f"Held ({reason}): {tid} — {why}{when}")
-    for tid, reason in res.respawn_guarded:
-        if any(tid == row[0] for row in held.get(reason, ())):
-            continue
-        print(f"Guarded ({reason}): {tid}")
-
-
 def _cmd_tail(args: argparse.Namespace) -> int:
     last_id = 0
     print(f"Tailing events for {args.task_id}. Ctrl-C to stop.")
@@ -72,44 +59,20 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
-    # Honour kanban.default_assignee, kanban.max_in_progress,
-    # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
-    # semantics as the gateway dispatch path.
-    try:
-        from hermes_cli.config import load_config
-        _cfg = load_config()
-        _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-        max_in_progress_per_profile = kbd._positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile"), None
-        )
-        # Memory-derived default when unset — same fallback the gateway applies.
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
-        # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
-        cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
-    except Exception:
-        default_assignee = max_in_progress_per_profile = max_in_progress = None
-        max_spawn = getattr(args, "max", None)
+    # Same kanban.* caps as the gateway ticker; CLI --max beats kanban.max_spawn.
+    caps = kbd.resolve_dispatch_caps(getattr(args, "max", None))
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
             dry_run=args.dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
             failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
+            **caps,
         )
     if getattr(args, "json", False):
         _print_json({
             **{k: getattr(res, k)
                for k in ("reclaimed", "crashed", "timed_out", "stale", "auto_blocked", "promoted",
-                         "reaped_terminal_workers", "reaped_run_scopes")},
+                         "reaped_terminal_workers")},
             "spawned": [
                 {"task_id": tid, "assignee": who, "workspace": ws} for (tid, who, ws) in res.spawned
             ],
@@ -125,16 +88,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 for (tid, reason) in res.respawn_guarded
             ],
             "rate_limited": res.rate_limited,
-            "quota_held": [
-                {"task_id": tid, "reason": why, "retry_at": retry}
-                for (tid, why, retry) in res.quota_held
-            ],
-            "upkeep_held": [
-                {"task_id": tid, "reason": why, "retry_at": retry}
-                for (tid, why, retry) in res.upkeep_held
-            ],
-            "routed": [{"task_id": tid, "route": label} for (tid, label) in res.routed],
-            "woke_scheduled": [{"task_id": tid, "status": st} for (tid, st) in res.woke_scheduled],
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
         }, ascii=True)
@@ -142,8 +95,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Reclaimed:    {res.reclaimed}")
     if res.reaped_terminal_workers:
         print(f"Reaped workers of finished tasks: {', '.join(res.reaped_terminal_workers)}")
-    if res.reaped_run_scopes:
-        print(f"Stopped scopes of ended runs: {', '.join(res.reaped_run_scopes)}")
     for label, items in (
         ("Crashed:     ", res.crashed),
         ("Timed out:   ", res.timed_out),
@@ -153,19 +104,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"{label} {len(items)}")
         if items:
             print(f"  {', '.join(items)}")
-    tag = " (dry)" if args.dry_run else ""
-    if res.woke_scheduled:
-        verb = "Would wake" if args.dry_run else "Woke"
-        print(f"{verb} scheduled: " + ", ".join(f"{tid} -> {st}" for tid, st in res.woke_scheduled))
     print(f"Promoted:     {res.promoted}")
     print(f"Spawned:      {len(res.spawned)}")
+    tag = " (dry)" if args.dry_run else ""
     for tid, who, ws in res.spawned:
         print(f"  - {tid}  ->  {who}  @ {ws or '-'}{tag}")
-    for tid, label in res.routed:
-        print(f"  routed {tid}: {label}")
     if res.auto_assigned_default:
         print(
-            f"Auto-assigned to kanban.default_assignee={default_assignee!r}: "
+            f"Auto-assigned to kanban.default_assignee={caps['default_assignee']!r}: "
             f"{', '.join(res.auto_assigned_default)}"
         )
     if res.skipped_unassigned:
@@ -177,7 +123,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
         )
-    _print_held(res)
+    for tid, reason in res.respawn_guarded:
+        print(f"Guarded ({reason}): {tid}")
     if res.rate_limited:
         print(f"Rate-limited (released to ready, no failure counted): {', '.join(res.rate_limited)}")
     if res.skipped_locked:
@@ -234,18 +181,17 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     health_state = {"bad_ticks": 0, "last_warn_at": 0}
 
-    def _ready_queue_nonempty(skip: frozenset[str] = frozenset()) -> bool:
+    def _ready_queue_nonempty() -> bool:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
-        Control-plane lanes pulled via ``claim_task`` and cards held on purpose
-        with a retry ahead (``skip``) are correctly idle, not stuck."""
+        Control-plane lanes pulled via ``claim_task`` are correctly idle, not stuck."""
         try:
             with kbc.connect_closing() as conn:
-                return kbd.has_spawnable_ready(conn, skip)
+                return kbd.has_spawnable_ready(conn)
         except Exception:
             return False
 
     def _on_tick(res):
-        ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty(kbd_holds.quota_held_ids([res]))
+        ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
         if ready_pending and not res.spawned:
             health_state["bad_ticks"] += 1
         else:
@@ -254,7 +200,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         if health_state["bad_ticks"] >= HEALTH_WINDOW:
             now = int(time.time())
             if now - health_state["last_warn_at"] >= 300:
-                held = kbd_holds.describe_suppression([res])
+                held = kbd.describe_suppression([res])
                 held = f" Last tick held back: {held}." if held else ""
                 print(
                     f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for "
@@ -335,6 +281,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 def _cmd_gc(args: argparse.Namespace) -> int:
     """Remove archived tasks' scratch workspaces, old events, and old worker logs."""
+    import shutil
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
     if event_days < 0 or log_days < 0:
@@ -360,10 +307,20 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 continue
             if row["workspace_kind"] != "scratch":
                 continue
-            path = Path(row["workspace_path"] or (scratch_root / row["id"]))
-            # Same removal as completion cleanup (#28818). Most rows were already cleaned at
-            # completion; those and links are not counted.
-            if kbw.remove_managed_scratch(conn, row["id"], path):
+            try:
+                path = Path(row["workspace_path"] or (scratch_root / task_path_segment(row["id"])))
+            except ValueError:
+                continue  # no recorded path, and the id does not name a directory on this board
+            # Same containment predicate as completion cleanup (#28818): strictly below a
+            # managed root, never the root itself (which holds every task's scratch dir).
+            # Cheap existence/symlink check first: most rows were already cleaned at
+            # completion, and rmtree refuses a symlink (so it must not be counted).
+            if not path.is_dir() or path.is_symlink() or not kbw._is_managed_scratch_path(path):
+                continue
+            if kbw._defer_shared_workspace_cleanup(conn, row["id"], path):
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            if not path.exists():
                 removed_ws += 1
 
     removed_events = 0

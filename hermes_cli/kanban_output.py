@@ -17,9 +17,9 @@ _TASK_DICT_FIELDS = (
     "id", "title", "body", "assignee", "status", "priority", "tenant",
     "workspace_kind", "workspace_path", "branch_name", "project_id",
     "created_by", "created_at", "started_at", "completed_at", "result",
-    "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override", "complexity",
+    "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
-    "scheduled_until", "scheduled_then", "data_class",
+    "scheduled_until",
 )
 _SHOW_RUN_FIELDS = (
     "id", "profile", "step_key", "status", "outcome", "summary", "error",
@@ -70,14 +70,11 @@ def _bulk_apply(ids: Iterable[str], op: Callable[[str], Any],
     return 1 if failed else 0
 
 
-def _fmt_task_line(t: kb.Task, schedule: str = "") -> str:
-    """One ``list`` row; ``schedule`` is the wake label of a scheduled card."""
+def _fmt_task_line(t: kb.Task) -> str:
     icon = _STATUS_ICONS.get(t.status, "?")
     assignee = t.assignee or "(unassigned)"
     tenant = f" [{t.tenant}]" if t.tenant else ""
-    size = f" ({t.complexity})" if getattr(t, "complexity", None) else ""
-    when = f"  {schedule}" if schedule else ""
-    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}{size}  {t.title}{when}"
+    return f"{icon} {t.id}  {t.status:8s}  {assignee:20s}{tenant}  {t.title}"
 
 
 def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -86,7 +83,5 @@ def _obj_dict(obj: Any, fields: tuple[str, ...]) -> dict[str, Any]:
 
 def _task_to_dict(t: kb.Task) -> dict[str, Any]:
     d = _obj_dict(t, _TASK_DICT_FIELDS)
-    from agent.provider_policy import resolve_data_class
-    d["data_class_resolved"] = resolve_data_class(t)
     d["skills"] = list(t.skills) if t.skills else []
     return d
