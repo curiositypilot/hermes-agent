@@ -207,9 +207,11 @@ class CLIChatTurnMixin:
         per-turn, fail-closed contract as the Desktop/TUI and messaging gateways: a torn config.yaml
         keeps the last known-good chain instead of reading as "chain removed"."""
         from cli import logger
+        from hermes_cli.fallback_config import apply_fallback_chain_to_agent, fallback_disabled, get_fallback_chain
+        if fallback_disabled():  # --no-fallback: keep the empty chain cli_init gave this run
+            return
         try:
             from hermes_cli.config_effective import load_user_config_effective
-            from hermes_cli.fallback_config import apply_fallback_chain_to_agent, get_fallback_chain
             self._fallback_model = get_fallback_chain(load_user_config_effective(fail_closed=True))
         except Exception as e:
             logger.debug("fallback chain sync skipped (keeping current chain): %s", e)

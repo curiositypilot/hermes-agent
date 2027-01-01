@@ -28,7 +28,7 @@ from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_interrupt_exit import end_turn_on_interrupt, interruptible_backoff_sleep, is_interrupt_requested
 from agent.turn_recovery import (
-    _pool_error_context, compute_error_backoff, free_tier_cooldown_ends_turn,
+    _pool_error_context, _pool_may_recover_from_rate_limit, compute_error_backoff, free_tier_cooldown_ends_turn,
     log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, record_answer_text,
     recover_after_classification, recover_before_classification, route_classified_error, settle_delivered_partial,
@@ -325,6 +325,27 @@ def _rebuild_primary_once(agent: Any, api_error: Any, _retry: Any, retry_count: 
     return True
 
 
+_PINNED_SHORT_WAIT_S = 60.0
+
+
+def _pinned_kanban_rate_limit_fast_fail(agent: Any, api_error: Any, error_context: Any, retry_count: int) -> bool:
+    """A rate-limited pinned Kanban worker has nowhere to go: its fallback chain is empty by design
+    (``agent_init_fallback.allowed_fallback_entries``) and, unless its credential pool can rotate, every
+    retry hits the same quota. True when the turn should end now so the dispatcher requeues the card. One
+    in-process retry is kept for a short burst limit (first attempt, provider wait unknown or <= 60 s)."""
+    if not getattr(agent, "_kanban_pinned_route", False) or agent._has_pending_fallback():
+        return False
+    if _pool_may_recover_from_rate_limit(getattr(agent, "_credential_pool", None), model=getattr(agent, "model", None)):
+        return False
+    if retry_count >= 2:
+        return True
+    from agent.fallback_cooldown import _provider_reset_delay
+    from agent.retry_utils import provider_retry_after_seconds
+    reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+    wait = max(provider_retry_after_seconds(api_error) or 0.0, (_provider_reset_delay(reset_at) or 0.0) if reset_at else 0.0)
+    return wait > _PINNED_SHORT_WAIT_S
+
+
 @dataclass
 class UnrecoveredErrorVerdict:
     """``action``: ``"continue"`` (retry), ``"break"`` (fallback armed / redirect pending) or
@@ -394,8 +415,8 @@ def settle_unrecovered_error(
     ) and not is_context_length_error
 
     if is_client_error:
-        # A Codex ChatGPT-account entitlement 400 names the model: with nothing to rotate the
-        # slug is dead for this account, so record it before the fallback walk runs (#106475).
+        # An entitlement 400 names the model: the slug is dead for this account and session, so
+        # record it before the fallback walk runs (#106475).
         from agent.fallback_cooldown import _mark_entitlement_rejected_model
         _mark_entitlement_rejected_model(agent, api_error)
         # Provider self-heal BEFORE fallback: some providers surface a stale credential as a
@@ -454,6 +475,12 @@ def settle_unrecovered_error(
     if is_rate_limited and retry_count < max_retries and free_tier_cooldown_ends_turn(agent, api_error, _base):
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
+        retry_count = max_retries
+    if is_rate_limited and retry_count < max_retries and _pinned_kanban_rate_limit_fast_fail(
+            agent, api_error, error_context, retry_count):
+        # Retrying in-process only holds the worker slot through the provider's reset window.
+        agent._buffer_diagnostic_status(
+            "⏸️ Rate limited on a pinned Kanban route (no fallback) — ending the run so the card requeues")
         retry_count = max_retries
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for transient

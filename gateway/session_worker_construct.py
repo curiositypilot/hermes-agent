@@ -185,7 +185,8 @@ def _dict_list(value):
 def route_runtime(policy, frozen, model, key, *, fallback=True, backups=None):
     """``(runtime, fallback_entry)`` for a launch-policy route: the session's FROZEN config and launch
     credential, walking its own fallback chain (else that of *backups*, ``resolve_runtime_with_fallback``) on an
-    AuthError unless ``fallback=False`` (a session control asking which route the session itself runs). The one resolver an in-process turn
+    AuthError unless ``fallback=False`` (a session control asking which route the session itself runs) or the
+    session is ``no_fallback`` (also outside its turn's policy scope). The one resolver an in-process turn
     (``_resolve_policy_agent_runtime``) and a managed worker (``worker_route``) share."""
     from hermes_cli.runtime_provider import (
         frozen_runtime_config, resolve_named_at_url, resolve_runtime_provider, resolve_runtime_with_fallback,
@@ -193,6 +194,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True, backups=None):
     from hermes_cli.runtime_provider_custom import _model_cfg_key_env_for, _resolve_named_custom_runtime, mark_launch_key
     from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
     from gateway.session_policy import ALIAS_KEY, KEYLESS, SESSION_PINS, TYPED_ENDPOINT, typed_base_url
+    fallback = fallback and not policy.no_fallback
     block = frozen.get('model') or {}
     if key is None and (frozen.get(SESSION_PINS) or {}).get(ALIAS_KEY):
         from hermes_cli.model_switch import DirectAlias, direct_alias_api_key

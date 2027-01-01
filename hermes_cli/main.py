@@ -2605,9 +2605,9 @@ def _apply_safe_mode(args) -> None:
 
 
 def _apply_user_config_bypass(args) -> None:
-    """Apply the explicit config bypass before any startup config reads."""
-    if getattr(args, "ignore_user_config", False):
-        os.environ["HERMES_IGNORE_USER_CONFIG"] = "1"
+    """Apply the explicit config bypass and ``--no-fallback`` before any startup config reads."""
+    flags = (("ignore_user_config", "HERMES_IGNORE_USER_CONFIG"), ("no_fallback", "HERMES_NO_FALLBACK"))
+    os.environ.update({env: "1" for flag, env in flags if getattr(args, flag, False)})
 
 
 def _guard_noninteractive_user_config(args) -> None:

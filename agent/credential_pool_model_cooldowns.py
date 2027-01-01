@@ -100,12 +100,9 @@ def _reset_outlasts_live_wait(error_context: Optional[dict[str, Any]]) -> bool:
     return reset_at is not None and reset_at - time.time() > LIVE_RETRY_WAIT_CAP_S
 
 
-# A Codex ChatGPT-account model entitlement 400 is a plan property, not a window: bench the
-# (credential, model) pair until an explicit ``hermes auth reset`` clears model_cooldowns (#71970).
-MODEL_ENTITLEMENT_BENCH_SECONDS = 365 * 24 * 60 * 60
 # The longest rate window a provider resets on is a week (Claude ``seven_day``): a 429 model cooldown never
 # outlasts it plus a day of slack, so a bogus ``reset_at`` months out cannot bench a login for months. A
-# usage allowance can be monthly; anything further out than that is an entitlement bench (#156377).
+# usage allowance can be monthly; anything further out is an entitlement bench an older version wrote (#156377).
 MODEL_WINDOW_COOLDOWN_CAP_SECONDS = 8 * 24 * 60 * 60
 MODEL_USAGE_WINDOW_CAP_SECONDS = 32 * 24 * 60 * 60
 # A usage-window plan limit: this model is refused until the allowance resets; every other model
@@ -117,8 +114,8 @@ FAILURE_REASON_USAGE_WINDOW = "usage_window"
 
 def pool_failure_reason(reason: Any, error_context: Optional[dict[str, Any]], billing_unverified: bool) -> str:
     """The pool's failure reason for a rotation (*reason* is a ``FailoverReason``). A usage-window 402
-    benches only the refused model, and so does a model that needs paid credits: buying them brings it back, so it
-    must not get the year-long entitlement bench. An ambiguous billing body is sized as transient, not 1 hour."""
+    benches only the refused model, and so does a model that needs paid credits: buying them brings it
+    back. An ambiguous billing body is sized as transient, not 1 hour."""
     from agent.error_classifier import FailoverReason
     if (error_context or {}).get("model_credits") or (
             reason == FailoverReason.billing and (error_context or {}).get("usage_window")):
@@ -131,6 +128,7 @@ def pool_failure_reason(reason: Any, error_context: Optional[dict[str, Any]], bi
 
 def is_entitlement_bench(entry: PooledCredential, model: str, until: float, now: float) -> bool:
     """Whether *entry*'s cooldown for *model* says the plan lacks the model, not that a window is cooling.
+    Nothing writes one any more; rows from older versions stay until their reset or ``hermes auth reset``.
 
     The kind recorded beside the cooldown answers (``model_cooldown_kinds``): the time left shrinks, so a
     year-long bench would read as a window in its last month. A kindless row (written before kinds were
@@ -281,14 +279,14 @@ class CredentialPoolModelCooldownMixin:
         self, status_code: Optional[int], model: Optional[str], failure_reason: Optional[str],
         error_context: Optional[dict[str, Any]] = None,
     ) -> bool:
-        """Anthropic per-model 429s, and a Codex ChatGPT-account model entitlement 400: the
-        account cannot use *model*, but the credential stays valid for every other model (#71970).
+        """Anthropic per-model 429s and one model's spent allowance: the credential stays valid for
+        every other model.
         A spent account-wide plan window is not: it refuses every model (#149112)."""
         from agent.credential_pool import FAILURE_REASON_BILLING, FAILURE_REASON_BILLING_UNVERIFIED
 
         if not model or account_window_spent(error_context):
             return False
-        if failure_reason in ("model_entitlement", FAILURE_REASON_USAGE_WINDOW):
+        if failure_reason == FAILURE_REASON_USAGE_WINDOW:
             return True
         return (
             self.provider == "anthropic" and status_code == 429
@@ -303,8 +301,7 @@ class CredentialPoolModelCooldownMixin:
 
         Same TTL policy as a credential-wide 429 (provider ``reset_at`` wins, capped at
         the longest real window; a throttle naming no reset backs off briefly per repeat on the
-        key; a sole credential keeps its short bench), except a ``model_entitlement``
-        rejection, which stays benched until the explicit reset path clears it.
+        key; a sole credential keeps its short bench).
         Siblings matter because a ``model_config`` twin seeded from the same key
         would otherwise be re-selected for the very model that just failed.
         Caller holds the lock.
@@ -312,17 +309,14 @@ class CredentialPoolModelCooldownMixin:
         from agent.credential_pool import _exhausted_ttl, _normalize_error_context
 
         now = time.time()
-        strike, reset_at = None, None
-        if failure_reason == "model_entitlement":
-            kind, until = COOLDOWN_KIND_ENTITLEMENT, now + MODEL_ENTITLEMENT_BENCH_SECONDS
-        else:  # the credential-wide bench's kind and reset, then the model caps
-            kind, reset_at, extra = bench_fields(entry.extra, 429, _normalize_error_context(error_context), failure_reason)
-            kind = kind or COOLDOWN_KIND_WINDOW
-            strike = extra.get("transient_strikes") if kind == COOLDOWN_KIND_TRANSIENT else None
-            cap = MODEL_USAGE_WINDOW_CAP_SECONDS if failure_reason == FAILURE_REASON_USAGE_WINDOW else (
-                MODEL_WINDOW_COOLDOWN_CAP_SECONDS)
-            until = min(now + cap, reset_at or (now + _exhausted_ttl(
-                429, sole_credential=self._is_sole_credential(), cooldown_kind=kind, transient_strikes=strike)))
+        # the credential-wide bench's kind and reset, then the model caps
+        kind, reset_at, extra = bench_fields(entry.extra, 429, _normalize_error_context(error_context), failure_reason)
+        kind = kind or COOLDOWN_KIND_WINDOW
+        strike = extra.get("transient_strikes") if kind == COOLDOWN_KIND_TRANSIENT else None
+        cap = MODEL_USAGE_WINDOW_CAP_SECONDS if failure_reason == FAILURE_REASON_USAGE_WINDOW else (
+            MODEL_WINDOW_COOLDOWN_CAP_SECONDS)
+        until = min(now + cap, reset_at or (now + _exhausted_ttl(
+            429, sole_credential=self._is_sole_credential(), cooldown_kind=kind, transient_strikes=strike)))
         # The provider's own deadline (a reset header or Retry-After) is a recorded reset even when the
         # verdict reads transient; a TTL the pool computed is local backoff.
         provider_dated = reset_at is not None

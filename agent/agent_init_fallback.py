@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, NoReturn, Optional
@@ -21,14 +22,58 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
+def _kanban_pinned_route() -> bool:
+    """True for the dispatcher-owned worker of a card whose route is pinned (``HERMES_KANBAN_PINNED=1``,
+    set from ``kanban_json`` by the managed worker's ``gateway/session_kanban.bind_worker_context``)."""
+    from agent.delegation_context import owned_kanban_task
+    return bool(owned_kanban_task()) and os.environ.get("HERMES_KANBAN_PINNED") == "1"
+
+
+def allowed_fallback_entries(agent, fallback_model) -> list[dict[str, Any]]:
+    """The entries this agent may fall back to: the one filter for the init-time walk (primary has no
+    credential) and the per-turn chain, so neither reaches an entry the other refuses.
+
+    A pinned Kanban route is an explicit model choice: walking the global chain would silently answer on
+    another vendor (a critic pinned away from the author's vendor). ``owned_kanban_task()`` is "" inside
+    in-process delegate children, so their own chains are untouched; same-provider pool rotation is not
+    the chain and still applies. ``--no-fallback`` empties it the same way; otherwise the data-class
+    rules and the ``chat_only`` filter decide per entry.
+    """
+    from agent.provider_policy import (
+        ProviderDenied, assert_fallback_allowed, assert_provider_allowed, current_data_class)
+    from hermes_cli.fallback_config import drop_chat_only_entries, fallback_disabled
+    entries = _fallback_entries(fallback_model)
+    if entries and (_kanban_pinned_route() or fallback_disabled()):
+        logger.info("fallback disabled (%s): %d entries dropped",
+                    "pinned Kanban route" if _kanban_pinned_route() else "--no-fallback", len(entries))
+        return []
+    data_class, allowed = current_data_class(), []
+    for entry in drop_chat_only_entries(entries, platform=getattr(agent, "platform", None)):
+        try:  # the asserting form: each refusal is recorded on the card
+            assert_provider_allowed(entry["provider"], data_class, phase="fallback")
+            assert_fallback_allowed(entry["provider"], data_class)
+        except ProviderDenied:
+            continue
+        allowed.append(entry)
+    return allowed
+
+
 def _init_fallback_chain(agent, fallback_model):
     # Stable pool-entry identity: OAuth refreshes can replace the token before a failed
     # request is recovered, so the key value alone can't attribute the failure.
     from agent.agent_runtime_helpers import sync_credential_pool_entry_id
+    from agent.provider_policy import assert_provider_allowed, current_data_class
+    from hermes_cli.fallback_config import fallback_disabled
     sync_credential_pool_entry_id(agent)
+    agent._data_class = current_data_class()
+    assert_provider_allowed(agent.provider, agent._data_class, phase="main")
+    # Two flags: both keep the chain empty for the agent's life (``apply_fallback_chain_to_agent``), but the
+    # 429 fast-fail that requeues a card (``turn_api_error``) keys on the Kanban pin only.
+    agent._kanban_pinned_route = _kanban_pinned_route()
+    agent._fallback_disabled = agent._kanban_pinned_route or fallback_disabled()
 
     # Ordered backups tried when the primary is exhausted (legacy single-dict or list).
-    agent._fallback_chain = _fallback_entries(fallback_model)
+    agent._fallback_chain = allowed_fallback_entries(agent, fallback_model)
     agent._fallback_index = 0
     agent._fallback_activated = getattr(agent, "_fallback_activated", False)
     # Legacy attribute kept for backward compat (tests, external callers)
@@ -54,15 +99,16 @@ class InitFallbackPick:
     index: int = -1  # the picked rung's position in the walked entries
 
 
-def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[Any, Any]] = None) -> InitFallbackPick:
-    """Put ``agent`` on the first fallback rung whose credentials resolve (the primary had none, or could
-    not build its client). ``primary`` is the ``(provider, model)`` the user chose, for the notice; default
-    the agent's current route."""
+def walk_init_fallback_chain(agent, entries: list[dict[str, Any]], *,
+                             primary: Optional[tuple[Any, Any]] = None) -> InitFallbackPick:
+    """Put ``agent`` on the first rung of ``entries`` (the caller's ``allowed_fallback_entries``) whose
+    credentials resolve (the primary had none, or could not build its client). ``primary`` is the
+    ``(provider, model)`` the user chose, for the notice; default the agent's current route."""
     from agent.auxiliary_client import resolve_provider_client
     from hermes_cli.fallback_config import pre_agent_fallback_notice
     primary_provider, primary_model = primary or (agent.provider, agent.model)
     refused = []
-    for index, fb in enumerate(_fallback_entries(fallback_model)):
+    for index, fb in enumerate(entries):
         fb_provider = str(fb["provider"])
         try:
             from hermes_cli.fallback_config import resolve_entry_api_key

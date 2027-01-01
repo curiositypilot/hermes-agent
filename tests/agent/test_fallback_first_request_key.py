@@ -20,6 +20,7 @@ def _agent(fallback_entry):
     from agent.client_lifecycle import ClientLifecycleMixin
 
     agent = MagicMock()
+    agent._data_class = None  # a MagicMock one names an unknown class, which refuses every fallback
     agent.provider, agent.model, agent.api_key = "custom", "primary-model", "primary-key"
     agent.base_url, agent.api_mode = "http://127.0.0.1:9/v1", "chat_completions"
     agent._fallback_activated, agent._fallback_index, agent._fallback_chain = False, 0, [fallback_entry]

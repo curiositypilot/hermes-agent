@@ -38,15 +38,16 @@ def _advance_clock(monkeypatch, seconds):
 
 
 @pytest.mark.parametrize("days_later", [183, 364])
-def test_entitlement_kind_holds_for_the_whole_bench(pool, monkeypatch, days_later):
-    """The kind is recorded, not inferred from time left, so late in its year the bench
-    still spares model-less callers and still blocks its own model."""
-    pool.mark_exhausted_and_rotate(
-        status_code=400, api_key_hint=FAKE_KEY_A, credential_id="cred-0", failure_reason="model_entitlement",
-        model=CODEX_MODEL,
-    )
-    assert pool.entries()[0].model_cooldown_kinds == {CODEX_MODEL: COOLDOWN_KIND_ENTITLEMENT}
+def test_entitlement_kind_holds_for_the_whole_bench(pool, tmp_path, monkeypatch, days_later):
+    """A bench an older version wrote: the kind is recorded, not inferred from time left, so late in
+    its year it still spares model-less callers and still blocks its own model."""
     from agent.credential_pool import load_pool
+    path = tmp_path / "hermes-root" / "auth.json"
+    store = json.loads(path.read_text())
+    store["credential_pool"]["openai-codex"][0].update(
+        model_cooldowns={CODEX_MODEL: time.time() + 365 * 86400},
+        model_cooldown_kinds={CODEX_MODEL: COOLDOWN_KIND_ENTITLEMENT})
+    path.write_text(json.dumps(store))
     reloaded = load_pool("openai-codex")  # the kind survives a persist round-trip
     _advance_clock(monkeypatch, days_later * 24 * 3600)
     entry = reloaded.entries()[0]

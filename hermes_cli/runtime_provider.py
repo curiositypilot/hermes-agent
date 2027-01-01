@@ -1649,7 +1649,7 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
     """``resolve_runtime_provider`` plus resolution-time fallback: ``(runtime, fallback_entry_or_None)``.
 
     Only an ``AuthError`` from the primary (missing/expired credentials, exhausted quota, cooled-down pool)
-    walks ``get_fallback_chain(config)`` in order and returns the first entry that resolves — the single
+    walks ``resolution_fallback_chain(config)`` in order and returns the first entry that resolves — the single
     resolution-time walker shared by the gateway and oneshot. ``ValueError``/other errors are genuine
     misconfiguration (unknown ``--provider`` ...) and propagate unchanged, so a typo is never silently
     rerouted onto a provider the operator did not ask for. When every entry fails, the *primary* error is
@@ -1659,20 +1659,23 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
     walked instead, each entry resolved in that config (its providers and keys): never the primary.
     """
     from hermes_cli.auth import AuthError, primary_failure_wording
-    from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
+    from hermes_cli.fallback_config import (
+        effective_runtime_provider, fallback_disabled, fallback_entry_runtime_kwargs, resolution_fallback_chain)
+    chain = resolution_fallback_chain(config)
+    if fallback_disabled():
+        backups = None
     try:
         primary = (resolve or resolve_runtime_provider)(requested=requested, target_model=target_model,
                                            explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key)
         # Explicit URLs and OpenRouter can resolve to a URL without a usable key. With no
         # chain, leave the caller's endpoint-specific missing-key diagnostic intact.
-        if not runtime_has_credentials(primary) and (get_fallback_chain(config) or (backups and backups())):
+        if not runtime_has_credentials(primary) and (chain or (backups and backups())):
             provider = str(primary.get("provider") or requested or "auto")
             raise AuthError(f"No usable credentials for provider '{provider}'.", provider=provider, code="missing_credentials")
         return primary, None
     except AuthError as primary_exc:
-        chain = get_fallback_chain(config)
         live = backups() if backups and not chain else None
-        for entry in get_fallback_chain(live) if live else chain:
+        for entry in resolution_fallback_chain(live) if live else chain:
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:

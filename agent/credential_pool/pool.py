@@ -1663,8 +1663,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             status_code = 429  # OpenRouter's in-flight 402: a throttle until its Retry-After, not an empty account
         _label = entry.label or entry.id[:8]
         if self._is_model_scoped_failure(status_code, model, failure_reason, error_context):
-            # A generic Anthropic 429 (per-model rate limit) or a Codex account model
-            # entitlement rejection: bench this model only, the credential stays
+            # A generic Anthropic 429 (per-model rate limit) or one model's spent
+            # allowance: bench this model only, the credential stays
             # available for its siblings. The store first: a reset run elsewhere must
             # not come back with this pool's older cooldowns.
             with self._store_synced():

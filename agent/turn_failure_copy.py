@@ -754,7 +754,10 @@ def nonretryable_copy(
 
         if typed_endpoint_needs_key(agent):
             return f"{TYPED_ENDPOINT_KEY_COPY}\n\nProvider said: {summary}"
-        template = _AUTH_COPY[auth_kind(str(provider or ""), agent)]
+        # A provider with both an API key and a sign-in lists as "api_key"; its own words say
+        # which credential it refused.
+        kind = "oauth" if "oauth authentication" in summary.lower() else auth_kind(str(provider or ""), agent)
+        template = _AUTH_COPY[kind]
     else:
         template = _NONRETRYABLE_COPY.get(classified.reason.value, _NONRETRYABLE_DEFAULT_COPY)
         if classified.reason is FailoverReason.data_policy_denied and is_free_model(model):

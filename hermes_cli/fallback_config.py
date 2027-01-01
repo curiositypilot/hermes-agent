@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
+
+from agent.delegation_context import is_delegated_child_process_context
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +210,64 @@ def _entry_identity(entry: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+_NON_CHAT_PLATFORMS = frozenset({"cron", "subagent"})
+
+# A gateway session created with ``no_fallback`` (``hermes chat --no-fallback`` riding session.create):
+# the shared gateway's env never carries the client's HERMES_NO_FALLBACK, so the turn's policy scope
+# binds this instead (``gateway.session_policy.policy_scope``).
+_SESSION_NO_FALLBACK: ContextVar[bool] = ContextVar("session_no_fallback", default=False)
+
+
+@contextmanager
+def session_no_fallback_scope(enabled: bool):
+    """Bind ``fallback_disabled()`` for this context (one gateway session's turn), reset on exit."""
+    token = _SESSION_NO_FALLBACK.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _SESSION_NO_FALLBACK.reset(token)
+
+
+def fallback_disabled() -> bool:
+    """True when this run is ``--no-fallback``: the process has ``HERMES_NO_FALLBACK=1``, or the
+    gateway session executing in this context was created with ``no_fallback``. The operator
+    pinned a route and wants a failure, not an answer from another model.
+
+    The single reader of the switch. ``get_fallback_chain`` deliberately ignores it: the
+    ``hermes fallback`` edit commands persist through that function and would write an empty chain.
+    """
+    if _SESSION_NO_FALLBACK.get():
+        return True
+    return os.environ.get("HERMES_NO_FALLBACK") == "1"  # health: allow HX002 -- per-run bridge of the --no-fallback CLI flag (like HERMES_IGNORE_USER_CONFIG), not a config setting; relaunched/child processes inherit it
+
+
+def is_background_context(platform: str | None = None) -> bool:
+    """True for unattended work: cron runs, delegated children, Kanban workers (and anything they spawn).
+
+    ``HERMES_KANBAN_TASK`` is inherited by a worker's subprocesses on purpose: a child of a worker is
+    still worker work. A chat surface (cli/desktop/telegram ...) with none of these markers is chat.
+    """
+    return (
+        (platform or "").strip().lower() in _NON_CHAT_PLATFORMS
+        or bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+        or is_delegated_child_process_context()
+    )
+
+
+def drop_chat_only_entries(chain: list[dict[str, Any]] | None, *, platform: str | None = None,
+                           background: bool | None = None) -> list[dict[str, Any]]:
+    """Remove ``chat_only: true`` entries outside interactive chat.
+
+    A ``chat_only`` entry (e.g. a pay-per-use last resort) keeps chat alive when every subscription is
+    exhausted, while unattended work stops and waits for a subscription to come back instead of
+    burning metered credit. ``background`` overrides detection for callers that already know.
+    """
+    entries = list(chain or [])
+    if not (is_background_context(platform) if background is None else background):
+        return entries
+    return [e for e in entries if not (isinstance(e, dict) and e.get("chat_only") is True)]
+
+
 def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Return the effective fallback chain merged across old and new config keys.
 
@@ -225,9 +288,27 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     return chain
 
 
+def resolution_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The entries of ``config`` a resolution-time walk may use now: none under ``--no-fallback``,
+    no ``chat_only`` ones in unattended work."""
+    return [] if fallback_disabled() else drop_chat_only_entries(get_fallback_chain(config))
+
+
 def _different_accounts(entry: dict[str, Any], earlier: dict[str, Any]) -> bool:
     from agent.backend_identity import different_accounts, entry_credential
     return different_accounts(entry_credential(entry), entry_credential(earlier))
+
+
+def _data_class_permitted(chain: list[dict[str, Any]], data_class: str | None) -> list[dict[str, Any]]:
+    """``chain`` without the entries the agent's data class refuses. Side-effect free, unlike the init
+    filter (``allowed_fallback_entries``): this runs every turn and must not log a denial on the card each time."""
+    if not chain or not data_class:
+        return chain
+    from agent.provider_policy import ProviderDenied, fallback_permits
+    try:
+        return [e for e in chain if fallback_permits(e.get("provider"), data_class)]
+    except ProviderDenied:  # the policy cannot be read: refuse, as init does
+        return []
 
 
 def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
@@ -243,9 +324,12 @@ def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
     Lives here, not on ``GatewayRunner``: the classic CLI calls it on every turn, and importing
     ``gateway.run`` for it cost the first Enter of every chat ~100 ms.
     """
-    if agent is None:
+    # A pinned Kanban route or a ``--no-fallback`` run keeps the empty chain ``_init_fallback_chain``
+    # gave it: re-arming the configured one would let it answer on another vendor.
+    if agent is None or getattr(agent, "_fallback_disabled", False):
         return
-    new_chain = list(chain or [])
+    new_chain = _data_class_permitted(
+        drop_chat_only_entries(chain, platform=getattr(agent, "platform", None)), getattr(agent, "_data_class", None))
     if getattr(agent, "_fallback_activated", False):
         # Lazy: the CLI imports this module at startup, and the owner pulls in the error classifier.
         from agent.fallback_cooldown import is_rate_limit_cooldown_active
@@ -277,8 +361,10 @@ def scoped_fallback_chain(
     when *declared* is absent/None. An explicit ``[]`` disables fallback either way; any other
     *declared* value is the owner's own chain, normalized by :func:`get_fallback_chain` (malformed
     entries are dropped; nothing usable left falls back to the pinned/inherited default).
+
+    Every owner here is unattended work, so ``chat_only`` entries never reach its chain.
     """
-    default = None if pinned else (inherited or None)
+    default = None if pinned else (drop_chat_only_entries(inherited, background=True) or None)
     if declared is None:
         return default
     if declared == []:
@@ -287,4 +373,5 @@ def scoped_fallback_chain(
     if not normalized:
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")
-    return normalized or default
+        return default
+    return drop_chat_only_entries(normalized, background=True) or None

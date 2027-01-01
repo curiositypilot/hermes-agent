@@ -17,7 +17,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'project_id',
-                           'client_env', 'client'})
+                           'client_env', 'client', 'no_fallback'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
 # turn (main's Bot Chat row), credentials included: a frozen key never crosses a profile route change.
 FOLLOW_MODEL_SECTIONS = ('model', 'providers', 'custom_providers', 'fallback_providers', 'fallback_model', 'model_aliases')
@@ -406,6 +406,14 @@ class LocalSessionPolicy:
         return json.loads(self.request_json).get('yolo', False)
 
     @property
+    def no_fallback(self):
+        """`hermes chat --no-fallback`: this session's route fails instead of walking its fallback chain.
+        Bound per turn (``policy_scope``) for ``fallback_config.fallback_disabled``, the one reader.
+        Ink has no such field: its launch sends the exported HERMES_NO_FALLBACK inside ``client_env``."""
+        return (json.loads(self.request_json).get('no_fallback', False)
+                or (self.client_env() or {}).get('HERMES_NO_FALLBACK') == '1')
+
+    @property
     def pass_session_id(self):
         """`--pass-session-id`: the session id rides the agent's system prompt."""
         return json.loads(self.request_json).get('pass_session_id', False)
@@ -761,7 +769,7 @@ def _apply_launch_overrides(params, config):
                     _refuse('base_url', 'must be an http(s) URL without credentials, query or fragment')
             config.setdefault('model', {})[key] = value
     bad_flag = next((flag for flag in ('ignore_rules', 'yolo', 'checkpoints', 'accept_hooks', 'pass_session_id',
-                                      'follow_profile_config', 'cwd_explicit', 'verbose')
+                                      'follow_profile_config', 'cwd_explicit', 'verbose', 'no_fallback')
                      if flag in params and type(params[flag]) is not bool), None)
     if bad_flag:
         _refuse(bad_flag, 'must be a boolean')
@@ -1562,12 +1570,13 @@ def policy_scope(policy, *, authority=None, home=None):
     try:
         from agent.auxiliary_task_config import session_auxiliary_scope
         from gateway.session_local_mcp import editor_mcp_scope
+        from hermes_cli.fallback_config import session_no_fallback_scope
         # Side tasks follow the profile's config.yaml, as every other side-task reader does; a bypass
         # session never reads the profile: its side tasks use its own saved section (code defaults only).
         aux_scope = (session_auxiliary_scope(policy.config(authority, secrets=False).get('auxiliary'))
                      if policy.ignore_user_config else contextlib.nullcontext())
         with (editor_scope(policy), editor_mcp_scope(authority, policy), aux_scope,
-              policy.client_env_scope()):
+              policy.client_env_scope(), session_no_fallback_scope(policy.no_fallback)):
             yield
     finally:
         _ACTIVE_POLICY.reset(policy_token)

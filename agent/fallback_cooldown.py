@@ -111,28 +111,25 @@ def _arm_rate_limit_cooldown(
 
 
 def _mark_entitlement_rejected_model(agent, api_error) -> bool:
-    """Record a Codex ChatGPT-account 400 that rejects the current model for this account.
+    """Record a 400 that rejects the current model for this account (the ``model_entitlement`` wordings).
 
-    Pool rotation runs first (recover_with_credential_pool benches (credential, model) and
-    moves to the next entitled entry, #71970); this runs only once no pool entry is left for
-    the model, so the (provider, model) pair is treated as dead for the session: the fallback
+    The pool neither rotates nor benches on it: plans gain models as they roll out, so the refusal is
+    kept for this session only and the next one asks again. The (provider, model) pair is dead for the
+    session from the first rejection: the fallback
     walk skips it and restore_primary_runtime stops switching back — otherwise every turn
     re-fails on the primary, announces an unverified "Primary model restored", and oscillates
     forever (#106475).
     """
     if getattr(api_error, "status_code", None) != 400:
         return False
-    from agent.error_classifier import CODEX_ACCOUNT_MODEL_ENTITLEMENT_MARKER
+    from agent.error_classifier import CODEX_ACCOUNT_MODEL_ENTITLEMENT_MARKER, _account_gates_model
     haystack = str(getattr(api_error, "message", "") or api_error).lower()
-    if CODEX_ACCOUNT_MODEL_ENTITLEMENT_MARKER not in haystack:
+    if CODEX_ACCOUNT_MODEL_ENTITLEMENT_MARKER not in haystack and not _account_gates_model(haystack):
         return False
     provider = str(getattr(agent, "provider", "") or "").strip().lower()
     model = str(getattr(agent, "model", "") or "").strip()
     if not provider or not model:
         return False
-    pool = getattr(agent, "_credential_pool", None)
-    if pool is not None and pool.has_available(model=model):
-        return False  # another pool entry is still eligible for this model; rotation owns it
     rejected = getattr(agent, "_entitlement_rejected_models", None)
     if rejected is None:
         rejected = agent._entitlement_rejected_models = set()

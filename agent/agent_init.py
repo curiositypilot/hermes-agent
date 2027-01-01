@@ -1093,6 +1093,26 @@ def _apply_display_config(agent, _agent_cfg, platform):
         logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
 
 
+def _external_prefetch_timeout(mem_config: Any) -> Optional[float]:
+    """``memory.external_prefetch_timeout_seconds`` as a positive float, or None for the
+    MemoryManager default (8 s). Invalid/zero/negative values fall back rather than raise.
+    In a Kanban worker (``HERMES_KANBAN_TASK`` set) a positive
+    ``memory.kanban_external_prefetch_timeout_seconds`` replaces it: the worker's first-turn
+    recall may wait for a host-wide slot (Hindsight ``recall_kanban_first_turn``)."""
+    def _positive(key: str) -> Optional[float]:
+        try:
+            value = float((mem_config or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    if os.environ.get("HERMES_KANBAN_TASK", "").strip():
+        kanban = _positive("kanban_external_prefetch_timeout_seconds")
+        if kanban is not None:
+            return kanban
+    return _positive("external_prefetch_timeout_seconds")
+
+
 def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
     # Persistent memory (MEMORY.md + USER.md) — loaded from disk
     agent._memory_store = None
@@ -1152,7 +1172,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
             _mem_provider_name = mem_config.get("provider", "") if mem_config else ""
             if not is_core_memory_provider(_mem_provider_name):
                 from agent.memory_manager import MemoryManager as _MemoryManager
-                agent._memory_manager = _MemoryManager()
+                agent._memory_manager = _MemoryManager(
+                    external_prefetch_timeout=_external_prefetch_timeout(mem_config))
                 _mp = resolve_memory_provider(_mem_provider_name, say=agent._emit_startup_warning, agent=agent)
                 if _mp is not None:
                     agent._memory_manager.add_provider(_mp)

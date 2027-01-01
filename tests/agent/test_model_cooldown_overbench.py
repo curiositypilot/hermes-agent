@@ -30,16 +30,11 @@ def _codex_row(token, cooldowns, source="manual:device_code"):
 
 
 def test_entitlement_bench_refuses_only_its_model(home):
-    """One entitlement 400 for another vendor's model used to make a model-less caller (status,
-    usage, diagnostics) see no Codex login for a year."""
-    (home / "auth.json").write_text(json.dumps(
-        {"version": 1, "credential_pool": {"openai-codex": [_codex_row("tok-a", {})]}}))
+    """One entitlement bench (an older version's) for another vendor's model used to make a model-less
+    caller (status, usage, diagnostics) see no Codex login for a year."""
+    (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"openai-codex": [
+        _codex_row("tok-a", {FOREIGN: time.time() + 365 * 86400})]}}))
     from agent.credential_pool import load_pool
-
-    pool = load_pool("openai-codex")
-    pool.mark_exhausted_and_rotate(
-        status_code=400, failure_reason="model_entitlement", model=FOREIGN,
-        error_context={"message": f"The '{FOREIGN}' model is not supported when using Codex with a ChatGPT account."})
 
     fresh = load_pool("openai-codex")
     assert fresh.entries()[0].model_cooldowns[FOREIGN] > time.time() + 300 * 86400  # the bench itself stays
