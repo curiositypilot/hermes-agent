@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 
 from agent.delegation_context import is_delegated_child_process_context
 
 logger = logging.getLogger(__name__)
+
+# The retry loop's longest Retry-After wait: a candidate benched for less still gets its chance.
+_BENCH_SKIP_FLOOR_S = 600
 
 # Fingerprints (sha256 of the dropped-entry descriptions) of configs already warned
 # about. ``get_fallback_chain`` runs on per-turn hot paths (gateway, TUI, cron, aux client),

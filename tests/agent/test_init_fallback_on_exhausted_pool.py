@@ -395,7 +395,7 @@ def test_init_fallback_native_install_bug_propagates():
 
     chain = [{"provider": "anthropic", "model": "claude-sonnet-5-5"},
              {"provider": "tencent-token-plan", "model": "kimi2.5"}]
-    with patch("agent.client_lifecycle._swap_fallback_clients", side_effect=AttributeError("half-built")):
+    with patch("agent.agent_init._init_anthropic_client", side_effect=AttributeError("half-built")):
         with pytest.raises(AttributeError, match="half-built"):
             _build(fake_resolve, chain)
 

@@ -101,7 +101,7 @@ KANBAN_DEFAULTS = {
         # (None) means "no per-profile cap" — backward-compatible with existing installs. Useful for fan-out
         # workflows that would otherwise saturate one profile's local model / API quota / browser pool. #21582.
         "max_in_progress_per_profile": None,
-        "worker_memory_max_mb": None,  # Worker scope MemoryMax (MiB); lifts the 4 GiB default, still <= RAM/2
+        "worker_memory_max_mb": None,  # Worker scope MemoryMax (MiB); unset = the built-in bound; can only tighten it
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

@@ -6,7 +6,7 @@ import logging
 import os
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Dict, List, NoReturn, Optional
+from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 logger = logging.getLogger("run_agent")
 
@@ -152,6 +152,19 @@ def walk_init_fallback_chain(agent, entries: list[dict[str, Any]], *,
         recompute_init_fallback_api_mode(agent, fb_client, fb)
         return InitFallbackPick(client=fb_client, index=index)
     return InitFallbackPick(refused=tuple(refused))
+
+
+def init_anthropic_or_fallback(agent, api_key, fallback_model, *, build: Callable[[], None],
+                               fall_back: Callable[[Any, Any, Exception], bool]) -> None:
+    """Fork: a key-less native Anthropic primary whose token is missing or benched walks the init-time
+    chain, as a key-less OpenAI-wire primary does (a managed worker whose route resolved to a fallback is
+    built exactly so). With no usable rung the original AuthError stands (rate-limit text, exit-75 requeue)."""
+    from hermes_cli.auth_constants import AuthError
+    try:
+        build()
+    except AuthError as exc:
+        if agent.provider != "anthropic" or api_key or not fall_back(agent, fallback_model, exc):
+            raise
 
 
 def raise_init_provider_unresolved(agent, refused) -> NoReturn:

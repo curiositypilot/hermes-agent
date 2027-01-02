@@ -1155,7 +1155,7 @@ def create_task(
     resolved in the agent that owns it when the board recorded one;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
-    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin, resolve_priority
+    from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_fork_layer import CardFields
     from hermes_cli.kanban_pr_acceptance import validate_contract
 
@@ -1221,8 +1221,8 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
-                task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
-                card_priority, priority_source = resolve_priority(conn, priority, parents, creator_task_id)
+                task_status, tenant, card_priority, priority_source = initial_task_state(
+                    conn, parents, initial_status, triage, tenant, priority=priority, creator_task_id=creator_task_id)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
                 if project_obj is not None and workspace_kind == "worktree":
@@ -1263,8 +1263,8 @@ def create_task(
                         "assignee": assignee,
                         "status": task_status,
                         "parents": list(parents),
-                        "creator_task_id": creator_task_id, "priority": card_priority, "priority_source": priority_source,
-                        "tenant": tenant,
+                        "creator_task_id": creator_task_id, "tenant": tenant,
+                        "priority": card_priority, "priority_source": priority_source,
                         "workspace_kind": workspace_kind,
                         "workspace_path": workspace_path,
                         "branch_name": branch_name,
@@ -1272,8 +1272,7 @@ def create_task(
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
-                        "provider_override": provider_override,
-                        "complexity": card.complexity,
+                        "provider_override": provider_override, "complexity": card.complexity,
                     },
                 )
                 if task_status == "blocked":

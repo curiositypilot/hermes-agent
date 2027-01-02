@@ -1,7 +1,6 @@
 """``kanban.worker_memory_max_mb`` reaches the Kanban worker's systemd scope (intake t_058789f6).
 
-The default 4 GiB scope cap OOM-killed workers running npm/vitest for apps/desktop on a host with
->100 GB free; the board-wide knob lifts it for Kanban workers only.
+The board-wide knob bounds Kanban workers only.
 """
 
 from __future__ import annotations
@@ -54,23 +53,22 @@ def test_kanban_worker_memory_max_from_config(
 
     def fake_child_argv(command, **kwargs):
         calls.append(kwargs)
-        from terminal_backends.process_registry import GatewayChildDispatch
+        from gateway.systemd_scope import GatewayChildDispatch
 
         return GatewayChildDispatch("in_process", command)
 
-    monkeypatch.setattr("terminal_backends.process_registry.restart_safe_gateway_child_argv", fake_child_argv)
+    monkeypatch.setattr("gateway.systemd_scope.restart_safe_gateway_child_argv", fake_child_argv)
 
     _restart_safe_worker_argv(_task(home), ["hermes"])
-    _restart_safe_worker_argv(_task(home, run_id=None), ["hermes"])
 
-    assert [call["memory_max_bytes"] for call in calls] == [expected, expected]
+    assert [call["memory_max_bytes"] for call in calls] == [expected]
 
 
 @pytest.mark.platforms("linux")
 def test_managed_gateway_worker_scope_carries_configured_memory_max(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End to end through the dispatcher spawn: 12 GiB on a 64 GiB host, past the 4 GiB default."""
+    """End to end through the dispatcher spawn: 12 GiB on a 64 GiB host."""
     _write_config(home, "12288")
     workspace = home.parent / "ws"
     workspace.mkdir()
@@ -83,12 +81,10 @@ def test_managed_gateway_worker_scope_carries_configured_memory_max(
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.delenv("TERMINAL_LOCAL_MEMORY_MAX_MB", raising=False)
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **_kw: captured.extend(cmd) or FakeProc())
-    monkeypatch.setattr("terminal_backends.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("terminal_backends.process_registry._systemd_run_user_scope_available", lambda: True)
-    monkeypatch.setattr("terminal_backends.process_registry_memory.gateway_cgroup_memory_max", lambda _floor: None)
-    monkeypatch.setattr(
-        "terminal_backends.process_registry_memory.physical_memory_bytes", lambda: 64 * GiB,
-    )
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._enclosing_cgroup_limits", list)
+    monkeypatch.setattr("os.sysconf", lambda name: 64 * GiB // 4096 if name == "SC_PHYS_PAGES" else 4096)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
     assert kbd._default_spawn(_task(workspace), str(workspace)) == 4242

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from gateway.config import Platform
-from tools.send_message_senders import _send_matrix_via_adapter
+from gateway.outbound.senders import _send_matrix_via_adapter
 
 
 def test_live_adapter_send_runs_on_gateway_owner_loop():

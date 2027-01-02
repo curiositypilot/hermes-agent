@@ -956,7 +956,7 @@ def detect_foreign_writer_staging(
     commit a file that a still-running delegated worker (not the caller) is writing.
 
     ``lookup(toplevel)`` returns ``{path: {"delegation_id", "log"}}`` for that checkout
-    (``delegation_live_log.live_foreign_writes``); it runs only for checkouts a git add/commit
+    (``agent.subagents.foreign_writes.live_foreign_writes``); it runs only for checkouts a git add/commit
     targets, once each. Only foreign paths git would actually take count: untracked or modified
     for `add` (tracked only with ``-u``), staged, or modified under ``-a`` / a pathspec, for
     `commit`. Git aliases are not expanded. git failures raise; the caller fails open.

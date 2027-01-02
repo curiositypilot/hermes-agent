@@ -393,7 +393,7 @@ def test_old_used_up_reading_holds_dispatch_without_failure(conn, files, monkeyp
 
 @pytest.mark.parametrize("file_dead", [False, True])
 def test_route_says_an_old_reading_still_holds(conn, files, capsys, file_dead):
-    from hermes_cli import kanban as kcli
+    from hermes_cli import kanban_route_cli as kcli
 
     ctx = _replay(conn, files, "04:30:00", file_dead=file_dead)
     view = kcli._quota_gate_view(ctx, ctx.cfg, None)
@@ -408,7 +408,7 @@ def test_route_says_an_old_reading_still_holds(conn, files, capsys, file_dead):
 
 
 def test_route_marks_only_old_readings(conn, files, capsys):
-    from hermes_cli import kanban as kcli
+    from hermes_cli import kanban_route_cli as kcli
 
     ctx = _replay(conn, files, "03:06:08")
     view = kcli._quota_gate_view(ctx, ctx.cfg, None)

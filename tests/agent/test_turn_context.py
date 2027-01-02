@@ -712,6 +712,19 @@ def test_pending_cli_message_uses_clean_override_for_api_local_note():
     assert agent._pending_cli_user_message is None
 
 
+def _announce_recall(agent, ctx):
+    """Build and send the turn's first request, which is when the recall line is shown."""
+    from agent.turn_context import build_api_messages
+    send = types.SimpleNamespace(
+        api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
+        _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
+        _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False)
+    build_api_messages(send, ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
+                       ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="", active_system_prompt="",
+                       recall_state=ctx.turn_recall)
+    ctx.turn_recall.announce_first()  # announce_api_call, as the request goes out
+
+
 def test_recall_indicator_emitted_when_memory_injected():
     """When prefetch injects memory, the deterministic indicator is emitted."""
     agent = _FakeAgent()
@@ -726,15 +739,7 @@ def test_recall_indicator_emitted_when_memory_injected():
     ctx = _build(agent, user_message="what did we decide about the deploy pipeline?")
     agent._emit_status.assert_not_called()  # shown by the turn's first request, not the prologue
 
-    from agent.turn_context import build_api_messages
-    send = types.SimpleNamespace(
-        api_mode="chat_completions", ephemeral_system_prompt=None, _compression_warning=None,
-        _current_turn_timestamp=agent._current_turn_timestamp, session_id=agent.session_id,
-        _copy_reasoning_content_for_api=lambda _s, _t: None, _should_sanitize_tool_calls=lambda: False)
-    build_api_messages(send, ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx,
-                       ext_prefetch_cache=ctx.ext_prefetch_cache, plugin_user_context="", active_system_prompt="",
-                       recall_state=ctx.turn_recall)
-    ctx.turn_recall.announce_first()  # announce_api_call, as the request goes out
+    _announce_recall(agent, ctx)
     agent._emit_status.assert_any_call("👁️ Hindsight — recalled 2 memories")
 
 
@@ -758,6 +763,7 @@ def test_recall_indicator_suppressed_when_memory_notifications_off():
     agent = _recall_agent(memory_notifications="off")
 
     ctx = _build(agent, user_message="what did we decide about the deploy pipeline?")
+    _announce_recall(agent, ctx)
 
     assert all(_RECALL_LINE not in str(c) for c in agent._emit_status.call_args_list)
     assert ctx.ext_prefetch_cache == "- recalled fact"
@@ -767,7 +773,7 @@ def test_recall_indicator_suppressed_when_memory_notifications_off():
 def test_recall_indicator_emitted_when_memory_notifications_on(attrs):
     agent = _recall_agent(**attrs)
 
-    _build(agent, user_message="what did we decide about the deploy pipeline?")
+    _announce_recall(agent, _build(agent, user_message="what did we decide about the deploy pipeline?"))
 
     assert [c for c in agent._emit_status.call_args_list if c.args == (_RECALL_LINE,)] == [
         ((_RECALL_LINE,),)

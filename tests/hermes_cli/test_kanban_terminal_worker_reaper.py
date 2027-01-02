@@ -161,21 +161,12 @@ def _scope(tid, run_id):
 
 @pytest.fixture
 def systemctl(monkeypatch):
-    """Stub ``systemctl --user list-units`` / ``stop``; ``units`` is what the user manager lists."""
+    """``units`` is what the user manager lists; ``stopped`` collects the stop calls."""
     from hermes_cli import kanban_db_run_scopes as rs
-    import terminal_backends.process_registry as pr
 
-    state = SimpleNamespace(units=[], listings=0, stopped=[], binary="/usr/bin/systemctl")
-
-    def fake_run(argv, **_kw):
-        state.listings += 1
-        out = "".join(f"{u} loaded active running hermes worker\n" for u in state.units)
-        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(rs, "_last_scan", {})
-    monkeypatch.setattr(rs.shutil, "which", lambda name: state.binary if name == "systemctl" else None)
-    monkeypatch.setattr(rs.subprocess, "run", fake_run)
-    monkeypatch.setattr(pr, "_stop_systemd_unit", lambda unit: state.stopped.append(unit) or True)
+    state = SimpleNamespace(units=[], stopped=[])
+    monkeypatch.setattr(rs, "list_systemd_user_scope_units", lambda _pattern: list(state.units))
+    monkeypatch.setattr(rs, "_stop_systemd_unit", lambda unit: state.stopped.append(unit) or True)
     return state
 
 

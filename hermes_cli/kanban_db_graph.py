@@ -44,9 +44,9 @@ def resolve_priority(
 
 def initial_task_state(
     conn: sqlite3.Connection, parents: tuple[str, ...], initial_status: str,
-    triage: bool, tenant: Optional[str],
-) -> tuple[str, Optional[str]]:
-    """Resolve state and tenant under the creator's write transaction.
+    triage: bool, tenant: Optional[str], *, priority: Optional[int] = None, creator_task_id: Optional[str] = None,
+) -> tuple[str, Optional[str], int, str]:
+    """Resolve ``(status, tenant, priority, priority_source)`` under the creator's write transaction.
 
     Parent order breaks ties in this soft namespace; explicit tenant wins.
     Validate parents even for parked tasks so links never dangle.
@@ -63,12 +63,12 @@ def initial_task_state(
         if tenant is None:
             tenant = next((rows[pid]["tenant"] for pid in parents if rows[pid]["tenant"]), None)
     if initial_status == "blocked":
-        return "blocked", tenant
-    if triage:
-        return "triage", tenant
-    if any(row["status"] != "done" for row in rows.values()):
-        return "todo", tenant
-    return "ready", tenant
+        status = "blocked"
+    elif triage:
+        status = "triage"
+    else:
+        status = "todo" if any(row["status"] != "done" for row in rows.values()) else "ready"
+    return status, tenant, *resolve_priority(conn, priority, parents, creator_task_id)
 
 
 def _validate_children_graph(children: list) -> None:

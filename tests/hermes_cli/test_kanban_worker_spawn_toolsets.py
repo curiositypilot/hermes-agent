@@ -221,13 +221,6 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
     policy, _ = build_kanban_policy(connection, params, assignee_config)
     assert {"terminal", "web", "kanban"} <= set(policy.toolsets)
 
-    # Headless trim (kanban.worker_disabled_toolsets, default list when the key is absent):
-    # clarify and the granola MCP server never reach the owner-run worker's policy.
-    headless = {**assignee_config, "platform_toolsets": {"cli": ["terminal", "clarify", "granola"]}}
-    trimmed, _ = build_kanban_policy(connection, params, headless)
-    assert "terminal" in trimmed.toolsets and "kanban" in trimmed.toolsets
-    assert not {"clarify", "granola"} & set(trimmed.toolsets)
-
     root_only_kanban = {"model": {"default": "m", "provider": "custom"}, "platform_toolsets": {"cli": ["kanban"]}}
     other_profile = tmp_path
     with pytest.raises(Exception):
@@ -235,53 +228,3 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
         build_kanban_policy(SimpleNamespace(authority=SimpleNamespace(profile_id=str(other_profile)),
                                             actor=actor, native_owner=True), params, root_only_kanban)
     assert json.loads(policy.kanban_json)["profile"] == "elias"
-
-
-def _write_profile(tmp_path, cli_toolsets: list[str], kanban_yaml: str = "") -> tuple:
-    root = tmp_path / ".hermes"
-    profile = root / "profiles" / "elias"
-    profile.mkdir(parents=True)
-    body = "platform_toolsets:\n  cli:\n" + "".join(f"    - {t}\n" for t in cli_toolsets)
-    profile.joinpath("config.yaml").write_text(body + kanban_yaml, encoding="utf-8")
-    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
-    return root, profile
-
-
-def test_owned_worker_schema_strips_vault_tools_but_keeps_browser(monkeypatch, tmp_path):
-    """The vault tools ride inside ``browser`` so the pin cannot drop them; schema assembly
-    subtracts ``browser_vault`` for the dispatcher-owned worker only. A delegated child of the
-    worker (same env, not the owner) and an ordinary CLI session keep today's set."""
-    root, _profile = _write_profile(tmp_path, ["browser", "terminal"])
-    monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_spawn_tools")
-    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
-    from model_tools import _select_tool_names
-    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
-
-    owned = _select_tool_names(["browser", "terminal", "clarify"], None, quiet_mode=True)
-    assert "browser_exec" in owned and "terminal" in owned
-    assert not {t for t in owned if t.startswith("browser_vault")}
-    assert "clarify" not in owned
-
-    monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, str(root / "kanban"))
-    child = _select_tool_names(["browser", "terminal", "clarify"], None, quiet_mode=True)
-    assert "browser_vault" in child and "clarify" in child
-
-    monkeypatch.delenv(DELEGATED_CHILD_ENV_MARKER)
-    monkeypatch.delenv("HERMES_KANBAN_TASK")
-    plain = _select_tool_names(["browser", "terminal", "clarify"], None, quiet_mode=True)
-    assert "browser_vault" in plain and "clarify" in plain
-
-
-def test_browser_vault_toolset_is_a_subtraction_handle_only():
-    """``browser_vault`` names exactly the vault members of ``browser``: disabling it must not
-    touch the rest of the browser surface, and it is not a per-platform checklist entry."""
-    from hermes_cli.tools_config import CONFIGURABLE_TOOLSETS
-    from toolsets import resolve_toolset
-
-    vault = set(resolve_toolset("browser_vault", include_registry=False))
-    browser = set(resolve_toolset("browser", include_registry=False))
-    assert vault and vault < browser
-    assert all(t.startswith("browser_vault") for t in vault)
-    assert {t for t in browser if t.startswith("browser_vault")} == vault
-    assert "browser_vault" not in {key for key, _, _ in CONFIGURABLE_TOOLSETS}

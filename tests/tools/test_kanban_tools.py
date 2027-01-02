@@ -777,11 +777,11 @@ def test_record_fallback_wrapper_survives_write_fence(worker_env):
     """The public wrapper itself returns False (no PermissionError) when write_txn is fenced."""
     from agent.delegation_context import delegated_child_context
     from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_db_dispatch as kbd
+    from hermes_cli import kanban_fork_dispatch as kfd
     conn = kbc.connect()
     try:
         with delegated_child_context("child-session"):
-            assert kbd.record_provider_fallback(
+            assert kfd.record_provider_fallback(
                 conn, worker_env, run_id=int(os.environ["HERMES_KANBAN_RUN_ID"]),
                 payload={"reason": "rate_limit"}) is False
     finally:

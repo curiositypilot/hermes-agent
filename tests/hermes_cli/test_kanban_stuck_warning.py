@@ -13,6 +13,7 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -22,7 +23,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_routing as kr
 from hermes_cli.kanban_db_boards import create_board
-from hermes_cli.kanban_db_dispatch import quota_held_ids
+from hermes_cli.kanban_fork_dispatch import held_ids
 
 # The two logged warnings (errors.log 13:23:36 and 13:28:39 on 2026-11-11) and the
 # hold's retry time from routing_held event 151888 (2026-11-14 00:08:09 UTC).
@@ -65,6 +66,12 @@ def quota_gate_closed(tmp_path, monkeypatch):
                         lambda provider, model, *, now=None: kr.Availability(True, "pool ok"))
 
 
+def _held_at(results, now):
+    """``held_ids`` as the dispatcher saw it at *now*."""
+    with patch("hermes_cli.kanban_fork_dispatch.time.time", return_value=now):
+        return held_ids(results)
+
+
 def _spawn(task, workspace, board=None):
     raise AssertionError(f"quota-held card {task.id} was spawned")
 
@@ -90,54 +97,54 @@ def test_quota_held_only_card_is_not_stuck(conn, quota_gate_closed, all_assignee
     # Old logic: a pending spawnable card and nothing spawned -> a bad tick.
     assert kbd.has_spawnable_ready(conn) is True
     for now in WARNED_AT:
-        assert kbd.has_spawnable_ready(conn, skip=quota_held_ids([res], now)) is False
+        assert kbd.has_spawnable_ready(conn, held=_held_at([res], now)) is False
 
 
 def test_second_ready_card_not_held_is_still_pending(conn, quota_gate_closed, all_assignees_spawnable):
     _held_card(conn)
     res = kbd.dispatch_once(conn, spawn_fn=_spawn)
-    held = quota_held_ids([res], WARNED_AT[0])
+    held = _held_at([res], WARNED_AT[0])
     other = kb.create_task(conn, title="other", assignee="w", complexity="S", priority=0)
 
     assert other not in held
-    assert kbd.has_spawnable_ready(conn, skip=held) is True
+    assert kbd.has_spawnable_ready(conn, held=held) is True
 
 
 def test_review_lane_skip(conn, quota_gate_closed, all_assignees_spawnable):
     rev = _held_card(conn, status="review")
     res = kbd.dispatch_once(conn, spawn_fn=_spawn)
-    held = quota_held_ids([res], WARNED_AT[0])
+    held = _held_at([res], WARNED_AT[0])
 
     assert rev in held
-    assert kbd.has_spawnable_review(conn, skip=held) is False
-    assert kbd.has_spawnable_review(conn, skip=frozenset()) is True
+    assert kbd.has_spawnable_review(conn, held=held) is False
+    assert kbd.has_spawnable_review(conn, held=frozenset()) is True
     # A review card the tick did not hold is still pending.
     other = kb.create_task(conn, title="r2", assignee="w", priority=0)
     conn.execute("UPDATE tasks SET status='review' WHERE id=?", (other,))
     conn.commit()
-    assert kbd.has_spawnable_review(conn, skip=held) is True
+    assert kbd.has_spawnable_review(conn, held=held) is True
 
 
-# --- what quota_held_ids must not exempt ----------------------------------------------
+# --- what held_ids must not exempt ----------------------------------------------
 
 
 @pytest.mark.parametrize("retry_at", [None, WARNED_AT[0], WARNED_AT[0] - 1])
 def test_hold_without_future_retry_is_not_exempt(retry_at):
     res = kbd.DispatchResult(quota_held=[("t_a", "headroom 0%", retry_at)],
                              respawn_guarded=[("t_a", "quota_hold")])
-    assert quota_held_ids([res], WARNED_AT[0]) == frozenset()
+    assert _held_at([res], WARNED_AT[0]) == frozenset()
 
 
 @pytest.mark.parametrize("reason", ["tier_exhausted", "blocker_auth", "rate_limit_cooldown"])
 def test_other_respawn_guards_are_not_exempt(reason):
     res = kbd.DispatchResult(respawn_guarded=[("t_b", reason)])
-    assert quota_held_ids([res], WARNED_AT[0]) == frozenset()
+    assert _held_at([res], WARNED_AT[0]) == frozenset()
 
 
 def test_none_results_are_skipped():
     res = kbd.DispatchResult(quota_held=[("t_c", "headroom 0%", RETRY_AT)])
-    assert quota_held_ids([None, res, None], WARNED_AT[0]) == frozenset({"t_c"})
-    assert quota_held_ids([None], WARNED_AT[0]) == frozenset()
+    assert _held_at([None, res, None], WARNED_AT[0]) == frozenset({"t_c"})
+    assert _held_at([None], WARNED_AT[0]) == frozenset()
 
 
 # --- the gateway's probe ------------------------------------------------------------
