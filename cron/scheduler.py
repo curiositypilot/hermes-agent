@@ -52,6 +52,8 @@ from hermes_time import now as _hermes_now, safe_strftime
 from agent.delegation_context import (
     enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
 from agent.memory_provider import ctx_bound
+from agent.provider_policy import (
+    current_data_class, data_class_scope, fallback_permits)
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
@@ -1745,6 +1747,10 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             fb_model = str(entry.get("model") or "").strip()
             if not fb_provider or not fb_model:
                 continue
+            if not fallback_permits(fb_provider, current_data_class()):
+                logger.warning("Job '%s': fallback %s skipped: the job's data class does not allow it",
+                               job_id, fb_provider)
+                continue
             try:
                 from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
 
@@ -2219,8 +2225,13 @@ class _CronRunScope:
         self._cron_session_token = None
         self._non_dispatcher_token = None
         self._spend_token = None
+        self._data_class = data_class_scope(job.get("data_class"))
+        self._data_class_bound = False
 
     def enter(self) -> None:
+        # First: an unknown stored class raises here, before anything of the run exists.
+        self._data_class.__enter__()
+        self._data_class_bound = True
         # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
         # os.environ fallback used by standalone entrypoints/tests).
         self._cron_session_token = self._cron_session_var.set("1")
@@ -2246,6 +2257,8 @@ class _CronRunScope:
         if self._spend_token is not None:
             from tools.mcp.policy import unbind_run
             unbind_run(self._spend_token)
+        if self._data_class_bound:
+            self._data_class.__exit__(None, None, None)
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
 
@@ -2413,7 +2426,9 @@ def run_job(
     from cron.scheduler_authority import job_executes_in_gateway
     from cron.scheduler_pregate import owner_prepared, pregate_and_submit
     if job_executes_in_gateway(job) and owner_execution is None:  # gates first: a suppressed tick admits nothing
-        return pregate_and_submit(job, extra_prompt=extra_prompt, cancel_event=cancel_event, execution_id=execution_id)
+        with data_class_scope(job.get("data_class")):
+            return pregate_and_submit(
+                job, extra_prompt=extra_prompt, cancel_event=cancel_event, execution_id=execution_id)
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
@@ -2426,8 +2441,10 @@ def run_job(
     result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
     scope = None
     try:
-        early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event,
-                                            owner_prepared(owner_execution, job, extra_prompt))
+        # The gates run monitors and scripts before the agent's scope exists.
+        with data_class_scope(job.get("data_class")):
+            early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event,
+                                                owner_prepared(owner_execution, job, extra_prompt))
         if early is not None:
             return early
         prompt_text = prompt or ""
@@ -2535,7 +2552,9 @@ def _teardown_cron_agent(
     def _cleanup_agent() -> None:
         try:
             if agent is not None:
-                agent.close()
+                # After the run's scope: closing flushes memory, which may call a model.
+                with data_class_scope(getattr(agent, "_data_class", None), validate=False):
+                    agent.close()
         except (Exception, KeyboardInterrupt) as e:
             logger.debug("Job '%s': failed to close agent resources: %s", job_id, e)
         # Worker-thread event loop dies with the executor; reap httpx clients cached under it.

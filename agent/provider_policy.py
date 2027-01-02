@@ -8,10 +8,11 @@ read or is malformed raises ``PolicyUnavailable``.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 _LOG = logging.getLogger(__name__)
@@ -346,6 +347,32 @@ def bind_data_class(label: str) -> contextvars.Token:
 
 def reset_data_class(token: contextvars.Token) -> None:
     _SCOPED_DATA_CLASS.reset(token)
+
+
+@contextlib.contextmanager
+def data_class_scope(label: Any, *, validate: bool = True) -> Iterator[None]:
+    """Bind ``label`` for the block; nothing is bound when it is unset. An unknown class raises
+    ``ProviderDenied`` before the block runs. A restricted class already bound is never loosened:
+    it stays, and a different restricted one fails closed. ``validate=False`` is for cleanup that must
+    run even when the class is gone from the config: the block runs, its model calls are refused."""
+    text = (validate_data_class(label) if validate else label) if label else ""
+    outer = _SCOPED_DATA_CLASS.get()
+    if text and outer and text != outer and is_restricted(outer):
+        if is_restricted(text):
+            raise ProviderDenied(f"data class {text!r} conflicts with the bound data class {outer!r}")
+        text = ""
+    token = _SCOPED_DATA_CLASS.set(text) if text else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            reset_data_class(token)
+
+
+def bound_class_env() -> dict[str, str]:
+    """The class bound in this context as a child process's environment: a ContextVar stops at the
+    process boundary, and the child's own model calls read ``HERMES_DATA_CLASS``."""
+    return {"HERMES_DATA_CLASS": current_data_class()} if _SCOPED_DATA_CLASS.get() else {}
 
 
 def fallback_permits(provider: str, data_class: str) -> bool:

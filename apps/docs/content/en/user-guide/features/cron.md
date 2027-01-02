@@ -267,6 +267,23 @@ When `workdir` is set:
 Each agent run binds its `workdir` to that run's unique task identity. Workdir jobs therefore use the normal parallel pool without mutating process-global terminal state or leaking paths between concurrent runs. Set `cron.max_parallel_jobs` if you want to limit total cron concurrency.
 :::
 
+## Per-job data class
+
+A job that reads private data can be limited to the providers you trust with it:
+
+```bash
+hermes cron create "0 7 * * *" "Summarize my inbox" --data-class confidential
+hermes cron edit <job_id> --data-class confidential
+hermes cron edit <job_id> --data-class ""      # clear it
+```
+
+The classes are the ones in `kanban.data_policies.classes` ([defaults](./kanban.md#data-class)). The class covers the whole run: the main model, fallbacks, side calls such as compression, MCP sampling, and Hermes model calls made by the job's scripts and tool subprocesses. A provider outside the class is refused, so the run fails instead of switching.
+
+- An unknown class is refused on create and edit. If a job's class is later removed from the config, its runs fail until you fix one or the other.
+- It is set from the CLI only. The `cronjob_manage` tool has no such parameter, so the agent can't loosen it there.
+- `hermes cron list` shows it as `Class`.
+- It limits model providers only. It doesn't restrict where the result is delivered, what a script sends over the network by itself, or another job that reads this one's output through `context_from`; give that job the same class.
+
 ## Per-job timezone
 
 By default a job's cron expression is read in your agent's timezone (`timezone:` in `config.yaml`). A job can pin its own zone instead, so one agent can serve several markets:
