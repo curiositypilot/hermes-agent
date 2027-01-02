@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TYPE_CHECKING, TypeVar
 
 from agent.credential_persistence import fingerprint_secret_value
+from agent.credential_pool_errors import with_newer_billing_strikes
 from hermes_cli.login_inheritance import inherits_default_logins
 from hermes_constants import get_hermes_home
 
@@ -737,7 +738,8 @@ def seen_in_store(rows) -> dict[str, tuple]:
 
 # Row ``extra`` keys that size a status's cooldown (the verdict, its kind and repeat count): they travel with
 # the status, or another process's adopted 30s throttle bench would read as the kindless hour.
-POOL_STATUS_EXTRA_FIELDS = ("failure_reason", "cooldown_kind", "transient_strikes", "transient_at")
+POOL_STATUS_EXTRA_FIELDS = (
+    "failure_reason", "cooldown_kind", "transient_strikes", "transient_at", "billing_strikes", "billing_at")
 
 
 def with_disk_status(row: dict[str, Any], disk_entry: dict[str, Any]) -> dict[str, Any]:
@@ -784,6 +786,8 @@ def _reconciled(entry: PooledCredential, row: dict[str, Any], counters: bool, *,
             sizing = {f: merged[f] for f in POOL_STATUS_EXTRA_FIELDS if f in merged}
             updates = {**status, "extra": {**{k: v for k, v in entry.extra.items() if k not in POOL_STATUS_EXTRA_FIELDS},
                                            **sizing}}
+        elif merged.get("billing_at") != entry.billing_at:  # a peer's bench came and went: keep its count
+            updates["extra"] = with_newer_billing_strikes(entry.extra, merged)
         # Model cooldowns are health too: another pool's model-only 429 benches the model here as well, and a
         # `hermes auth reset` run elsewhere cleared this pool's (#148937), which a later write must not put back.
         cooldowns = merged.get("model_cooldowns") or None

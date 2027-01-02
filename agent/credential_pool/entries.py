@@ -10,7 +10,10 @@ from typing import Any, Optional
 import hermes_cli.auth as auth_mod
 from agent.credential_persistence import sanitize_borrowed_credential_payload
 from agent.credential_pool_errors import (
+    COOLDOWN_KIND_QUOTA,
     COOLDOWN_KIND_TRANSIENT,
+    billing_bench_seconds,
+    is_billing_failure,
     transient_bench_seconds,
 )
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
@@ -122,6 +125,8 @@ _EXTRA_KEYS = frozenset({
     # The cooldown kind (``credential_pool_errors.bench_kind``) and, for transient throttles, the repeat
     # count and time of the last one: a reload must keep a 30s throttle bench from reading as the hour.
     "cooldown_kind", "transient_strikes", "transient_at",
+    # The same count for billing benches, which grow from an hour to a day.
+    "billing_strikes", "billing_at",
 })
 
 # Nous singleton metadata mirrored between auth.json state and ``entry.extra``.
@@ -349,10 +354,6 @@ def _prunable_manual_login(entry: PooledCredential) -> bool:
             and not auth_mod.pool_is_per_profile(entry.provider))
 
 
-def _is_billing_failure(error_code: Optional[int], failure_reason: Optional[str]) -> bool:
-    return error_code == 402 or failure_reason == FAILURE_REASON_BILLING
-
-
 def status_after_rotation(provider: str, entry: PooledCredential, state: Any) -> dict[str, Any]:
     """Status updates for *entry* when it takes a different token pair from the auth.json singleton *state*.
 
@@ -364,7 +365,7 @@ def status_after_rotation(provider: str, entry: PooledCredential, state: Any) ->
     if provider not in _LOGIN_STAMPED_PROVIDERS:
         return dict(_CLEAR_STATUS)
     login_at = _parse_absolute_timestamp(state.get("logged_in_at") if isinstance(state, dict) else None) or 0.0
-    if (entry.last_status == STATUS_EXHAUSTED and _is_billing_failure(entry.last_error_code, entry.failure_reason)
+    if (entry.last_status == STATUS_EXHAUSTED and is_billing_failure(entry.last_error_code, entry.failure_reason)
             and login_at <= (entry.last_status_at or 0.0)):
         return {}
     if login_at > (entry.status_cleared_at or 0.0):
@@ -379,6 +380,7 @@ def _exhausted_ttl(
     failure_reason: Optional[str] = None,
     cooldown_kind: Optional[str] = None,
     transient_strikes: Any = None,
+    billing_strikes: Any = None,
 ) -> int:
     """Return cooldown seconds based on the HTTP status that caused exhaustion.
 
@@ -395,7 +397,8 @@ def _exhausted_ttl(
 
     *cooldown_kind* ``transient`` (a throttle that named no reset) backs off by repeat count
     (*transient_strikes*) instead of the hour, still capped for a sole credential; ``quota`` keeps
-    the hour. A kindless row (written before kinds were recorded) keeps the status table.
+    the hour, which a billing failure lengthens by its own repeat count (*billing_strikes*). A kindless
+    row (written before kinds were recorded) keeps the status table.
     """
     if error_code == 401:
         return EXHAUSTED_TTL_401_SECONDS
@@ -405,7 +408,10 @@ def _exhausted_ttl(
     base = EXHAUSTED_TTL_429_SECONDS if error_code == 429 else EXHAUSTED_TTL_DEFAULT_SECONDS
     if failure_reason == FAILURE_REASON_BILLING_UNVERIFIED and error_code != 402:
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
-    if sole_credential and not _is_billing_failure(error_code, failure_reason):
+    is_billing = is_billing_failure(error_code, failure_reason)
+    if is_billing and cooldown_kind == COOLDOWN_KIND_QUOTA:
+        return billing_bench_seconds(billing_strikes)
+    if sole_credential and not is_billing:
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
     return base
 
@@ -423,5 +429,6 @@ def _exhausted_until(entry: PooledCredential, *, sole_credential: bool = False) 
             failure_reason=entry.failure_reason,
             cooldown_kind=entry.cooldown_kind,
             transient_strikes=entry.transient_strikes,
+            billing_strikes=entry.billing_strikes,
         )
     return None

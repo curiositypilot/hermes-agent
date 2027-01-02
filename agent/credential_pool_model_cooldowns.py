@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, Optional, TYPE_CHECKING
 
 from agent.credential_pool_errors import (
     COOLDOWN_KIND_ENTITLEMENT, COOLDOWN_KIND_TRANSIENT, COOLDOWN_KIND_WINDOW, COOLDOWN_KINDS, bench_fields,
+    with_newer_billing_strikes,
 )
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
 from agent.credential_sources import claude_code_row_off
@@ -220,7 +221,8 @@ def merge_row_model_cooldowns(
     changed secret (token, or a borrowed row's fingerprint) is a re-login that cleared its benches on
     purpose: the old key's cooldowns are never copied back onto the new one. Only a change this writer
     made counts: a borrowed row whose stored fingerprint moved off the one this writer read
-    (*base_fingerprint*) holds a peer's newer key, which keeps its place and its cooldowns.
+    (*base_fingerprint*) holds a peer's newer key, which keeps its place and its cooldowns. The billing
+    repeat count follows the same rule.
     """
     disk_fingerprint = disk_entry.get("secret_fingerprint")
     if base_fingerprint and disk_fingerprint and disk_fingerprint != base_fingerprint:
@@ -228,6 +230,7 @@ def merge_row_model_cooldowns(
     mem, disk = (row.get("access_token") or row.get("secret_fingerprint") or "" for row in (entry, disk_entry))
     if mem and disk and mem != disk:
         return entry, True
+    entry = with_newer_billing_strikes(entry, disk_entry)
     cooldowns = merge_model_cooldowns(disk_entry.get("model_cooldowns"), entry.get("model_cooldowns"))
     if not cooldowns:
         return entry, False

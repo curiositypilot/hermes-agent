@@ -26,6 +26,10 @@ COOLDOWN_KINDS = frozenset({COOLDOWN_KIND_WINDOW, COOLDOWN_KIND_QUOTA, COOLDOWN_
 TRANSIENT_BACKOFF_SECONDS = (30, 2 * 60, 5 * 60)
 # A key quiet this long since its last transient bench starts the backoff over.
 TRANSIENT_STREAK_RESET_SECONDS = 15 * 60
+# A spent account rarely refills within the hour: each billing failure in a row benches the key for longer, up to
+# one try a day. A streak ends with a day of quiet after a bench ran out, or with a reset (``status_cleared_at``).
+BILLING_BACKOFF_SECONDS = tuple(hours * 3600 for hours in (1, 2, 4, 8, 16, 24))
+BILLING_STREAK_RESET_SECONDS = 24 * 3600
 
 _FAILURE_REASON_BILLING = "billing"
 _FAILURE_REASON_BILLING_UNVERIFIED = "billing_unverified"
@@ -118,15 +122,45 @@ def transient_bench_seconds(strikes: Any) -> int:
     return TRANSIENT_BACKOFF_SECONDS[min(step, len(TRANSIENT_BACKOFF_SECONDS)) - 1]
 
 
+def is_billing_failure(status_code: Optional[int], failure_reason: Optional[str]) -> bool:
+    return status_code == 402 or failure_reason == _FAILURE_REASON_BILLING
+
+
+def next_billing_strike(extra: dict[str, Any], now: float, cleared_at: Optional[float]) -> int:
+    """The 1-based repeat count of a billing bench on a key last reset at *cleared_at*. A failure while the last
+    bench still runs (a request already under way) is the same strike."""
+    last_at, strikes = extra.get("billing_at"), extra.get("billing_strikes")
+    if not isinstance(last_at, (int, float)) or not isinstance(strikes, int) or last_at <= (cleared_at or 0.0):
+        return 1
+    quiet = now - (last_at + billing_bench_seconds(strikes))
+    if quiet < 0:
+        return strikes
+    return strikes + 1 if quiet <= BILLING_STREAK_RESET_SECONDS else 1
+
+
+def billing_bench_seconds(strikes: Any) -> int:
+    """Bench length of the *strikes*-th billing failure in a row (an uncounted one reads as the first)."""
+    step = strikes if isinstance(strikes, int) and strikes > 0 else 1
+    return BILLING_BACKOFF_SECONDS[min(step, len(BILLING_BACKOFF_SECONDS)) - 1]
+
+
+def with_newer_billing_strikes(row: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """*row* with *other*'s billing repeat count where that one is newer. The count outlives its bench, so it is
+    merged apart from the status: an expired bench no longer carries it across processes."""
+    if (other.get("billing_at") or 0.0) <= (row.get("billing_at") or 0.0):
+        return row
+    return {**row, "billing_strikes": other.get("billing_strikes"), "billing_at": other["billing_at"]}
+
+
 def bench_fields(
     row_extra: dict[str, Any], status_code: Optional[int], normalized_error: dict[str, Any],
-    failure_reason: Optional[str],
+    failure_reason: Optional[str], *, cleared_at: Optional[float] = None,
 ) -> tuple[Optional[str], Optional[float], dict[str, Any]]:
     """``(kind, reset_at, extra)`` for a bench (credential-wide, or one model's): the verdict and the kind
     ride in ``extra`` so the cooldown is sized by what actually failed (a billing 403 must not get the
     sole-credential transient cooldown, a throttle must not get the hour); absent either, a stale one is
-    cleared. A transient bench counts its repeat on this key. A Claude window the provider says is open
-    (#131360) keeps a reset some other header named only when it ends before the transient bench."""
+    cleared. A transient or billing bench counts its repeat on this key (billing since *cleared_at*). A Claude
+    window the provider says is open (#131360) keeps a reset some other header named only when it ends before the transient bench."""
     now = time.time()
     extra = dict(row_extra)
     kind = bench_kind(status_code, normalized_error, failure_reason)
@@ -136,6 +170,9 @@ def bench_fields(
         else:
             extra.pop(key, None)
     reset_at = normalized_error.get("reset_at")
+    if kind == COOLDOWN_KIND_QUOTA and is_billing_failure(status_code, failure_reason):
+        extra["billing_strikes"] = next_billing_strike(row_extra, now, cleared_at)
+        extra["billing_at"] = now
     if kind == COOLDOWN_KIND_TRANSIENT:
         extra["transient_strikes"] = next_transient_strike(row_extra, now)
         extra["transient_at"] = now

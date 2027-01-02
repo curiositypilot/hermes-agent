@@ -633,7 +633,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         terminal = entry.last_status == STATUS_DEAD or rejected
         if _signed_out_on_request(entry) and not rejected:
             failure_reason = EXPLICIT_SIGN_OUT  # a request already under way hit a limit: the grant did not fail
-        _kind, reset_at, updated_extra = bench_fields(entry.extra, status_code, normalized_error, failure_reason)
+        _kind, reset_at, updated_extra = bench_fields(
+            entry.extra, status_code, normalized_error, failure_reason, cleared_at=entry.status_cleared_at)
         return self._adopt(
             entry,
             persist=persist,

@@ -136,6 +136,8 @@ def _upsert_entry(
             and (status := status_after_rotation(provider, existing, login_state))):
         field_updates.update(status, model_cooldowns=None, model_cooldown_kinds=None,
                              model_cooldown_provider_dated=None)
+    if token_changed and existing.auth_type == AUTH_TYPE_API_KEY and existing.billing_at:
+        extra_updates.update(billing_strikes=None, billing_at=None)  # another key, maybe another account
     if field_updates or extra_updates:
         if extra_updates:
             field_updates["extra"] = {**existing.extra, **extra_updates}
