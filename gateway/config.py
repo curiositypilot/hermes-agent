@@ -20,6 +20,7 @@ from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
     DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
 )
+from hermes_yaml import YAMLError
 from utils import fast_safe_load
 from utils.booleans import FALSY_STRINGS, parse_bool
 from utils.booleans import parse_bool_token as _bool_token
@@ -464,16 +465,23 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
 
 
 def _coerce_enabled_toolsets(raw: Any) -> Optional[list]:
-    """``None`` inherits the platform list. A string is a comma list. A list is
-    stripped names. Anything else is unreadable and means no tools (``[]``), never
-    the platform list — a local-only chat must not fail open."""
+    """``None`` inherits the platform list. A string is a comma list, or a bracketed list saved as
+    text. A list is stripped names (YAML reads a bare numeric name as int). Anything else, one
+    unreadable item included, means no tools (``[]``), never the platform list or every MCP server:
+    a local-only chat must not fail open."""
     if raw is None:
         return None
     if isinstance(raw, str):
-        return [part for part in (item.strip() for item in raw.split(",")) if part]
-    if isinstance(raw, list):
-        return [name for item in raw if (name := str(item).strip())]
-    return []
+        if raw.strip().startswith("["):
+            try:
+                raw = fast_safe_load(raw)
+            except YAMLError:
+                return []
+        else:
+            raw = raw.split(",")
+    if not isinstance(raw, list) or any(isinstance(item, bool) or not isinstance(item, (str, int)) for item in raw):
+        return []
+    return [name for item in raw if (name := str(item).strip())]
 
 
 @dataclass

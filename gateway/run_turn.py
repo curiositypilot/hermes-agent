@@ -376,8 +376,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             override = None
         from_channel = False
         if not isinstance(override, list) and isinstance(source, SessionSource):
-            override = getattr(self._channel_override_for(source), "enabled_toolsets", None)
+            channel = self._channel_override_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            override = getattr(channel, "enabled_toolsets", None)
             from_channel = isinstance(override, list)
+            # Nothing named is no tools. ``_get_platform_tools`` would still add what a platform list never
+            # names: ``x_search`` with xAI credentials, the platform's native toolset.
+            if from_channel and not set(override) - {"no_mcp"}:
+                return []
         if isinstance(override, list):
             pts = dict(user_config.get("platform_toolsets") or {})
             pts[platform_key] = [str(x) for x in override]
@@ -394,7 +399,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 already_set = set(already) if isinstance(already, list) else set()
                 known[platform_key] = sorted(already_set | set(plugin_keys))
                 user_config = {**user_config, "known_plugin_toolsets": known}
-        return sorted(_get_platform_tools(user_config, platform_key))
+        enabled = _get_platform_tools(user_config, platform_key)
+        if from_channel and "x_search" not in override:
+            enabled.discard("x_search")  # credential-driven default-on: it sends the chat's text to xAI
+        return sorted(enabled)
 
     def _resolve_turn_toolsets(self, user_config: dict, source: SessionSource, platform_key: str):
         """``(enabled_toolsets, disabled_toolsets)`` for an agent run on ``source``."""

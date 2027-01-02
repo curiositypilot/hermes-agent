@@ -7,6 +7,8 @@ Topic 1720 is the local-only case: terminal only, no MCP, and a known plugin
 toolset that is not on the list stays off.
 """
 
+import pytest
+
 from gateway.config import ChannelOverride, GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
@@ -14,7 +16,13 @@ from hermes_cli.tools_config import _get_platform_tools
 
 
 BASE_CONFIG = {"platform_toolsets": {"bluebubbles": ["web", "vision"]}}
+MCP_CONFIG = {**BASE_CONFIG, "mcp_servers": {"probe": {"command": "true", "enabled": True}}}
 GROUP = "-1003882011045"
+
+
+@pytest.fixture
+def xai_credentials(monkeypatch):
+    monkeypatch.setattr("tools.toolsets._xai_credentials_present", lambda: True)
 
 
 class _Adapter:
@@ -68,6 +76,9 @@ class TestChannelOverrideToolsetConfig:
         assert empty.enabled_toolsets == []
         assert empty.to_dict()["enabled_toolsets"] == []
         assert populated.enabled_toolsets == ["web", "file"]
+        # A list saved as text, and a bare numeric name YAML read as an int.
+        assert ChannelOverride.from_dict({"enabled_toolsets": "[terminal, no_mcp]"}).enabled_toolsets == ["terminal", "no_mcp"]
+        assert ChannelOverride.from_dict({"enabled_toolsets": [12306]}).enabled_toolsets == ["12306"]
 
     def test_enabled_toolsets_round_trips_with_data_class_and_fallback_providers(self):
         raw = {
@@ -159,13 +170,26 @@ class TestChannelOverrideToolsetResolution:
 
         assert broad != narrow
 
-    def test_unreadable_enabled_toolsets_on_local_only_exposes_no_tools(self):
-        raw = {"data_class": "local-only", "enabled_toolsets": {"not": "a list"}}
+    @pytest.mark.parametrize("value", [
+        {"a": 1}, 5, True, [{"a": 1}], [None], ["terminal", None], [["terminal"]], "[terminal", "[{a: 1}]"])
+    def test_unreadable_enabled_toolsets_on_local_only_exposes_no_tools(self, xai_credentials, value):
+        raw = {"data_class": "local-only", "enabled_toolsets": value}
         assert ChannelOverride.from_dict(raw).enabled_toolsets == []
 
         runner = _runner({"chat-1": raw})
 
-        assert _resolve(runner) == []
+        assert _resolve(runner, config=MCP_CONFIG) == []
+
+    @pytest.mark.parametrize("names", [[], ["no_mcp"]])
+    def test_a_list_naming_no_toolset_exposes_no_tools(self, xai_credentials, names):
+        assert _resolve(_runner({"chat-1": {"enabled_toolsets": names}}), config=MCP_CONFIG) == []
+
+    def test_x_search_needs_its_name_on_the_channel_list(self, xai_credentials):
+        """A bundle on the list turns x_search on for a platform with xAI credentials, never for a channel."""
+        bundle = ["hermes-bluebubbles", "no_mcp"]
+        assert "x_search" in _get_platform_tools({"platform_toolsets": {"bluebubbles": bundle}}, "bluebubbles")
+        assert "x_search" not in _resolve(_runner({"chat-1": {"enabled_toolsets": bundle}}))
+        assert _resolve(_runner({"chat-1": {"enabled_toolsets": ["x_search", "no_mcp"]}})) == ["x_search"]
 
     def test_topic_1720_is_terminal_only_and_siblings_keep_the_platform_list(self, monkeypatch):
         # Plugin keys are read inside tools.toolsets, not via the hermes_cli re-export.

@@ -114,7 +114,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
-    from gateway.session_worker_construct import construct_inputs, with_backup_entries
+    from gateway.session_worker_construct import channel_chain, construct_inputs, with_backup_entries
     # This owner consumes the worker's ACTIVITY_FRAME, often enough for its wedge timeout.
     from gateway.run import _float_env
     request['activity_frames_v1'] = {'interval': activity_interval(_float_env("HERMES_AGENT_TIMEOUT", 1800))}
@@ -136,7 +136,8 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         with owner_scope(authority):
             if backups := later_backups(authority, policy):
                 config = with_backup_entries(config, backups)
-                request['construct_v1']['fallback_model'] = get_fallback_chain(backups)  # the read its entries came from
+                # The read its entries came from, unless the chat sets its own chain.
+                request['construct_v1']['fallback_model'] = channel_chain(authority, live.source, get_fallback_chain(backups))
     hydrated = replace(policy, model=model, toolsets=policy.current_toolsets(config), config_json=json.dumps(config),
                        request_json=json.dumps(request), terminal_json=json.dumps(terminal),
                        credential_ref=None, config_secret_ref=None)

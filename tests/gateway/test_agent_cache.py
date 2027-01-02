@@ -34,7 +34,7 @@ def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path
     frozen = {"compression": {"codex_responses_native": False}}
     policy = build_policy({"source": "gui", "cwd": str(tmp_path)}, frozen)
     runner = _make_runner()
-    runner._refresh_fallback_model = lambda: None
+    runner._fallback_chain_for = lambda source: None
     runner._idle_compact_after_for_source = lambda *_: 0
     ctx = SimpleNamespace(session_key="desktop", session_id="chat", source=None, _interrupt_depth=0,
                           user_config=frozen, enabled_toolsets=[])

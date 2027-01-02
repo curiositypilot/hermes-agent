@@ -110,3 +110,106 @@ def test_apply_fallback_chain_keeps_pinned_route_empty():
     assert agent._fallback_chain == []
     assert agent._fallback_model is None
     assert agent._fallback_index == 0
+
+
+def _channel_runner(tmp_path, monkeypatch, overrides, platform=None):
+    from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "fallback_providers:\n"
+        "  - provider: openrouter\n"
+        "    model: global/fallback\n"
+    )
+    runner = object.__new__(GatewayRunner)
+    runner._fallback_model = None
+    runner.config = GatewayConfig(platforms={platform or Platform.WHATSAPP: PlatformConfig(
+        enabled=True,
+        channel_overrides={cid: ChannelOverride.from_dict(ov) for cid, ov in overrides.items()},
+    )})
+    return runner
+
+
+def _source(chat_id, platform=None, thread_id=None):
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    return SessionSource(platform=platform or Platform.WHATSAPP, chat_id=chat_id, user_id="u1", thread_id=thread_id)
+
+
+GLOBAL = [{"provider": "openrouter", "model": "global/fallback"}]
+TERRA = [{"provider": "openai-codex", "model": "gpt-6.1-terra"}]
+
+
+def test_channel_fallback_providers_replace_the_global_chain_for_that_chat_only(tmp_path, monkeypatch):
+    runner = _channel_runner(tmp_path, monkeypatch, {
+        "capped@g.us": {"model": "sonnet", "fallback_providers": [*TERRA, {"provider": "x"}]},
+        "plain@g.us": {"model": "sonnet"},
+        "off@g.us": {"fallback_providers": []},
+    })
+
+    # Normalised like the global key: the entry without a model is dropped.
+    assert runner._fallback_chain_for(_source("capped@g.us")) == TERRA
+    assert runner._fallback_chain_for(_source("plain@g.us")) == GLOBAL
+    assert runner._fallback_chain_for(_source("dm@s.whatsapp.net")) == GLOBAL
+    assert runner._fallback_chain_for(_source("off@g.us")) is None
+    # The profile-wide slot stays the global chain; a channel chain never leaks into other chats.
+    assert runner._fallback_model == GLOBAL
+
+
+def test_cached_agent_refresh_keeps_the_channel_chain(tmp_path, monkeypatch):
+    """The per-turn refresh of a reused agent must not swap a channel's chain for the global one."""
+    from gateway.run import GatewayRunner
+
+    runner = _channel_runner(tmp_path, monkeypatch, {"capped@g.us": {"fallback_providers": TERRA}})
+    agent = SimpleNamespace(_fallback_chain=list(TERRA), _fallback_model=TERRA[0], _fallback_index=0,
+                            _fallback_activated=False, _rate_limited_until=0)
+
+    GatewayRunner._apply_fallback_chain_to_agent(agent, runner._fallback_chain_for(_source("capped@g.us")))
+
+    assert agent._fallback_chain == TERRA
+    assert agent._fallback_model == TERRA[0]
+
+
+def test_telegram_topic_thread_key_disables_fallback(tmp_path, monkeypatch):
+    """A Telegram topic routed to a local model by its thread-id key gets no cloud fallback; a
+    sibling topic of the same group keeps the profile chain."""
+    from gateway.config import Platform
+
+    tg = Platform.TELEGRAM
+    runner = _channel_runner(tmp_path, monkeypatch, {
+        "1720": {"provider": "custom:local", "model": "local.gguf", "fallback_providers": []},
+        "4003": {"system_prompt": "visual analysis"},
+    }, platform=tg)
+
+    assert runner._fallback_chain_for(_source("-1003882011045", tg, thread_id="1720")) is None
+    assert runner._fallback_chain_for(_source("-1003882011045", tg, thread_id="4003")) == GLOBAL
+
+def test_a_channel_chain_replaces_the_profile_one_when_the_login_fails(tmp_path, monkeypatch):
+    """The turn's route lookup walks a chain before any agent exists: a chat's ``[]`` holds there too. A
+    channel with its own provider never runs that route, so its ``[]`` must not fail the lookup."""
+    import pytest
+    from hermes_cli.auth import AuthError
+
+    runner = _channel_runner(tmp_path, monkeypatch, {
+        "off@g.us": {"fallback_providers": []},
+        "local@g.us": {"provider": "custom:local", "model": "local.gguf", "fallback_providers": []},
+    })
+
+    def resolve(requested=None, **_kwargs):
+        if requested != "openrouter":
+            raise AuthError("login expired", provider="nous")
+        return {"provider": "openrouter", "api_key": "sk-or-test-0123456789", "base_url": "https://openrouter.ai/api/v1"}
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", resolve)
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider",
+                        lambda provider, **_kwargs: {"provider": provider, "api_key": "local"})
+
+    def route(chat_id):
+        model, runtime = runner._resolve_session_agent_runtime(source=_source(chat_id))
+        return runtime["provider"], model
+
+    assert route("dm@s.whatsapp.net") == ("openrouter", "global/fallback")
+    assert route("local@g.us") == ("custom:local", "local.gguf")
+    with pytest.raises(RuntimeError, match="login expired"):
+        route("off@g.us")

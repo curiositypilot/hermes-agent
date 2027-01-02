@@ -420,7 +420,7 @@ class TestGatewayTurnRuntime:
         policy.current_service_tier.return_value = None
         policy.platform = "cli"
         policy.ignore_rules = True
-        authority = SimpleNamespace(runner=MagicMock(_refresh_fallback_model=None), persistence=None)
+        authority = SimpleNamespace(runner=MagicMock(_fallback_chain_for=None), persistence=None)
 
         side._side_agent(authority, policy, SimpleNamespace(route={}), "task-1")
 

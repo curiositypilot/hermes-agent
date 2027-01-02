@@ -30,7 +30,7 @@ def test_cold_review_inherits_memory_prompt_isolation(tmp_path, monkeypatch, iso
         _resolve_turn_agent_config=lambda *_a, **_k: {'model': 'fixture', 'runtime': {}},
         _resolve_session_reasoning_config=lambda **_k: None,
         _resolve_session_service_tier=lambda **_k: None,
-        _refresh_fallback_model=lambda: None)
+        _fallback_chain_for=lambda source: None)
     with cold.cold_review_parent(runner, SimpleNamespace(chat_id='chat'), 'key', 'session'):
         assert captured['skip_memory_prompt'] is isolated
         assert 'memory' in captured['enabled_toolsets']
