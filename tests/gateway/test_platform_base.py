@@ -685,7 +685,9 @@ class TestMediaDeliveryDefaultMode:
 
         denied = ["state.db", "state.db-wal", "state.db-shm", "kanban.db", "kanban.db-wal",
                   "sessions/20260101_abc.json", "browser-profile/Default/Cookies",
-                  "kanban/boards/team-a/kanban.db", "kanban/boards/team-a/kanban.db-wal"]
+                  "kanban/boards/team-a/kanban.db", "kanban/boards/team-a/kanban.db-wal",
+                  # A board moved behind a ``kanban.db`` link: its sidecars live beside the real file.
+                  "kanban/db/kanban.db", "kanban/db/kanban.db-wal"]
         allowed = ["kanban/boards/team-a/attachments/report.pdf", "adhoc_report.pdf", "logs/agent.log"]
         for rel in denied + allowed:
             path = hermes_dir / rel
