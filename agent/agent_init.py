@@ -1895,14 +1895,14 @@ def _inject_context_engine_tools(agent):
             logger.debug("Context engine on_session_start: %s", _ce_err)
 
 
-def _init_usage_state(agent):
+def _init_usage_state(agent, _agent_cfg):
     from agent.runtime_cwd import scope_terminal_cwd
-    # Prefer the session's explicitly adopted workspace (a Desktop session created under the
-    # spawn-time home pin records none; a picked/adopted one does — agent.session_cwd is set
-    # at build time and on every workspace move). TERMINAL_CWD is the launch fallback.
+    # Prefer the session's adopted workspace (none for a Desktop session created under the spawn-time home
+    # pin): agent.session_cwd is set at build time and on every move. TERMINAL_CWD is the launch fallback.
     working_dir = getattr(agent, "session_cwd", None) or scope_terminal_cwd() or None
     agent._subdirectory_hints = SubdirectoryHintTracker(
-        working_dir=working_dir, enabled=not agent.skip_context_files)
+        working_dir, enabled=not agent.skip_context_files,
+        pointers=is_truthy_value(cfg_get(_agent_cfg, "agent", "subdirectory_hint_pointers"), default=False))
     _set_defaults(agent, _USAGE_STATE)
 
 
@@ -2086,7 +2086,7 @@ def init_agent(
     _enforce_minimum_context(agent)
     _warn_nonagentic_hermes_model(agent)
     _inject_context_engine_tools(agent)
-    _init_usage_state(agent)
+    _init_usage_state(agent, _agent_cfg)
     _clamp_compressor_to_ollama_num_ctx(agent)
     _emit_compression_summary(agent, cs)
     _snapshot_primary_runtime(agent)

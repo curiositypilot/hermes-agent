@@ -29,7 +29,8 @@ def test_search_count_survives_hints_and_spillover():
     preview, more = generate_preview(body)
     assert more
     stored = _build_persisted_message(preview, more, len(body), "results.txt")
-    for content in (stored + hint, preview):
+    pointer = "\n\n[AGENTS.md in src/ (6.2 KB): read it before changing or running code there]"
+    for content in (stored + hint, stored + pointer, json.dumps(result.to_dict()) + pointer, preview):
         assert _summary("search_files", {}, content).endswith(" -> at least 2001 matches (truncated)")
     assert _summary("search_files", {}, "unknown" + hint).endswith(" -> ? matches")
 

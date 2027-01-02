@@ -44,7 +44,7 @@ Adding one: add an entry to `_RAW_INLINE_TOOL_EXECUTORS` there (no `if name == .
   a conversation; the ONLY context mutation is compression. Anything that must inject content
   mid-conversation rides a **user message or tool result**, never the system prompt: skill slash
   commands (`agent/skill_commands.py`) inject as a user message; subdirectory `AGENTS.md` hints
-  (`agent/subdirectory_hints.py`) append to the tool result (head+tail truncated past `_MAX_HINT_CHARS = 32_000`;
+  (`agent/subdirectory_hints.py`) append to the tool result (`agent.subdirectory_hint_pointers`: one line on a read, the file on an edit; head+tail truncated past `_MAX_HINT_CHARS = 32_000`;
   the truncation is logged, never queued as a chat status warning — `context_file_max_chars` does not raise that cap).
 - **Strict role alternation.** Never send two user or two assistant messages in a row. Stop gates and
   truncation continuation add a user row after the assistant row; a thinking-only truncation has no

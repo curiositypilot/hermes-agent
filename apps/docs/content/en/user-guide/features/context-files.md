@@ -67,6 +67,15 @@ This approach has two advantages over loading everything at startup:
 
 Each subdirectory is checked at most once per session. The discovery also walks up parent directories, so reading `backend/src/main.py` will discover `backend/AGENTS.md` even if `backend/src/` has no context file of its own.
 
+To spend fewer tokens on subfolders the agent only reads, turn on `agent.subdirectory_hint_pointers` (off by default):
+
+```yaml
+agent:
+  subdirectory_hint_pointers: true
+```
+
+Reading, searching or listing a subfolder then adds one line, such as `[AGENTS.md in backend/ (6.2 KB): read it before changing or running code there]`. The full file arrives once, with the first call that edits something there: `write_file`, `patch`, or a `terminal` command that changes files, such as `sed -i`, `git apply` or a `>` redirect. If the agent has already read the whole file, it is not sent again. Edits made through `execute_code` are not detected, so there the agent has only the line. The setting applies to sessions started after the change.
+
 :::info
 Subdirectory context files go through the same [security scan](#security-prompt-injection-protection) as startup context files. Malicious files are blocked.
 :::
@@ -138,7 +147,7 @@ Context files are loaded by `build_context_files_prompt()` in `agent/prompt_buil
 
 1. **Path extraction** — after each tool call, file paths are extracted from arguments (`path`, `workdir`, shell commands)
 2. **Ancestor walk** — the directory and up to 5 parent directories are checked (stopping at already-visited directories)
-3. **Hint loading** — if an `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` is found, it's loaded (first match per directory)
+3. **Hint loading** — if an `AGENTS.md`, `CLAUDE.md`, or `.cursorrules` is found, it's loaded (first match per directory). With `agent.subdirectory_hint_pointers` on, a call that edits nothing gets a one-line pointer instead
 4. **Security scan** — same prompt injection scan as startup files
 5. **Truncation** — capped at 32,000 characters per file (a fixed preview cap; `context_file_max_chars` and the model's context window do not change it). An oversized hint keeps its head/tail marker pointing at the full file and is logged, but does not raise the chat truncation warning that startup context files do
 6. **Injection** — appended to the tool result, so the model sees it in context naturally

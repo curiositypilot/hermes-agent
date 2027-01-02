@@ -322,20 +322,19 @@ def excerpt_running_turn(rows: list[Message], engine: Any) -> None:
             break
 
 
-# Opens each text the agent loop itself appends after a finished tool result (AGENTS.md hints from
-# ``subdirectory_hints``, loop warnings and repeat notices from ``tool_guardrails``, and the notices
-# ``plugin_live_notes`` puts on the next result: late LSP verdicts, plugin go-live, MCP reconcile).
+# Opens each text the agent loop appends after a finished tool result: ``subdirectory_hints``, ``tool_guardrails``
+# warnings and repeat notices, and ``plugin_live_notes`` (late LSP verdicts, plugin go-live, MCP reconcile).
 _LOOP_APPENDED_OPENERS = tuple(
     f"\n\n[{label}: " for label in (
         "Subdirectory context discovered", "Tool loop warning", "Tool loop hard stop", "Tool loop steer", "hermes note",
     )
 ) + (
-    "\n\n[SYSTEM NOTICE — iteration budget checkpoint] ",
-    "\n\n[SYSTEM NOTICE — run time budget nearly exhausted] ",
+    "\n\n[SYSTEM NOTICE — iteration budget checkpoint] ", "\n\n[SYSTEM NOTICE — run time budget nearly exhausted] ",
     "\n\nLSP diagnostics introduced by your earlier edit of ",
     "\n\n[System note: plugin ",
     "\n\n<system-reminder>\nMCP servers reconciled",
 )
+_HINT_POINTER = re.compile(r"\n\n\[[\w.]+ in [^\n]* KB\): read it before changing")  # a hint's one-line form
 
 
 # Every key an executor refusal can carry. A tool that ran adds its own (``bytes_written``, ``output``), so its text is not believed.
@@ -376,14 +375,15 @@ def without_loop_text(tool_name: str, content: str) -> str:
         body, end = json.JSONDecoder().raw_decode(content)
     except (ValueError, RecursionError):
         return content
-    if content.startswith(_LOOP_APPENDED_OPENERS, end) and _is_native_refusal(tool_name, body):
+    appended = content.startswith(_LOOP_APPENDED_OPENERS, end) or _HINT_POINTER.match(content, end)
+    if appended and _is_native_refusal(tool_name, body):
         return content[:end]
     return content
 
 
 def _search_fields(content: str) -> dict:
     # Project instructions are appended after dispatch, outside the result JSON.
-    body = content.partition("\n\n[Subdirectory context discovered: ")[0]
+    body = _HINT_POINTER.split(content.partition("\n\n[Subdirectory context discovered: ")[0], maxsplit=1)[0]
     if body.startswith("<persisted-output>\n"):
         preview = re.search(r"\nPreview \(first \d+ chars\):\n", body)
         if not preview:
