@@ -25,6 +25,7 @@ def dispatch_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr(dispatch, "_memory_pressure_level", lambda: "normal")
     monkeypatch.setattr(dispatch, "_restart_safe_worker_argv", lambda task, command: command)
+    monkeypatch.setattr(dispatch, "reap_ended_run_scopes", lambda conn: [])  # Fork: it asks the host's systemctl
     spawned = []
     monkeypatch.setattr("subprocess.Popen", lambda command, **kw: spawned.append(command) or SimpleNamespace(pid=424242))
     kb.create_board("work")

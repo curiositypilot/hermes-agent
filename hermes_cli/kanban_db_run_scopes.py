@@ -60,7 +60,7 @@ def turn_dispatch(argv: list[str], card: Mapping[str, Any]) -> GatewayChildDispa
     gateway. A supervised gateway that cannot create the scope refuses: never an uncapped turn."""
     try:
         return restart_safe_gateway_child_argv(
-            argv, unit_suffix=f"kanban-{card['task_id']}-run-{card['run_id']}-turn",
+            argv, unit_suffix=f"kanban-{card['task_id']}-run-{card.get('run_id')}-turn",
             require_restart_safe_scope=True, memory_max_bytes=configured_worker_memory_max_bytes())
     except RestartSafeScopeUnavailable as exc:
         raise AuthorityRefusal("scope_unavailable", detail=str(exc)) from exc

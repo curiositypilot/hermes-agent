@@ -126,7 +126,7 @@ def walk_init_fallback_chain(agent, entries: list[dict[str, Any]], *,
         except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError) as fb_exc:
             # Fork: the resolver's refusal types (AuthError and ProviderDenied included). Anything else,
             # notably AttributeError, is a bug and propagates.
-            logger.error("Init-time fallback entry %s failed: %s", fb_provider, fb_exc)
+            logger.debug("Init-time fallback entry %s failed: %s", fb_provider, fb_exc, exc_info=True)
             # A bare exception (``KeyError()``) stringifies empty; name its type instead.
             refused.append((fb_provider, str(fb_exc) or type(fb_exc).__name__))
             continue
