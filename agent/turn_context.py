@@ -1273,15 +1273,21 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
 
 def _memory_turn_start_and_prefetch(
     agent: Any, original_user_message: Any, turn_author: Optional[dict[str, Any]], previous_message: str,
+    *, memory_query: Optional[str] = None,
 ) -> str:
     """Notify memory providers of the new turn, then prefetch external memory once
     before the tool loop (skipped on trivial prompts with no semantic signal).
+    ``memory_query``, when set, replaces the turn text as what is searched (a cron
+    job's own recall setting, or its prompt instead of the assembled prompt).
+    A value starting with ``/`` is trivial, so nothing is searched.
     Returns the FULL recall, kept for the whole turn: every request judges what of it to send
     (``request_recall``), so a same-turn compaction that drops an earlier copy re-sends it.
     ``""`` when nothing was recalled."""
     if not agent._memory_manager:
         return ""
-    _query = _memory_query_text(original_user_message)
+    _message_text = _memory_query_text(original_user_message)
+    _override = memory_query.strip() if isinstance(memory_query, str) else ""
+    _query = _override or _message_text
     # The author rides along so a provider can attribute THIS turn, not whoever opened the session.
     _author = turn_author if isinstance(turn_author, dict) else {}
     with suppress(Exception):
@@ -1575,6 +1581,7 @@ def build_turn_context(
     install_safe_stdio, sanitize_surrogates, summarize_user_message_for_log, set_session_context,
     set_current_write_origin,
     title_user_message: Optional[str]=None,
+    memory_query: Optional[str]=None,
 ) -> TurnContext:
     """Run the once-per-turn setup and return the loop's input context.
 
@@ -1779,7 +1786,7 @@ def build_turn_context(
     _bind_interrupt_scope(agent)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
-        agent, original_user_message, turn_author, previous_user_message)
+        agent, original_user_message, turn_author, previous_user_message, memory_query=memory_query)
     # What the first request sends of it: judged on the prefix build_api_messages will replay.
     turn_recall = TurnRecall()
     _current_row = messages[current_turn_user_idx] if 0 <= current_turn_user_idx < len(messages) else None

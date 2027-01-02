@@ -1612,6 +1612,7 @@ def _run_conversation_turn(
     turn_author: Optional[dict[str, Any]] = None,
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
+    memory_query: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run a complete conversation with tool calling until completion; returns the result dict.
 
@@ -1659,6 +1660,7 @@ def _run_conversation_turn(
             set_session_context=set_session_context,
             set_current_write_origin=set_current_write_origin,
             title_user_message=title_user_message,
+            memory_query=memory_query,
         )
     except PreflightCompressionTimedOut as _preflight_timeout_exc:
         return _preflight_timeout_result(agent, _preflight_timeout_exc, conversation_history)
@@ -1771,6 +1773,7 @@ def run_conversation(
     title_user_message: Optional[str] = None,
     prelude: Optional[Prelude] = None,
     *, hold_silence_reply: bool = False,
+    memory_query: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
 
@@ -1816,6 +1819,7 @@ def run_conversation(
                 turn_author=turn_author,
                 title_user_message=title_user_message,
                 prelude=prelude,
+                memory_query=memory_query,
             )
         finally:
             from agent.turn_usage import flush_pending_moa_usage

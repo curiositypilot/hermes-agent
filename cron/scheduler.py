@@ -1869,8 +1869,8 @@ def _open_cron_session_db(job: dict):
 
 
 def _run_agent_with_watchdog(
-    agent, prompt: str, job: dict, job_id: str, job_name: str, task_id: str, cancel_event,
-    worker_state: Optional[dict] = None,
+    agent, prompt, job, job_id, job_name, task_id, cancel_event,
+    *, worker_state=None, memory_query: str | None = None,
 ) -> dict:
     """Run ``agent.run_conversation`` on a worker thread under the inactivity (not wall-clock)
     watchdog: default 600s, override HERMES_CRON_TIMEOUT, 0 = unlimited."""
@@ -1917,7 +1917,8 @@ def _run_agent_with_watchdog(
     # Carry scheduler-scoped ContextVar state (e.g. env passthrough) into the worker thread.
     _cron_context = contextvars.copy_context()
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, agent.run_conversation, prompt, task_id=task_id,
+        memory_query=memory_query)
     if worker_state is not None:
         worker_state["future"] = _cron_future
     _inactivity_timeout = False
@@ -2462,7 +2463,9 @@ def run_job(
 
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
+            worker_state=_worker_state,
+            memory_query=_cron_memory_query(job, extra_prompt),
+        )
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -4221,7 +4224,8 @@ from cron.scheduler_script import (
 )
 from cron.scheduler_prompt import (
     _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_SEPARATOR, _RESPONSE_FRAME, _RESPONSE_HEADING,
-    _RESPONSE_TERMINATOR, _block_and_pause_job, _blocked_result, _build_job_prompt, _guard_job_credential_exfil,
+    _RESPONSE_TERMINATOR, _block_and_pause_job, _blocked_result, _build_job_prompt,
+    _cron_memory_query, _guard_job_credential_exfil,
     NO_RESPONSE_PLACEHOLDER, _job_doc_header, _parse_wake_gate,
 )
 from cron.scheduler_preflight import (

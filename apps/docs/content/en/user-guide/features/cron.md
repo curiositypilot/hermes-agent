@@ -359,6 +359,7 @@ Notes:
 - `--add-skill` appends to the existing list without replacing it
 - `--remove-skill` removes specific attached skills
 - `--clear-skills` removes all attached skills
+- `--memory-query` sets what the job searches in memory before each run, instead of its prompt. A value starting with `/` (for example `/no-recall`) turns that search off. An empty string clears it, and the job prompt is searched again. The assembled prompt (other jobs' output, script stdout, skill text) is never the search text.
 
 ## Lifecycle actions
 

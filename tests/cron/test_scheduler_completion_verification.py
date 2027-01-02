@@ -28,7 +28,7 @@ class _FakeCronAgent:
     def __init__(self, *args, **kwargs):
         pass
 
-    def run_conversation(self, prompt, *, task_id):
+    def run_conversation(self, prompt, *, task_id, **_kwargs):
         return {
             "completed": True,
             "failed": False,

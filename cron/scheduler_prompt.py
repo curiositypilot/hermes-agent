@@ -59,6 +59,25 @@ def _job_skill_names(job: dict) -> list[str]:
     return [str(name).strip() for name in skills if str(name).strip()]
 
 
+def _cron_memory_query(job: dict, extra_prompt: Optional[str] = None) -> str:
+    """Text the memory search uses for this run.
+
+    A job's ``memory_query`` replaces the prompt. Otherwise the search uses the
+    job prompt plus a one-off manual extra, never the assembled prompt
+    (context from other jobs, script output, skill text). A value that starts
+    with ``/`` (the stored jobs use ``/no-recall``) is a slash command, which
+    the memory provider treats as having no signal and does not search.
+    """
+    override = job.get("memory_query")
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    prompt = str(job.get("prompt") or "")
+    extra = (extra_prompt or "").strip()
+    if extra:
+        return f"{prompt}\n\n{extra}" if prompt else extra
+    return prompt
+
+
 _MIN_CONTEXT_CHARS = 8000  # what each source keeps when a job reads from many
 
 _SELF_CONTEXT_INTRO = (

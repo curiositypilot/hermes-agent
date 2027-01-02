@@ -1004,6 +1004,10 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
     if a["interpreter"] is not None:
         # CLI-only lane like reasoning_effort; update_job trims, empty string clears.
         updates["interpreter"] = a["interpreter"]
+    if a.get("memory_query") is not None:
+        # User-owned recall text, same lane as reasoning_effort. Empty string clears.
+        # A leading "/" (for example /no-recall) makes the search a slash command, which is skipped.
+        updates["memory_query"] = a["memory_query"]
     # Re-validate the EFFECTIVE provider/base_url on EVERY update: a job persisted before
     # this guard may hold an unsafe pair, and editing an unrelated field must not leave it
     # schedulable. Merging this update over the stored job lets an operator remediate.
@@ -1242,6 +1246,7 @@ def cronjob(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None,
     jitter_seconds: Optional[int | str] = None,
+    memory_query: Optional[str] = None,
     approve: bool = False,
     raw_args: Optional[dict[str, Any]] = None,
     *, _owner_plugin: str | None = None,

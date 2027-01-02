@@ -196,6 +196,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--interpreter",
         help="Absolute or ~ path to a Python for a .py script / monitor script. "
             "Pass empty string to clear (back to Hermes' Python).")
+    cron_edit.add_argument("--memory-query", dest="memory_query",
+        help="What this job searches in memory before each run, instead of its "
+            "prompt. A value starting with / (for example /no-recall) turns the "
+            "search off. Pass an empty string to clear and search the prompt again.")
     cron_edit.add_argument("--timezone",
         help="IANA zone for this job's schedule. Pass empty string to clear the pin "
             "(back to the profile timezone); next_run_at is recomputed in the new zone.")
