@@ -889,6 +889,18 @@ def _construct_openai_client(agent, client_kwargs, base_url):
         raise RuntimeError(f"Failed to initialize OpenAI client: {e}") from e
 
 
+def _init_anthropic_or_fallback(agent, api_key, base_url, fallback_model, _provider_timeout):
+    """Fork: a key-less native Anthropic primary whose token is missing or benched walks the init-time
+    chain, as a key-less OpenAI-wire primary does (a managed worker whose route resolved to a fallback is
+    built exactly so). With no usable rung the original AuthError stands (rate-limit text, exit-75 requeue)."""
+    from hermes_cli.auth_constants import AuthError
+    try:
+        _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
+    except AuthError as exc:
+        if agent.provider != "anthropic" or api_key or not _build_on_init_fallback(agent, fallback_model, exc):
+            raise
+
+
 def _build_client(agent, api_key, base_url, fallback_model):
     # LLM client per wire mode (raw_codex=True: the main agent needs direct
     # responses.stream()). One provider/model timeout up front so every path applies it.
@@ -896,7 +908,7 @@ def _build_client(agent, api_key, base_url, fallback_model):
     agent._is_anthropic_oauth = False
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
     if agent.api_mode == "anthropic_messages":
-        _init_anthropic_client(agent, api_key, base_url, _provider_timeout)
+        _init_anthropic_or_fallback(agent, api_key, base_url, fallback_model, _provider_timeout)
     elif agent.provider == "moa":
         _init_moa_client(agent, api_key)
     elif agent.api_mode == "bedrock_converse":

@@ -420,7 +420,9 @@ class CLIAgentSetupMixin:
             if not _fb_provider or not _fb_model:
                 continue
             try:
-                from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+                from hermes_cli.fallback_config import fallback_entry_runtime_kwargs, skip_benched_entry
+                if skip_benched_entry(_fb, _fb_provider, _fb_model):
+                    continue
                 # target_model: the fallback entry names the model that will be sent; without it the
                 # ladder keys off config `default` (see _ensure_runtime_credentials, #112600).
                 runtime = resolve_runtime_provider(**fallback_entry_runtime_kwargs(_fb))
@@ -432,6 +434,7 @@ class CLIAgentSetupMixin:
                 render_notification(
                     lambda: _cprint(t("cli.startup.switching_to_fallback", reason=_why, provider=_fb_provider, model=_fb_model)),
                     platform="cli")
+                self._launch_model = getattr(self, "_launch_model", None) or getattr(self, "model", None)
                 self.requested_provider = _fb_provider
                 self.model = _fb_model
                 # reasoning_config follows the swap in _ensure_runtime_credentials (the only caller).

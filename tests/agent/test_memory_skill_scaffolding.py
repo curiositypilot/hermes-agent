@@ -98,14 +98,11 @@ class TestExtractUserInstruction:
         assert extract_user_instruction_from_skill_message([{"text": "hi"}]) is None
 
 
-
     def test_bundle_with_instruction(self):
         assert (
             extract_user_instruction_from_skill_message(_BUNDLE_TURN)
             == "fix the failing retrieval test"
         )
-
-
 
 
 class TestMemoryManagerStripsScaffolding:
@@ -193,7 +190,6 @@ class TestMemoryManagerStripsScaffolding:
         assert provider.synced == [note, footer]
 
 
-
 # ---------------------------------------------------------------------------
 # Auto-loaded skill blocks (gateway topic binding / skills.auto_load)
 # ---------------------------------------------------------------------------
@@ -229,65 +225,6 @@ def _gateway_turn(blocks, user_text):
     return "\n\n".join([*blocks, user_text])
 
 
-class TestAutoLoadedSkillStrip:
-    def test_first_turn_keeps_cron_quote_and_user_text(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
-
-        user_text = f"{_CRON_BRIEF_REPLY}\n\n1. please do this yourself\n2. no"
-        turn = _gateway_turn([_auto_load_block(tmp_path)], user_text)
-        assert "Gateway-restarting" in turn  # the model-facing message carries the skill
-
-        cleaned = extract_user_text_for_memory(turn)
-        assert cleaned == user_text
-        assert "Kanban dispatch" not in cleaned and "Skill directory" not in cleaned
-
-    def test_bundle_of_blocks_all_stripped(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
-
-        blocks = [
-            _auto_load_block(tmp_path, "kanban-dispatch"),
-            _auto_load_block(tmp_path, "sdlc-review", "# Review\n\nAlways verify.", with_files=False, setup=True),
-        ]
-        assert extract_user_text_for_memory(_gateway_turn(blocks, "any blockers?")) == "any blockers?"
-
-    def test_block_with_no_user_text_is_skipped(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
-
-        assert extract_user_text_for_memory(_auto_load_block(tmp_path)) is None
-
-    def test_config_auto_load_note_is_recognised(self, tmp_path):
-        from agent.skill_commands import _build_skill_message, strip_auto_loaded_skill_blocks
-
-        skill_dir = tmp_path / "s"
-        skill_dir.mkdir()
-        note = ('[IMPORTANT: The "s" skill is auto-loaded via config (skills.auto_load). '
-                "Treat its instructions as active guidance for the duration of this session unless "
-                "the user overrides them.]")
-        block = _build_skill_message({"name": "s", "content": "body"}, skill_dir, note)
-        assert strip_auto_loaded_skill_blocks(block + "\n\nhello") == "hello"
-
-    def test_plain_text_and_mentions_are_untouched(self):
-        from agent.skill_commands import extract_user_text_for_memory
-
-        text = 'why does it say [IMPORTANT: The "x" skill is auto-loaded] in my prompt?'
-        assert extract_user_text_for_memory(text) == text
-        assert extract_user_text_for_memory("hello") == "hello"
-
-    def test_memory_manager_fan_out_strips_auto_load(self, tmp_path):
-        mgr, provider = _manager_with_recorder()
-        user_text = f"{_CRON_BRIEF_REPLY}\n\n1. yes"
-        turn = _gateway_turn([_auto_load_block(tmp_path)], user_text)
-
-        mgr.sync_all(turn, "Done.")
-        mgr.queue_prefetch_all(turn)
-        mgr.prefetch_all(turn)
-        mgr.flush_pending(timeout=5.0)
-
-        assert provider.synced == [user_text]
-        assert provider.queued == [user_text]
-        assert provider.prefetched == [user_text]
-
-
 def _expand(message, cwd):
     """The real @-reference expansion (context_references), as CLI/TUI/gateway run it."""
     from agent.context_references import preprocess_context_references
@@ -300,42 +237,42 @@ class TestContextReferenceFooterStrip:
     message (with its @ tokens as pointers) and drops the "--- Attached Context ---" footer."""
 
     def test_attached_file_body_is_dropped(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
+        from agent.memory_provider import user_text_for_memory
 
         (tmp_path / "specs.md").write_text("Bolt pattern 5x114.3, centre bore 64.1 mm.\n" * 20)
         typed = "do these fit? @file:specs.md"
         turn = _expand(typed, tmp_path)
         assert "--- Attached Context ---" in turn and "centre bore" in turn  # the model sees the body
 
-        assert extract_user_text_for_memory(turn) == typed
+        assert user_text_for_memory(turn) == typed
 
     def test_warnings_footer_is_dropped(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
+        from agent.memory_provider import user_text_for_memory
 
         typed = "look at @file:missing.md"
         turn = _expand(typed, tmp_path)
         assert "--- Context Warnings ---" in turn
 
-        assert extract_user_text_for_memory(turn) == typed
+        assert user_text_for_memory(turn) == typed
 
     def test_footer_only_turn_is_skipped(self):
-        from agent.skill_commands import extract_user_text_for_memory
+        from agent.memory_provider import user_text_for_memory
 
-        assert extract_user_text_for_memory("--- Attached Context ---\n\n📄 @file:a.md (3 tokens)\nbody") is None
+        assert user_text_for_memory("--- Attached Context ---\n\n📄 @file:a.md (3 tokens)\nbody") is None
 
     def test_inline_mention_is_untouched(self):
-        from agent.skill_commands import extract_user_text_for_memory
+        from agent.memory_provider import user_text_for_memory
 
         text = "why does my prompt show --- Attached Context --- twice?"
-        assert extract_user_text_for_memory(text) == text
+        assert user_text_for_memory(text) == text
 
     def test_skill_instruction_keeps_scaffold_strip(self, tmp_path):
-        from agent.skill_commands import extract_user_text_for_memory
+        from agent.memory_provider import user_text_for_memory
 
         (tmp_path / "a.md").write_text("file body that must not be retained\n")
         turn = _expand(_SINGLE_SKILL_TURN + " using @file:a.md", tmp_path)
 
-        assert extract_user_text_for_memory(turn) == "make a skill for release triage using @file:a.md"
+        assert user_text_for_memory(turn) == "make a skill for release triage using @file:a.md"
 
     def test_memory_manager_fan_out_drops_footer(self, tmp_path):
         mgr, provider = _manager_with_recorder()

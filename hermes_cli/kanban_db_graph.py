@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_triage.hold import is_loop_parked, release_loop_park
 
@@ -22,6 +22,24 @@ def inherit_creator_origin(
         (creator_task_id, task_id),
     )
     _inherit_notify_subs(conn, task_id, (creator_task_id,), created_at=created_at)
+
+
+def resolve_priority(
+    conn: sqlite3.Connection, priority: Optional[int], parents: Iterable[str], creator_task_id: Optional[str],
+) -> tuple[int, str]:
+    """Fork: ``(priority, source)`` of a new card. An unset priority is the highest of its parents, else one
+    below the card whose worker creates it (floor 0), else 0."""
+    if priority is not None:
+        return priority, "explicit"
+    parent_ids = tuple(parents)
+    if parent_ids:
+        marks = ",".join("?" for _ in parent_ids)
+        row = conn.execute(f"SELECT COALESCE(MAX(priority), 0) AS p FROM tasks WHERE id IN ({marks})", parent_ids).fetchone()
+        return int(row["p"] or 0), "parents"
+    creator = conn.execute("SELECT priority FROM tasks WHERE id = ?", (creator_task_id,)).fetchone() if creator_task_id else None
+    if creator is not None:
+        return max(int(creator["priority"] or 0) - 1, 0), "creator"
+    return 0, "default"
 
 
 def initial_task_state(

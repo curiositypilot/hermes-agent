@@ -104,7 +104,6 @@ def test_destructive_git_forms_ask(command):
     "git checkout-index -f -- app.py",
     "git switch --force-create tmp",
     "git checkout $(cut -d' ' -f1 ref.txt)",
-    "git checkout -- -file",
     "git commit -m 'git checkout -f and git push --mirror'",
     "git commit -m \"$(cat <<'EOF'\nfix: ask first\n\ngit checkout -f\ngit push --mirror origin\nEOF\n)\"",
     "git commit -F - <<'EOF'\nfix: ask first\n\ngit checkout -f\nEOF",

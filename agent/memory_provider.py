@@ -112,22 +112,6 @@ def is_low_signal_prompt(text: Optional[str]) -> bool:
     return len(_WORD_RE.findall(stripped)) <= LOW_SIGNAL_MAX_WORDS
 
 
-# Fork: turns the runtime injected (process completion, delegation results), not typed by a person.
-SYNTHETIC_PROMPT_RE = re.compile(
-    r"^\s*(?:\[IMPORTANT: Background process |\[IMPORTANT: Shell hook wake\.|"
-    r"\[ASYNC (?:DELEGATION )?(?:BATCH )?COMPLETE\b|"
-    r"A background fan-out of \d+ subagent\(s\) you dispatched earlier has finished\.|"
-    r"A background subagent you dispatched earlier has finished\.)",
-    re.IGNORECASE,
-)
-
-
-def is_synthetic_prompt(text: Optional[str]) -> bool:
-    """Recall keyed on a runtime notice returns nothing useful, and its external round-trip can leave
-    a stuck prefetch thread that skips the next human turn."""
-    return bool(text) and bool(SYNTHETIC_PROMPT_RE.match(text))
-
-
 # Fork: delegation notices ``is_runtime_user_text`` leaves out (it covers process notices and hook wakes).
 _DELEGATION_NOTICE_RE = re.compile(
     r"\s*(?:\[ASYNC DELEGATION\b|A background (?:fan-out of \d+ subagent\(s\)|subagent) you dispatched earlier has finished\.)",

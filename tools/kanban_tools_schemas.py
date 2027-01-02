@@ -442,8 +442,8 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Dispatcher tiebreaker. Higher = picked sooner "
-                "when multiple ready tasks share an assignee."
+                "Priority 0-3, higher is picked sooner. Omit to inherit the highest parent "
+                "priority, or one below your own card for a follow-up without parents."
         )),
         "workspace_kind": {
             "type": "string",

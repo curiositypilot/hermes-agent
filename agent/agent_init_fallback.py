@@ -46,18 +46,22 @@ def allowed_fallback_entries(agent, fallback_model) -> list[dict[str, Any]]:
         ProviderDenied, assert_fallback_allowed, assert_provider_allowed, current_data_class)
     from hermes_cli.fallback_config import drop_chat_only_entries, fallback_disabled
     entries = _fallback_entries(fallback_model)
-    if entries and (_kanban_pinned_route() or fallback_disabled()):
+    # Read by ``raise_init_provider_unresolved``: the chain is empty by policy, not by configuration.
+    agent._init_fallback_suppressed = _kanban_pinned_route() or fallback_disabled()
+    if entries and agent._init_fallback_suppressed:
         logger.info("fallback disabled (%s): %d entries dropped",
                     "pinned Kanban route" if _kanban_pinned_route() else "--no-fallback", len(entries))
         return []
     data_class, allowed = current_data_class(), []
-    for entry in drop_chat_only_entries(entries, platform=getattr(agent, "platform", None)):
+    offered = drop_chat_only_entries(entries, platform=getattr(agent, "platform", None))
+    for entry in offered:
         try:  # the asserting form: each refusal is recorded on the card
             assert_provider_allowed(entry["provider"], data_class, phase="fallback")
             assert_fallback_allowed(entry["provider"], data_class)
         except ProviderDenied:
             continue
         allowed.append(entry)
+    agent._init_fallback_suppressed |= bool(offered) and not allowed
     return allowed
 
 
@@ -119,8 +123,10 @@ def walk_init_fallback_chain(agent, entries: list[dict[str, Any]], *,
                 fb["provider"], model=fb["model"], raw_codex=True,
                 explicit_base_url=fb.get("base_url"), explicit_api_key=resolve_entry_api_key(fb),
             )
-        except Exception as fb_exc:
-            logger.debug("Init-time fallback entry %s failed: %s", fb_provider, fb_exc, exc_info=True)
+        except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError) as fb_exc:
+            # Fork: the resolver's refusal types (AuthError and ProviderDenied included). Anything else,
+            # notably AttributeError, is a bug and propagates.
+            logger.error("Init-time fallback entry %s failed: %s", fb_provider, fb_exc)
             # A bare exception (``KeyError()``) stringifies empty; name its type instead.
             refused.append((fb_provider, str(fb_exc) or type(fb_exc).__name__))
             continue
@@ -194,6 +200,11 @@ def raise_init_provider_unresolved(agent, refused) -> NoReturn:
         # Explicit non-OpenRouter provider with no creds and no usable fallback: fail fast.
         from agent.auxiliary_unavailable import ProviderNotConfiguredError, missing_provider_credentials_message
         raise ProviderNotConfiguredError(missing_provider_credentials_message(_explicit))
+    if _explicit == "openrouter" and not _pool_exhausted and agent._init_fallback_suppressed:
+        from agent.auxiliary_unavailable import ProviderNotConfiguredError
+        raise ProviderNotConfiguredError(
+            "Provider 'openrouter' has no API key. Set OPENROUTER_API_KEY and retry. "
+            "This route cannot fall back to another provider.")
     from agent.auxiliary_unavailable import ProviderNotConfiguredError, no_provider_message_for_profile
     raise ProviderNotConfiguredError(no_provider_message_for_profile() or (
         "No LLM provider configured. Run `hermes model` to "
