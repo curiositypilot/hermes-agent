@@ -69,6 +69,8 @@ def _untracked_files(cwd: str, paths: list[str] | None = None) -> list[str]:
     ``git diff`` is repo-wide, so from a subdirectory files elsewhere in the worktree went missing;
     ``:/`` (top magic) widens it to the whole worktree, user ``paths`` narrow it like the diff."""
     code, out = _run(["ls-files", "--others", "--exclude-standard", "--full-name", "--", *(paths or [":/"])], cwd)
+    if code == _REFUSED:
+        raise _Refused
     return [line for line in out.splitlines() if line.strip()] if code == 0 else []
 
 

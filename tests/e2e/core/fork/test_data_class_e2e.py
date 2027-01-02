@@ -1,22 +1,20 @@
-"""Fork-patch smoke: ``--data-class`` (Kanban card, cron job) provider policy through a real turn.
+"""Fork-patch smoke: ``--data-class`` (Kanban card) provider policy through a real turn.
 
 Regression for intake t_a0cb6cce. The class is enforced inside the turn: ``agent/agent_init_fallback.py``
 ``_init_fallback_chain`` drops every fallback entry the class refuses (and records a
-``provider_denied`` card event), ``agent/chat_completion_helpers.py`` re-checks at activation. Two
-seams carry the class into that turn, and the unit tests call neither through a real process:
+``provider_denied`` card event), ``agent/chat_completion_helpers.py`` re-checks at activation. One
+seam carries the class into that turn, and the unit tests do not call it through a real process:
 
 * Kanban: the turn runs in the profile owner's managed worker, and ``gateway/session_kanban.py``
   ``bind_worker_context`` binds the card's class there from its task row. Before that, the worker
   inherited the owner daemon's env, and a daemon cold-started by an ``internal`` card's client kept
   ``HERMES_DATA_CLASS=internal`` (``DAEMON_STRIPPED_ENV`` did not list it), which wins over the row:
   a later ``confidential`` card in that daemon fell back cross-vendor.
-* Cron: ``cron/scheduler.py`` ``_CronRunScope`` binds the job's class as a ContextVar inside the
-  daemon's ``run_job``.
 
 Warm-gateway rule (every fork e2e, see ``test_no_fallback_e2e.py``): the classed turn must hit a
-daemon that was started WITHOUT it. A flagless control (a card or ``-z`` turn) runs first, reaches
+daemon that was started WITHOUT it. A flagless control card runs first, reaches
 the fallback (the fixture bites) and auto-starts the daemon; the daemon is proven live, and only
-then the ``confidential`` card or job runs in the same home.
+then the ``confidential`` card runs in the same home.
 
 Fixture: a primary that answers every request with 404 ``model_not_found``, one ``custom``
 fallback, and a ``confidential`` class that allows ``custom`` but sets ``fallback: false``; primary
@@ -62,7 +60,6 @@ POLICIES = {
 }
 
 _TASK_RE = re.compile(r"work kanban task \(?(t_[0-9a-f]+)")
-_JOB_RE = re.compile(r"Created job: (\S+)")
 
 
 def _dead_primary() -> FakeChatVariantServer:
@@ -166,69 +163,3 @@ def test_kanban_card_data_class_refuses_fallback_through_warm_owner(tmp_path) ->
         finally:
             board.kill_workers()
             _stop_board_gateway(board)
-
-
-# Cron ------------------------------------------------------------------------------------------
-
-
-def _run(h: Home, *argv: str) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(hermes_argv(*argv), cwd=h.project, env=h.env(), capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=TURN_BUDGET,
-                              stdin=subprocess.DEVNULL, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise HarnessError(f"hermes {argv!r} still running after {TURN_BUDGET}s") from exc
-
-
-def _describe(p: subprocess.CompletedProcess) -> str:
-    return f"exit={p.returncode}\nstdout={p.stdout[-1500:]!r}\nstderr={p.stderr[-3000:]}"
-
-
-def _with_canary(srv, canary: str) -> int:
-    return sum(1 for body in srv.main_requests() if canary in str(body.get("messages")))
-
-
-def _cron_job(h: Home, canary: str, name: str, *extra: str) -> str:
-    created = _run(h, "cron", "create", "1d", canary, "--name", name, "--deliver", "local", *extra)
-    hit = _JOB_RE.search(created.stdout)
-    assert created.returncode == 0 and hit, f"cron create {name} failed\n{_describe(created)}"
-    return hit.group(1)
-
-
-@pytest.mark.skip(reason="cron data_class is postponed with the cron area; re-enable with the cron port")
-def test_cron_job_data_class_refuses_fallback_through_warm_gateway(tmp_path) -> None:
-    with _dead_primary() as primary, FakeLLMServer(default_text=FALLBACK_TEXT) as fallback:
-        cfg = custom_chat_config(primary.base_url)
-        cfg["fallback_providers"] = [_fallback_entry(fallback.base_url)]
-        cfg["kanban"] = {"data_policies": POLICIES}
-        h = Home(tmp_path).write(cfg, {"OPENAI_API_KEY": "sk-fake"})
-        try:
-            # (a) flagless control turn: the fixture bites and the turn auto-starts the gateway.
-            control = _run(h, "-z", "CANARY-PROMPT say hi")
-            assert control.returncode == 0 and FALLBACK_TEXT in control.stdout, (
-                f"flagless control turn did not reach the fallback (fixture does not bite)\n{_describe(control)}")
-            pid = wait_until(lambda: live_gateway_pid_for_home(h.hermes_home), GATEWAY_LIVE_BUDGET,
-                             "a live gateway for the home after the flagless control turn")
-
-            # (b) classless cron job: still reaches the fallback through the warm gateway.
-            canary_a = "CRON-CANARY-A-7c1e say hi"
-            job_a = _cron_job(h, canary_a, "dc-control")
-            ran_a = _run(h, "cron", "run", job_a, "--inline")
-            assert ran_a.returncode == 0 and _with_canary(fallback, canary_a) >= 1, (
-                f"classless cron job did not reach the fallback\n{_describe(ran_a)}")
-
-            # (c) confidential cron job: primary only, no fallback, and the run is not a success.
-            canary_b = "CRON-CANARY-B-9d2f say hi"
-            job_b = _cron_job(h, canary_b, "dc-confidential", "--data-class", "confidential")
-            ran_b = _run(h, "cron", "run", job_b, "--inline")
-            n_fallback = _with_canary(fallback, canary_b)
-            assert n_fallback == 0, (
-                f"confidential cron job through warm gateway pid {pid} was answered by fallback_providers "
-                f"({n_fallback} fallback requests)\n{_describe(ran_b)}")
-            assert _with_canary(primary, canary_b) >= 1, f"confidential job never reached the primary\n{_describe(ran_b)}"
-            assert ran_b.returncode != 0 and "succeeded" not in ran_b.stdout, (
-                f"confidential cron job was reported succeeded with its primary dead\n{_describe(ran_b)}")
-            assert live_gateway_pid_for_home(h.hermes_home) == pid, "the warm gateway was replaced during the cron runs"
-        finally:
-            subprocess.run(hermes_argv("gateway", "stop"), cwd=h.project, env=h.env(), capture_output=True,
-                           text=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
