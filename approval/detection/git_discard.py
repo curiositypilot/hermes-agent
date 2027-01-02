@@ -72,7 +72,7 @@ def _overwrites_edits(subcommand: str, args: list[str]) -> str | None:
     if subcommand != "restore" or not args:
         return None
     options = args[:args.index("--")] if "--" in args else args
-    short = "".join(re.match(r"-([a-zA-Z]*)", arg).group(1).split("s")[0] for arg in options if re.match(r"-[a-zA-Z]", arg))
+    short = "".join(m.group(1).split("s")[0] for arg in options if (m := re.match(r"-([a-zA-Z]+)", arg)))
     staged, worktree = "--staged" in options or "S" in short, "--worktree" in options or "W" in short
     return RESTORE_DESCRIPTION if worktree or not staged else None
 
