@@ -9,6 +9,7 @@ agent, title and review threads; the agent package stays gateway-agnostic.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Optional
 
@@ -53,25 +54,23 @@ def channel_data_class_scope(runner: Any, source: Any, inner):
     return _bound_scope(inner, label) if label else inner
 
 
-def async_channel_data_class_scope(runner: Any, source: Any, inner):
-    """``async with`` twin of :func:`channel_data_class_scope`."""
-    label = channel_data_class(runner, source)
-    return _async_bound_scope(inner, label) if label else inner
+@asynccontextmanager
+async def async_channel_data_class_scope(runner: Any, source: Any, inner):
+    """``async with`` twin of :func:`channel_data_class_scope`. A routed chat's override is in its own
+    profile's config.yaml, so the lookup runs off the event loop."""
+    label = await asyncio.to_thread(channel_data_class, runner, source)
+    async with inner:
+        token = bind_data_class(label) if label else None
+        try:
+            yield
+        finally:
+            if token is not None:
+                reset_data_class(token)
 
 
 @contextmanager
 def _bound_scope(inner, label: str):
     with inner:
-        token = bind_data_class(label)
-        try:
-            yield
-        finally:
-            reset_data_class(token)
-
-
-@asynccontextmanager
-async def _async_bound_scope(inner, label: str):
-    async with inner:
         token = bind_data_class(label)
         try:
             yield

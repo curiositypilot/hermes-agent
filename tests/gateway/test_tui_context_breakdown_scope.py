@@ -664,7 +664,7 @@ def test_an_idle_named_provider_launched_on_its_own_url_keeps_that_endpoints_win
     model, launch, entry = 'gpt-6-sol', 'https://launch.example/v1', 'https://entry.example/v1'
     config = {'model': {'default': model, 'provider': 'mygw', 'base_url': launch},
               'providers': {'mygw': {'name': 'mygw', 'base_url': entry, 'api_key': 'none'}}}
-    policy = SimpleNamespace(request_json=json.dumps({'base_url': launch}),
+    policy = SimpleNamespace(request_json=json.dumps({'base_url': launch}), no_fallback=False,
                              effective=lambda authority, secrets=True: (config, model))
     runtime, _ = route_runtime(policy, config, model, 'synthetic-key')
     assert runtime['base_url'].rstrip('/') == launch

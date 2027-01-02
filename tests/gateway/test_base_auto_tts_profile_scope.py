@@ -49,7 +49,8 @@ class _Adapter(BasePlatformAdapter):
 def _multiplexed_runner(profile_home: Path) -> SimpleNamespace:
     """The runner surface the adapter's delivery path reads, with the REAL scope resolvers."""
     runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True),
-                             _resolve_profile_home_for_source=lambda _source: profile_home)
+                             _resolve_profile_home_for_source=lambda _source: profile_home,
+                             _channel_override_for=lambda _source: None)
     for name in ("_profile_scope_key_for_source", "_async_profile_scope_for_source",
                  "_media_delivery_scope_for_source"):
         setattr(runner, name, getattr(GatewayRunner, name).__get__(runner))

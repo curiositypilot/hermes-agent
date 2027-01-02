@@ -117,13 +117,13 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `approvals.discord_prompt_timeout` | `300` |  |  | [Discord](../user-guide/messaging/discord.md) |
 | `approvals.mcp_reload_confirm` | `true` |  |  | [MCP (Model Context Protocol)](../user-guide/features/mcp.md) |
 | `approvals.mode` | `"smart"` |  | `--yolo` | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
+| `approvals.protected_checkouts` | unset |  |  | [Security](../user-guide/security.md) |
 | `approvals.shared_chat_always` | `true` |  |  | [Security](../user-guide/security.md) |
 | `approvals.single_query_mode` | `"deny"` |  |  | [Agents](../user-guide/bot-mode.md) |
 | `approvals.smart_policy` | empty |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `approvals.timeout` | `300` |  |  | [ACP Host Integration](../user-guide/features/acp.md) |
 | `approvals.tools` | empty |  |  | [Hermes Desktop](../user-guide/desktop.md) |
 | `approvals.unattended_mode` | `"deny"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
-| `approvals.protected_checkouts` | `[~/.hermes]` |  |  | [Security](../user-guide/security.md) |
 
 ## attachments [#attachments]
 
@@ -802,7 +802,14 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `kanban.auto_decompose` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.auto_decompose_per_tick` | `3` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.auto_subscribe_on_create` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
-| `kanban.data_policies` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.confidential.auxiliary` | `"same_provider_or_fail"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.confidential.fallback` | `false` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.confidential.providers` | `["anthropic", "openai-codex"]` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.internal.auxiliary` | `"any"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.internal.fallback` | `true` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.classes.internal.providers` | `"any"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.default` | `"internal"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
+| `kanban.data_policies.tenant_defaults.work` | `"confidential"` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.default_assignee` | empty |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
 | `kanban.dispatch_in_gateway` | `true` |  |  | [Kanban Multi-Gateway Deployment](../user-guide/features/kanban-multi-gateway.md) |
 | `kanban.dispatch_interval_seconds` | `60` |  |  | [Kanban (Multi-Agent Board)](../user-guide/features/kanban.md) |
@@ -937,6 +944,8 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 
 | Setting | Default | Environment | Flag | Explained in |
 |---|---|---|---|---|
+| `memory.external_prefetch_timeout_seconds` | `8.0` |  |  |  |
+| `memory.kanban_external_prefetch_timeout_seconds` | `0` |  |  |  |
 | `memory.memory_char_limit` | `2200` |  |  | [Memory in Plain English](../getting-started/memory-explained.md) |
 | `memory.memory_enabled` | `true` |  |  | [Persistent Memory](../user-guide/features/memory.md) |
 | `memory.nudge_interval` | `10` |  |  | [Event Hooks](../user-guide/features/hooks.md) |

@@ -764,7 +764,24 @@ hermes kanban route t_abcd                 # which model the card would get, and
 
 ### Data class
 
-`--data-class` names the policy that limits which providers a card may reach. Classes live in `kanban.data_policies`. A child card is never looser than its parents, and an unknown class is refused.
+`--data-class` names the policy that limits which providers a card may reach. Classes live in `kanban.data_policies`. A child card is never looser than its parents, and an unknown class is refused. These are the defaults:
+
+```yaml
+kanban:
+  data_policies:
+    default: internal               # class of a card that sets none
+    tenant_defaults:
+      work: confidential            # class of a tenant's cards that set none
+    classes:
+      internal:
+        providers: any
+        fallback: true
+        auxiliary: any
+      confidential:
+        providers: [anthropic, openai-codex]
+        fallback: false             # never switch to another provider
+        auxiliary: same_provider_or_fail
+```
 
 ### Worker memory limit
 

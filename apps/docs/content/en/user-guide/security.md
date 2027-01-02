@@ -241,6 +241,15 @@ Like the rest of the approval config, changes take effect immediately (the confi
 Deny rules are a shell-command policy, not a complete shell interpreter or an OS capability sandbox. Normalization does not resolve arbitrary variables (including GNU `env -S` `${NAME}` expansion), aliases, functions, renamed binaries, scripts, interpreter programs, or every shell/launcher grammar (for example, case-pattern syntax, clustered launcher options, or options embedded inside an `env -S` string). Do not use a basename deny rule as a guarantee that a capability cannot be reached by other means. For containment, use OS permissions and an isolated backend with appropriately restricted mounts, credentials, and network access. This matching behavior does not change the configured approval mode or the empty-deny-list default.
 :::
 
+### Protected Checkouts (`approvals.protected_checkouts`)
+
+Git commands that overwrite or discard uncommitted work (`checkout`, `restore`, `stash`, `reset --hard`, `clean`) are refused in these checkouts before any approval, so `mode: off` and `--yolo` do not bypass it. Nested repositories and worktrees below them stay free.
+
+```yaml
+approvals:
+  protected_checkouts: ["~/.hermes"]   # unset = the Hermes home when it is a git checkout; [] = off
+```
+
 ### Per-Tool Approval Policy (`approvals.tools`)
 
 Command globs cover the terminal, but the agent has many other tools: `send_message`, `write_file`, browser automation, every connected MCP tool. `approvals.tools` sets a permission level per tool: **allow** (default), **ask** (pause for your approval before every run), or **deny** (never).

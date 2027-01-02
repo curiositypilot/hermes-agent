@@ -244,7 +244,7 @@ def test_no_protection_reaches_the_provider():
 
 def test_other_routes_never_derive_the_protection():
     plugin = "Old note:\n" + build_memory_context_block(C149)
-    turn = _turn(A, A, "which channel?", plugin, native=False)
+    turn = _turn(A, A, "which channel now?", plugin, native=False)
     turn.agent.api_mode = "chat_completions"
     wire = _wire(turn)
     assert not any(k.startswith("_recall") for m in wire for k in m) and not any(k.startswith("_recall") for k in vars(turn.agent))

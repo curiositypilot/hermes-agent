@@ -927,7 +927,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
         raise _checkpoint_blocked("codex_app_server owns the authoritative thread and compacts it "
                                   "without a truthful pre-compaction transcript boundary")
     from agent.auxiliary_client import _assert_provider_in_data_class
-    _assert_provider_in_data_class(agent.provider, agent.base_url, phase="main")
+    _assert_provider_in_data_class(getattr(agent, "provider", None), getattr(agent, "base_url", None), phase="main")
 
     _ensure_codex_session(agent, messages)
     try:

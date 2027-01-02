@@ -22,22 +22,6 @@ KANBAN_DEFAULTS = {
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         "auto_subscribe_on_create": True,
-        # Origin push: `hermes kanban create` run from a gateway chat turn subscribes that chat
-        # in 'origin' mode. The gateway notifier then wakes the chat once when the whole batch
-        # (cards created in one chat turn) is done, once when the rest of it is stuck with
-        # finished cards not reported yet, and at once when a card (or a child) blocks or gives
-        # up. Progress starts no turn. Never a per-card passive ping.
-        "origin_push": {
-            "enabled": True,
-            # Stall wakes (dispatcher tick): a chat card ready and unclaimed this long ...
-            "stall_ready_minutes": 30,
-            # ... (waiting for a free worker slot does not count until it is ready this long) ...
-            "stall_queued_minutes": 720,
-            # ... or running this long with no comment, noted heartbeat or child card for
-            # stall_quiet_minutes. Bare heartbeats are automatic and never count as progress.
-            "stall_running_minutes": 60,
-            "stall_quiet_minutes": 30,
-        },
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,
@@ -56,36 +40,9 @@ KANBAN_DEFAULTS = {
         # early failure evidence from long-running workers.
         "worker_log_rotate_bytes": 2 * 1024 * 1024,
         "worker_log_backup_count": 1,
-        # Toolsets a dispatcher-spawned worker never gets, subtracted from the assignee's CLI
-        # selection at spawn and again at schema assembly. Workers run headless: `clarify` has
-        # nobody to answer and the browser vault needs a user-side unlock/consent prompt. MCP
-        # server names work too ("granola" meeting notes: 8k schema chars per worker turn, no
-        # worker use); a name the profile does not enable is a no-op.
-        "worker_disabled_toolsets": ["clarify", "browser_vault", "granola"],
-        # Extra tools deferred only inside a dispatcher-owned worker
-        # (tool_search.py effective_defer_tools, gated on owned_kanban_task()); [] turns it off.
-        "worker_defer_tools": ["delegate_task", "session_search"],
-        # How a dispatcher-owned worker's tool_search lists its deferred tools: "names" lists
-        # names only and drops the connected-apps sentence (workers call tool_describe by exact
-        # name; descriptions cost ~800 tok per run); "auto" keeps the chat listing (full lines,
-        # degrading to names past the budget). Chat and cron sessions always use "auto".
-        "worker_tool_listing": "names",
-        # Skill categories a dispatcher-owned worker sees with descriptions in the skills index
-        # (agent/system_prompt.py _skills_prompt, gated on owned_kanban_task()); every other
-        # category becomes one names-only line, so each skill stays loadable by name. These are
-        # the categories workers loaded in 7 d (2026-11, t_60b5f1cc) plus two one-skill
-        # categories where names-only saves nothing. [] shows every category in full.
-        "worker_skill_categories": [
-            "devops", "dogfood", "hardware", "note-taking", "software-development",
-            "autonomous-ai-agents", "web",
-        ],
-        # System prompt of a dispatcher-owned worker (agent/kanban_worker_protocol.py
-        # lean_worker_prompt): "lean" drops SOUL.md and the skills index and puts a two-line
-        # preamble (ask before external actions, privacy, plain handoff summaries) plus SOUL.md's
-        # Voice section in SOUL's place, ~2.3k tok/call less; "full" keeps both. Chat, cron and
-        # delegate prompts are unaffected. An unknown value warns and uses this default. Context
-        # ablation eval t_6fcfe5a4 / t_f075a398 / t_5f7e4221.
-        "worker_prompt": "lean",
+        # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
+        # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
+        "orchestrator_profile": "",
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",
@@ -195,10 +152,6 @@ KANBAN_DEFAULTS = {
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,
-        # A `scheduled` card with no date (no --until, no "until YYYY-MM-DD" in its reason) wakes
-        # as a sticky `blocked` ("ask") this many days after it was parked. Dated cards wake on
-        # their date into ready (--then start) or blocked (--then ask). 0 = undated cards never wake.
-        "schedule_recheck_days": 7,
         # Each tick, requeue 'running' cards with broken claim bookkeeping (claim_lock or
         # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
         # keeps orphans frozen for manual forensics.

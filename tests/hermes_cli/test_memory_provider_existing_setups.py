@@ -164,7 +164,8 @@ def test_a_selected_provider_that_is_not_in_plugins_enabled_works_everywhere(cli
 
     assert _row(client) == _ready_row(kind)
     assert _memory_status(capsys) == [
-        "  notes", "  Plugin:    installed ✓", "  Status:    available ✓", "  Installed plugins:", "    • notes  (local) ← active"]
+        "  notes", "  Plugin:    installed ✓", "  Status:    available ✓", "  Installed plugins:",
+        "    • hindsight  (API key / local)", "    • notes  (local) ← active"]  # Fork: hindsight is bundled
     assert _agent_memory() == (["notes"], {"notes_recall"})
     panel = client.get("/api/memory/providers/notes/config?surface=declared").json()["fields"]
     assert [field["key"] for field in panel] == ([] if kind == "module" else ["space"])
