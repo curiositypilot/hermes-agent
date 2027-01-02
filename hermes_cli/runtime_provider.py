@@ -12,6 +12,7 @@ import functools
 import json
 import logging
 import re
+import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -547,25 +548,39 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
         if blocked:
             raise AuthError(CLAUDE_CODE_RENEWAL_MESSAGE, provider="anthropic", code=CLAUDE_CODE_REFRESH_BLOCKED,
                             retryable=False)
+        from agent.credential_pool import STATUS_DEAD
+        entries = _anthropic_pool_entries()
+        if entries and all(e.last_status == STATUS_DEAD for e in entries):
+            raise AuthError("Anthropic rejected every stored login; a new sign-in is needed (see `hermes auth list`).",
+                            provider="anthropic", relogin_required=True)
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG, provider="anthropic")
     return token
 
 
-def _anthropic_model_reset(model: str) -> Optional[float]:
-    """When the first stored Anthropic login can serve *model* again, if only cooldowns on *model* hold every
-    login back; ``None`` otherwise (empty pool, or an auth/billing bench keeps its own diagnostic)."""
-    from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED, load_pool
-    from agent.credential_pool_model_cooldowns import model_cooldown_until
+def _anthropic_pool_entries() -> list:
+    from agent.credential_pool import load_pool
 
     try:
-        entries = load_pool("anthropic").entries()
+        return load_pool("anthropic").entries()
     except Exception:
-        logger.debug("Failed to read the Anthropic pool cooldowns for %s", model, exc_info=True)
+        logger.debug("Failed to read the Anthropic credential pool", exc_info=True)
+        return []
+
+
+def _anthropic_model_reset(model: str) -> Optional[float]:
+    """When the first stored Anthropic login can serve *model* again, if only rate limits (on *model* or on the
+    whole login) hold every login back; ``None`` otherwise (empty pool, or an auth/billing bench keeps its own
+    diagnostic). A dead login does not count: it cannot serve again, and must not hide the others' cooldown."""
+    from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED, _exhausted_until
+    from agent.credential_pool_model_cooldowns import model_cooldown_until
+
+    live = [e for e in _anthropic_pool_entries() if e.last_status != STATUS_DEAD]
+    if any(e.last_status == STATUS_EXHAUSTED and e.last_error_code != 429 for e in live):
         return None
-    if any(e.last_status in (STATUS_DEAD, STATUS_EXHAUSTED) for e in entries):
-        return None
-    waits = [model_cooldown_until(e, model) for e in entries]
-    return min(w for w in waits if w) if waits and all(waits) else None
+    now = time.time()
+    waits = [max(model_cooldown_until(e, model) or 0, _exhausted_until(e, sole_credential=len(live) == 1) or 0)
+             for e in live]
+    return min(waits) if waits and all(w > now for w in waits) else None
 
 
 def _anthropic_model_refusal(token: str, model: str) -> str:
