@@ -901,7 +901,7 @@ def shared_checkout_block(
     guard_cwd = _guard_cwd(cwd, workdir, session_key)
     hit, msg = detect_shared_checkout_git_mutation(
         command, guard_cwd, roots, base_vars=_snapshot_exports(env))
-    if not hit:
+    if not hit or msg is None:
         return None
     logger.warning("Blocked shared-checkout git mutation (command: %s)", _safe_command_preview(command))
     return _blocked_json(msg, "blocked")
@@ -937,7 +937,7 @@ def foreign_writer_block(
     except (OSError, subprocess.SubprocessError) as exc:  # git failed or timed out: fail open, loudly
         logger.warning("foreign-writer guard skipped: git status failed (%s: %s)", type(exc).__name__, exc)
         return None
-    if not hit:
+    if not hit or msg is None:
         return None
     logger.warning("Blocked staging a live worker's files (command: %s)", _safe_command_preview(command))
     return _blocked_json(msg, "blocked")

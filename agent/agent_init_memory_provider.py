@@ -4,8 +4,9 @@ and build the kwargs ``MemoryProvider.initialize`` receives."""
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import suppress
-from typing import Any
+from typing import Any, Optional
 
 from agent.agent_init_params import _GATEWAY_IDENTITY_PARAMS
 from agent.agent_init_session import agent_interface
@@ -166,3 +167,23 @@ def _memory_provider_init_kwargs(agent, platform) -> dict[str, Any]:
         kwargs["agent_identity"] = get_active_profile_name()
         kwargs["agent_workspace"] = "hermes"
     return kwargs
+
+
+def _external_prefetch_timeout(mem_config: Any) -> Optional[float]:
+    """``memory.external_prefetch_timeout_seconds`` as a positive float, or None for the
+    MemoryManager default (8 s). Invalid/zero/negative values fall back rather than raise.
+    In a Kanban worker (``HERMES_KANBAN_TASK`` set) a positive
+    ``memory.kanban_external_prefetch_timeout_seconds`` replaces it: the worker's first-turn
+    recall may wait for a host-wide slot (Hindsight ``recall_kanban_first_turn``)."""
+    def _positive(key: str) -> Optional[float]:
+        try:
+            value = float((mem_config or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    if os.environ.get("HERMES_KANBAN_TASK", "").strip():
+        kanban = _positive("kanban_external_prefetch_timeout_seconds")
+        if kanban is not None:
+            return kanban
+    return _positive("external_prefetch_timeout_seconds")

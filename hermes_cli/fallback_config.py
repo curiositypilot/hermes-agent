@@ -355,7 +355,7 @@ def _data_class_permitted(chain: list[dict[str, Any]], data_class: str | None) -
         return chain
     from agent.provider_policy import ProviderDenied, fallback_permits
     try:
-        return [e for e in chain if fallback_permits(e.get("provider"), data_class)]
+        return [e for e in chain if fallback_permits(str(e.get("provider") or ""), data_class)]
     except ProviderDenied:  # the policy cannot be read: refuse, as init does
         return []
 

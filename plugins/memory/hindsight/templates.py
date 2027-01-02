@@ -77,7 +77,7 @@ def probe_existing_customization(api_url: str, bank_id: str, api_key: str | None
     try:
         with open_credentialed_url(req, timeout=_HTTP_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:  # missing bank / network — treat as not customized
+    except Exception as e:  # missing bank / network — treat as not customized  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         logger.debug("Hindsight: bank customization probe skipped: %s", e)
         return False
     return bool(data.get("bank") or data.get("mental_models") or data.get("directives"))
@@ -89,7 +89,7 @@ def run_template_step(*, api_url: str, bank_id: str, api_key: str | None, select
     id, or None if skipped/blank/failed. Never raises — a template is a nice-to-have."""
     try:
         entries = fetch_hermes_templates()
-    except Exception as e:  # network/parse — non-fatal
+    except Exception as e:  # network/parse — non-fatal  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         logger.debug("Hindsight: could not fetch templates: %s", e)
         return None
     if not entries:
@@ -122,7 +122,7 @@ def run_template_step(*, api_url: str, bank_id: str, api_key: str | None, select
         apply_template(api_url, bank_id, api_key, manifest)
         log(f"  ✓ Applied '{entry.get('name', entry['id'])}' template to bank '{bank_id}'")
         return entry["id"]
-    except Exception as e:
+    except Exception as e:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         log(f"  ⚠ Could not apply template ({e}). You can apply one later from "
             f"hindsight.vectorize.io/templates.")
         return None

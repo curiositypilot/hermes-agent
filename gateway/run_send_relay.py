@@ -27,7 +27,7 @@ def matrix_send_verb(runner):
         home, chat, message = params.get("home"), params.get("chat_id"), params.get("message")
         media, thread = params.get("media_files", []), params.get("thread_id")
         force_document = params.get("force_document", False)
-        if not _valid_payload(home, chat, message, media, thread, force_document):
+        if not isinstance(home, str) or not _valid_payload(home, chat, message, media, thread, force_document):
             return {"error": "Invalid Matrix relay payload"}
         requested = Path(home)
         profile = runner._served_profile_for_home(requested)

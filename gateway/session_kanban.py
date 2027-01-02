@@ -194,7 +194,7 @@ def bind_worker_context(frame):
     # Fork: a pinned route drops the fallback chain (agent_init_fallback._kanban_pinned_route), and
     # the agent is built in this process. `.get`: a policy frozen before the key existed still binds.
     if context.get('route_pinned'):
-        env['HERMES_KANBAN_PINNED'] = '1'
+        env['HERMES_KANBAN_PINNED'] = '1'  # health: allow HX002 -- per-run stamp from the dispatcher to its worker, not a setting
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
     for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
@@ -225,11 +225,11 @@ def bind_worker_context(frame):
     _watch_submitter(Path(context['db']), context['run_id'])
     # Fork: never the daemon's own pin or data class, always this card's. The class is resolved once
     # the board env is bound: an unknown one records ``provider_denied`` on this run and raises.
-    for name in ('HERMES_KANBAN_PINNED', 'HERMES_DATA_CLASS'):
+    for name in ('HERMES_KANBAN_PINNED', 'HERMES_DATA_CLASS'):  # health: allow HX002 -- per-run stamp from the dispatcher to its worker, not a setting
         os.environ.pop(name, None)
     os.environ.update(env)
     from agent.provider_policy import resolve_data_class
-    os.environ['HERMES_DATA_CLASS'] = resolve_data_class(task)
+    os.environ['HERMES_DATA_CLASS'] = resolve_data_class(task)  # health: allow HX002 -- per-run stamp from the dispatcher to its worker, not a setting
     os.chdir(context['workspace'])
 
 

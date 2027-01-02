@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- bundled Hindsight plugin is leaving the fork, recorded as is
 """Hindsight memory plugin — MemoryProvider with knowledge graph, entity resolution
 and multi-strategy retrieval; cloud (API key), local_external, or local_embedded.
 
@@ -129,7 +130,7 @@ def _scoped_setting(name: str, default: str = "") -> str:
 
 
 def _cloud_api_key(config: dict) -> str:
-    return config.get("apiKey") or config.get("api_key") or get_secret("HINDSIGHT_API_KEY", "")
+    return config.get("apiKey") or config.get("api_key") or get_secret("HINDSIGHT_API_KEY", "")  # ty: ignore[invalid-explicit-return]
 
 
 def _outdated_client_version() -> str | None:
@@ -181,7 +182,7 @@ def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         logger.debug("Hindsight /version probe failed for %s: %s", url, exc)
         return None
     version = (data.get("version") or data.get("api_version")) if isinstance(data, dict) else None
@@ -206,7 +207,7 @@ def _check_api_supports_update_mode_append(api_url: str, api_key: str | None = N
     try:  # missing/invalid version -> unsupported
         from packaging.version import Version
         supported = bool(version) and Version(version) >= Version(_MIN_VERSION_FOR_UPDATE_MODE_APPEND)
-    except Exception:
+    except Exception:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         supported = False
     with _append_capability_lock:
         # A concurrent probe may have filled the cache meanwhile; its answer wins.
@@ -632,7 +633,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 return _check_local_runtime()[0]
             return mode == "local_external" or bool(
                 _cloud_api_key(cfg) or cfg.get("api_url") or get_secret("HINDSIGHT_API_URL", ""))
-        except Exception:
+        except Exception:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
             return False
 
     def unavailable_reason(self) -> str:
@@ -642,7 +643,7 @@ class HindsightMemoryProvider(MemoryProvider):
         try:
             if _load_config().get("mode", "cloud") not in _LOCAL_MODES:
                 return ""
-        except Exception:
+        except Exception:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
             return ""
         available, reason = _check_local_runtime()
         return "" if available else _local_runtime_hint(reason).strip()
@@ -735,7 +736,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _int_setting(self, key: str, env_var: str, default: int, env_default=None) -> int:
         """Config value if set (explicit 0 preserved), else env var, else default."""
-        value = self._config.get(key)
+        value = self._config.get(key)  # ty: ignore[missing-union-attribute]
         return _parse_int_setting(os.environ.get(env_var, env_default) if value is None else value, default)
 
     def _new_embedded_client(self):
@@ -746,14 +747,14 @@ class HindsightMemoryProvider(MemoryProvider):
         from hindsight import HindsightEmbedded
         HindsightEmbedded.__del__ = lambda self: None
         cfg = self._config
-        llm_provider = _daemon_llm_provider(cfg.get("llm_provider", ""))
+        llm_provider = _daemon_llm_provider(cfg.get("llm_provider", ""))  # ty: ignore[missing-union-attribute]
         logger.debug("Creating HindsightEmbedded client (profile=%s, provider=%s)",
-                     cfg.get("profile", "hermes"), llm_provider)
+                     cfg.get("profile", "hermes"), llm_provider)  # ty: ignore[missing-union-attribute]
         self._idle_timeout = self._int_setting(
             "idle_timeout", "HINDSIGHT_IDLE_TIMEOUT", _DEFAULT_IDLE_TIMEOUT, env_default=self._idle_timeout,
         )
-        kwargs = dict(profile=cfg.get("profile", "hermes"), llm_provider=llm_provider,
-                      llm_api_key=_embedded_llm_api_key(cfg), llm_model=cfg.get("llm_model", ""),
+        kwargs = dict(profile=cfg.get("profile", "hermes"), llm_provider=llm_provider,  # ty: ignore[missing-union-attribute]
+                      llm_api_key=_embedded_llm_api_key(cfg), llm_model=cfg.get("llm_model", ""),  # ty: ignore[invalid-argument-type, missing-union-attribute]
                       idle_timeout=self._idle_timeout)
         if self._llm_base_url:
             kwargs["llm_base_url"] = self._llm_base_url
@@ -853,7 +854,7 @@ class HindsightMemoryProvider(MemoryProvider):
         try:
             if not self._shutting_down.is_set():
                 self.shutdown()
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
             logger.debug("Hindsight atexit shutdown failed: %s", exc)
 
     def _track_retain_ops(self, retain_response, bank_id: str) -> None:
@@ -877,7 +878,7 @@ class HindsightMemoryProvider(MemoryProvider):
             )
         except NotFoundException:
             return True
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
             logger.debug("Prefetch: operation status check failed for %s: %s", op_id, exc)
             return False
         return str(getattr(resp, "status", "") or "").lower() in {"completed", "failed"}
@@ -1012,8 +1013,8 @@ class HindsightMemoryProvider(MemoryProvider):
                     self._mode, self._api_url, self._bank_id, self._budget, self._memory_mode, self._prefetch_method, client_version)
         if self._bank_id_template:
             logger.debug("Hindsight bank resolved from template %r: profile=%s workspace=%s platform=%s user=%s -> bank=%s",
-                         self._bank_id_template, self._agent_identity, self._agent_workspace,
-                         self._platform, self._user_id, self._bank_id)
+                         self._bank_id_template, self._agent_identity, self._agent_workspace,  # ty: ignore[missing-attribute]
+                         self._platform, self._user_id, self._bank_id)  # ty: ignore[missing-attribute]
         logger.debug("Hindsight config: auto_retain=%s, auto_recall=%s, retain_every_n=%d, "
                      "retain_async=%s, retain_context=%s, recall_max_tokens=%d, recall_max_input_chars=%d, tags=%s, recall_tags=%s, "
                      "agent_context=%s, retain_contexts=%s, retain_kanban_workers=%s, retain_lineage_tags=%s, "
@@ -1039,8 +1040,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._bank_id = _resolve_bank_id_template(
             self._bank_id_template,
             fallback=cfg.get("bank_id") or banks.get("bankId", "hermes"),
-            profile=self._agent_identity, workspace=self._agent_workspace,
-            platform=self._platform, user=self._user_id, session=self._session_id,
+            profile=self._agent_identity, workspace=self._agent_workspace,  # ty: ignore[missing-attribute]
+            platform=self._platform, user=self._user_id, session=self._session_id,  # ty: ignore[missing-attribute]
         )
         budget = cfg.get("recall_budget") or cfg.get("budget") or banks.get("budget", "mid")
         self._budget = budget if budget in _VALID_BUDGETS else "mid"
@@ -1224,7 +1225,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
                     with connect_closing() as conn:
                         task = kb.get_task(conn, task_id)
-                except Exception as exc:
+                except Exception as exc:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
                     logger.debug("Hindsight: could not read Kanban card %s for recall: %s", task_id, exc)
             if task is not None:
                 tenant = tenant or str(getattr(task, "tenant", "") or "").strip()
@@ -1279,7 +1280,7 @@ class HindsightMemoryProvider(MemoryProvider):
             dem.console = Console(file=open(log_path, "a", encoding="utf-8"), force_terminal=False)
 
             client = self._get_client()
-            profile = self._config.get("profile", "hermes")
+            profile = self._config.get("profile", "hermes")  # ty: ignore[missing-union-attribute]
             # Profile .env out of sync with config -> rewrite and restart a running daemon.
             # Fail-closed on key material: when this process holds no key (no secret
             # scope on this thread) but the file does, a rewrite would destroy the
@@ -1287,9 +1288,9 @@ class HindsightMemoryProvider(MemoryProvider):
             # stop: restarting the daemon now would boot it keyless, which is the
             # exact outage this guards against. _get_client() above already passed
             # whatever key WAS available into the in-process client kwargs.
-            if _load_simple_env(_embedded_profile_env_path(self._config)) != _build_embedded_profile_env(self._config):
-                if _may_rewrite_profile_env(self._config):
-                    _materialize_embedded_profile_env(self._config)
+            if _load_simple_env(_embedded_profile_env_path(self._config)) != _build_embedded_profile_env(self._config):  # ty: ignore[invalid-argument-type]
+                if _may_rewrite_profile_env(self._config):  # ty: ignore[invalid-argument-type]
+                    _materialize_embedded_profile_env(self._config)  # ty: ignore[invalid-argument-type]
                     if client._manager.is_running(profile):
                         _log("\n=== Config changed, restarting daemon ===\n")
                         client._manager.stop(profile)
@@ -1301,7 +1302,7 @@ class HindsightMemoryProvider(MemoryProvider):
                     _log("\n=== Profile env has a key this process cannot see; left untouched ===\n")
             client._ensure_started()
             _log("\n=== Daemon started successfully ===\n")
-        except Exception as e:
+        except Exception as e:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
             _log(f"\n=== Daemon startup failed: {e} ===\n" + traceback.format_exc())
 
     def system_prompt_block(self) -> str:
@@ -1673,7 +1674,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return "assistant response is a stream error"
         return None
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:  # ty: ignore[incompatible-method-override]
         """Enqueue a retain for the current turn (non-blocking; writer thread). Dropped
         once shutdown() fired so post-exit retains never reach aiohttp during teardown."""
         why = ("auto_retain disabled" if not self._auto_retain
@@ -1953,7 +1954,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _close_client(self) -> None:
         if self._mode != "local_embedded":
-            self._run_sync(self._client.aclose())
+            self._run_sync(self._client.aclose())  # ty: ignore[missing-union-attribute]
             return
         # HindsightEmbedded.close() closes its sync client from this thread ("attached
         # to a different loop" before aiohttp releases the session): aclose the inner
@@ -1962,9 +1963,9 @@ class HindsightMemoryProvider(MemoryProvider):
         if inner_client is not None and hasattr(inner_client, "aclose"):
             _run_sync(inner_client.aclose())
             with contextlib.suppress(Exception):
-                self._client._client = None
+                self._client._client = None  # ty: ignore[invalid-assignment]
         with contextlib.suppress(RuntimeError):
-            self._client.close()
+            self._client.close()  # ty: ignore[missing-union-attribute]
 
     def shutdown(self) -> None:
         logger.debug("Hindsight shutdown: stopping writer + waiting for background threads")

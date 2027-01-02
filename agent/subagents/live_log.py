@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.redaction.cut import clean_cut, hidden_head
+from gateway.status import get_process_start_time
+from tools.builtin.files import state as file_state
+from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
@@ -112,22 +115,12 @@ def _joined(*parts: str) -> str:
     return " ".join(filter(None, parts))
 
 
-def _dump_json(path: Path, payload: dict[str, Any]) -> None:
-    from utils import atomic_json_write
-    atomic_json_write(path, payload)
-
-
 def _update_manifest(path: Path, mutate) -> None:
     """Read, ``mutate(manifest)`` and atomically rewrite one manifest under the process lock."""
     with _MANIFEST_LOCK:
         manifest = json.loads(path.read_text(encoding="utf-8-sig"))
         mutate(manifest)
-        _dump_json(path, manifest)
-
-
-def _process_start_time(pid: int) -> Optional[int]:
-    from gateway.status import get_process_start_time
-    return get_process_start_time(pid)
+        atomic_json_write(path, manifest)
 
 
 class LiveTranscriptWriter:
@@ -239,7 +232,6 @@ class LiveTranscriptWriter:
         if self.path is None or not self.task_id:
             return
         with _best_effort(f"files_written ({self.delegation_id} task {self.task_index})"):
-            from tools.builtin.files import state as file_state
             known = set(self._files_written)
             new = [p for p in sorted(file_state.written_by(self.task_id)) if p not in known]
             room = _MAX_FILES_WRITTEN - len(self._files_written)
@@ -366,7 +358,7 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
             "delegation_id": delegation_id, "started": time.strftime(_TIME_FMT),
             "task_count": len(task_list), "model": model, "provider": provider,
             # Host process identity: a manifest whose process died never got `completed`.
-            "pid": pid, "pid_start": _process_start_time(pid),
+            "pid": pid, "pid_start": get_process_start_time(pid),
             "tasks": [{
                 "index": i,
                 # Same mounted dir as the .log files, so the goal needs the same redaction.
@@ -375,7 +367,7 @@ def _write_manifest(delegation_id: str, task_list: list[dict[str, Any]],
                 "status": "running", "task_id": None, "files_written": []}
                 for i, t in enumerate(task_list)]}
         with _MANIFEST_LOCK:
-            _dump_json(_manifest_path(delegation_id, home), payload)
+            atomic_json_write(_manifest_path(delegation_id, home), payload)
 
 
 def update_manifest_statuses(delegation_id: Optional[str],

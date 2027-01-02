@@ -1967,23 +1967,6 @@ def _rescope_fallback_extra_body(agent, old_model: str, old_provider: str, old_b
         logger.debug("Failed to resolve extra_body for fallback %s; keeping current: %s", agent.model, _eb_err)
 
 
-def _data_class_refuses_fallback(agent, provider: str) -> bool:
-    """Whether the data class the agent was built with, or the one bound now, forbids switching to
-    ``provider`` (the refusal is recorded on the card). Both count: a cached agent outlives a chat whose
-    class changed. An unreadable policy refuses."""
-    from agent.provider_policy import (
-        ProviderDenied, assert_fallback_allowed, assert_provider_allowed, current_data_class,
-    )
-    try:
-        bound = current_data_class()
-        for data_class in {bound, getattr(agent, "_data_class", None) or bound}:
-            assert_provider_allowed(provider, data_class, phase="fallback")
-            assert_fallback_allowed(provider, data_class)
-    except ProviderDenied:
-        return True
-    return False
-
-
 def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=None) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
@@ -2006,7 +1989,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         unavailable = agent._unavailable_fallback_keys
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
-        if _data_class_refuses_fallback(agent, fb_provider):
+        from agent.provider_policy import data_class_refuses_fallback
+        if data_class_refuses_fallback(agent, fb_provider):
             continue
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
@@ -2034,13 +2018,9 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             agent._provider_fallback_active = True
             agent._provider_fallback_route = (str(fb_model), str(fb_provider))
             _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
-            if os.environ.get("HERMES_KANBAN_TASK"):
-                # Tell the dispatcher's rate-limit cooldown: this run survives the 429 and ends
-                # as a success, so the run outcome never shows it. reason may be None.
-                with contextlib.suppress(Exception):
-                    from tools.kanban_tools import record_fallback_from_env
-                    record_fallback_from_env(old_provider, old_model, fb_provider, fb_model,
-                                             getattr(reason, "value", None))
+            if os.environ.get("HERMES_KANBAN_TASK"):  # a survived 429 ends as a success: tell the rate-limit cooldown
+                from tools.kanban_tools import record_fallback_from_env
+                record_fallback_from_env(old_provider, old_model, fb_provider, fb_model, getattr(reason, "value", None))
             from hermes_cli.observability.shared_metrics_events import record_fallback
             record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)
             # The stale-call streak measured the OLD provider; carrying it over would

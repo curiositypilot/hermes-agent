@@ -78,12 +78,12 @@ def test_timeout_returns_empty_and_does_not_block_parent_prefetch():
 
 
 def test_goals_share_one_deadline_and_keep_their_order():
+    both_running = threading.Barrier(2, timeout=5)  # breaks unless the two recalls overlap
+
     def slow(goal):
-        time.sleep(0.5)
+        both_running.wait()
         return f"- fact for {goal}"
-    start = time.monotonic()
     out = _manager(_Provider("ext", slow)).delegation_contexts(["a", "", "b"])
-    assert time.monotonic() - start < 0.95  # two sequential recalls would take 1 s
     assert "fact for a" in out[0] and out[1] == "" and "fact for b" in out[2]
 
 

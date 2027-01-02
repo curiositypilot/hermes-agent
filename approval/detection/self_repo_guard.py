@@ -975,7 +975,9 @@ def detect_foreign_writer_staging(
     def operation_at(target: Path, subcommand: str, args: list[str]) -> str | None:
         inspect = _FOREIGN_HITS.get(subcommand)
         toplevel = _enclosing_toplevel(target) if inspect else None
-        foreign = foreign_in(toplevel) if toplevel is not None else {}
+        if inspect is None or toplevel is None:
+            return None
+        foreign = foreign_in(toplevel)
         if not foreign:
             return None
         state = _foreign_state(toplevel, sorted(foreign))

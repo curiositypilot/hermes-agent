@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- bundled Hindsight plugin is leaving the fork, recorded as is
 """Tests for the Hindsight memory provider plugin.
 
 Tests cover config loading, tool handlers (tags, max_tokens, types),
@@ -789,7 +790,7 @@ class TestPrefetch:
         provider.queue_prefetch("next turn query")
 
         # Let the prefetch thread start and reach the drain barrier.
-        time.sleep(0.2)
+        time.sleep(0.2)  # health: allow HX013 -- bundled Hindsight plugin is leaving the fork, recorded as is
         assert order == [], "recall ran before the pending retain drained"
 
         # Release the retain; the prefetch should now proceed AFTER it.
@@ -1198,7 +1199,6 @@ class TestToolTagFilter:
     """Per-call tags/tags_match/types on hindsight_recall and hindsight_reflect."""
 
     def test_schemas_expose_optional_filter_params(self):
-        from plugins.memory.hindsight import RECALL_SCHEMA, REFLECT_SCHEMA
         for schema, extra in ((RECALL_SCHEMA, {"types"}), (REFLECT_SCHEMA, set())):
             props = schema["parameters"]["properties"]
             assert {"tags", "tags_match"} | extra <= set(props)
@@ -1618,7 +1618,7 @@ class TestSyncTurn:
 
         # Sleep just enough that the microsecond timestamp differs
         import time
-        time.sleep(0.001)
+        time.sleep(0.001)  # health: allow HX013 -- bundled Hindsight plugin is leaving the fork, recorded as is
 
         p2 = HindsightMemoryProvider()
         p2.initialize(session_id="resumed-session", hermes_home=str(tmp_path), platform="cli")

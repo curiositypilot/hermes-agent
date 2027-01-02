@@ -161,8 +161,8 @@ def _record_denial(provider: str, data_class: str, *, reason: str, phase: str, t
                 return
             with kb.write_txn(conn):
                 kb._append_event(conn, task_id, "provider_denied", payload, run_id=run_id)
-    except Exception as exc:  # A policy refusal remains effective if event persistence fails.
-        _LOG.warning("Could not persist provider_denied event for Kanban task %s: %s", task_id, exc)
+    except Exception as exc:  # health: allow BLE001 -- the refusal stands even when its event cannot be stored
+        _LOG.warning("Could not persist provider_denied event for Kanban task %s: %s", task_id, exc, exc_info=True)
 
 
 def _deny(provider: str, data_class: str, *, reason: str, phase: str, task_id: str | None = None) -> None:
@@ -375,7 +375,7 @@ def current_data_class() -> str:
 
 
 def _base_data_class() -> str:
-    env_class = (os.environ.get("HERMES_DATA_CLASS") or "").strip()
+    env_class = (os.environ.get("HERMES_DATA_CLASS") or "").strip()  # health: allow HX002 -- per-run stamp from the dispatcher to its worker (like HERMES_KANBAN_TASK), not a setting
     task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if env_class:
         try:
@@ -401,3 +401,17 @@ def _base_data_class() -> str:
         except Exception as exc:
             raise ProviderDenied(f"could not resolve data class for Kanban task {task_id!r}: {exc}") from exc
     return resolve_data_class(None)
+
+
+def data_class_refuses_fallback(agent, provider: str) -> bool:
+    """Whether the data class the agent was built with, or the one bound now, forbids switching to
+    ``provider`` (the refusal is recorded on the card). Both count: a cached agent outlives a chat whose
+    class changed. An unreadable policy refuses."""
+    try:
+        bound = current_data_class()
+        for data_class in {bound, getattr(agent, "_data_class", None) or bound}:
+            assert_provider_allowed(provider, data_class, phase="fallback")
+            assert_fallback_allowed(provider, data_class)
+    except ProviderDenied:
+        return True
+    return False

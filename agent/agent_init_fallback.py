@@ -29,7 +29,7 @@ def _kanban_pinned_route() -> bool:
     A pinned route keeps its chain empty even when the worker's own primary has no credential: falling
     back to the author's vendor is the failure this exists to prevent, so the worker fails on its route."""
     from agent.delegation_context import owned_kanban_task
-    return bool(owned_kanban_task()) and os.environ.get("HERMES_KANBAN_PINNED") == "1"
+    return bool(owned_kanban_task()) and os.environ.get("HERMES_KANBAN_PINNED") == "1"  # health: allow HX002 -- per-run stamp from the dispatcher to its worker (like HERMES_KANBAN_TASK), not a setting
 
 
 def allowed_fallback_entries(agent, fallback_model) -> list[dict[str, Any]]:

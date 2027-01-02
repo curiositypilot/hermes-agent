@@ -234,7 +234,7 @@ def test_burst_replay_serializes(make_first_turn, tmp_path, first_turn):
 
     def fake_recall(query, *_, **_kw):
         start = time.monotonic()
-        time.sleep(0.3)
+        time.sleep(0.3)  # health: allow HX013 -- bundled Hindsight plugin is leaving the fork, recorded as is
         with lock:
             intervals.append((start, time.monotonic()))
         return "fact", 1
@@ -257,7 +257,7 @@ def test_burst_replay_serializes(make_first_turn, tmp_path, first_turn):
 
 
 def test_kanban_prefetch_timeout_override(monkeypatch):
-    from agent.agent_init import _external_prefetch_timeout
+    from agent.agent_init_memory_provider import _external_prefetch_timeout
 
     cfg = {"external_prefetch_timeout_seconds": 8, "kanban_external_prefetch_timeout_seconds": 30}
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)

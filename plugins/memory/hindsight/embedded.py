@@ -70,7 +70,7 @@ def _check_local_runtime() -> tuple[bool, str | None]:
         for module in ("hindsight", "hindsight_embed.daemon_embed_manager", "sentence_transformers"):
             importlib.import_module(module)
         return True, None
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         return False, str(exc)
 
 
@@ -130,7 +130,7 @@ def _embedded_llm_api_key(config: dict[str, Any]) -> str:
     daemon subprocess all keyed from the same surviving copy.
     """
     if config.get("llmApiKey") or config.get("llm_api_key"):
-        return config.get("llmApiKey") or config.get("llm_api_key")
+        return config.get("llmApiKey") or config.get("llm_api_key")  # ty: ignore[invalid-explicit-return]
     # NOTE: the vault item is named HINDSIGHT_API_LLM_API_KEY (matching the
     # daemon's env var), not HINDSIGHT_LLM_API_KEY (the setup-wizard name).
     # Accept both so vault-fed scopes resolve regardless of which name the

@@ -197,7 +197,7 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
+        extra: dict[str, Any] = {"scheduled_until": deadline} if deadline is not None else {}
         if mode:
             extra["then"] = mode
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)

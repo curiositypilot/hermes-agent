@@ -282,7 +282,7 @@ def _normalize_observation_scopes(value: Any) -> Any:
         if text.startswith("["):
             try:
                 return _normalize_observation_scopes(json.loads(text))
-            except Exception:
+            except Exception:  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
                 return None
         return None
     if not isinstance(value, (list, tuple)):

@@ -437,6 +437,7 @@ def load_routing_config(kanban_cfg: Optional[dict] = None, *, pace_file: Optiona
             from hermes_cli.config import load_config_readonly
             kanban_cfg = (load_config_readonly() or {}).get("kanban") or {}
         except Exception:
+            logger.warning("kanban routing: config unreadable, routing is off for this read", exc_info=True)
             kanban_cfg = {}
     raw = kanban_cfg.get("routing") if isinstance(kanban_cfg, dict) else None
     if not isinstance(raw, dict):
@@ -502,6 +503,7 @@ def _custom_pool_keys(provider: str) -> list[str]:
         base_url = entry.get("api") or entry.get("base_url") or ""
         return list(custom_provider_pool_key_candidates(base_url, provider))
     except Exception:
+        logger.warning("kanban routing: custom pool keys of %s unreadable", provider, exc_info=True)
         return []
 
 
@@ -537,7 +539,7 @@ def pool_availability(provider: Optional[str], model: Optional[str], *, now: Opt
             STATUS_DEAD, STATUS_EXHAUSTED, PooledCredential, _exhausted_until,
         )
         from agent.credential_pool_model_cooldowns import model_cooldown_until
-    except Exception as exc:  # pragma: no cover - import guard
+    except ImportError as exc:  # pragma: no cover - import guard
         return Availability(True, f"pool check unavailable ({type(exc).__name__})")
     key = provider.strip().lower()
     raw_entries: list = []
@@ -545,6 +547,7 @@ def pool_availability(provider: Optional[str], model: Optional[str], *, now: Opt
         try:
             raw_entries = [e for e in read_credential_pool(candidate) if isinstance(e, dict)]
         except Exception:
+            logger.warning("kanban routing: credential pool %s unreadable", candidate, exc_info=True)
             raw_entries = []
         if raw_entries:
             key = candidate
@@ -558,7 +561,7 @@ def pool_availability(provider: Optional[str], model: Optional[str], *, now: Opt
     for payload in usable:
         try:
             entries.append(PooledCredential.from_dict(key, payload))
-        except Exception:
+        except (AttributeError, KeyError, TypeError, ValueError):  # a malformed row is not capacity
             continue
     live = [e for e in entries if e.last_status != STATUS_DEAD]
     if not live:
@@ -583,7 +586,7 @@ def _profile_model(profile_home: Optional[str]) -> Optional[TierCandidate]:
     """The assignee profile's own ``model.default``/``model.provider`` (best effort)."""
     try:
         from hermes_cli.config import load_config_readonly
-        with _home_scope(profile_home):
+        with _pool_scope(profile_home):
             model_cfg = (load_config_readonly() or {}).get("model") or {}
         if not isinstance(model_cfg, dict):
             return None
@@ -591,25 +594,13 @@ def _profile_model(profile_home: Optional[str]) -> Optional[TierCandidate]:
         provider = str(model_cfg.get("provider") or "").strip() or None
         return TierCandidate(model=model, provider=provider) if model else None
     except Exception:
+        logger.warning("kanban routing: model of profile %s unreadable", profile_home, exc_info=True)
         return None
 
 
 @contextlib.contextmanager
-def _home_scope(profile_home: Optional[str]):
-    if not profile_home:
-        yield
-        return
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    token = set_hermes_home_override(str(profile_home))
-    try:
-        yield
-    finally:
-        reset_hermes_home_override(token)
-
-
-@contextlib.contextmanager
 def _pool_scope(profile_home: Optional[str]):
-    """Home + secret scope of the profile whose pool is checked.
+    """Whole runtime scope of the profile whose config or pool is read.
 
     The dispatch tick runs detached from any turn, so under multiplexing an ``env:`` row's key
     read (``_env_row_unset``) raises ``UnscopedSecretError`` and the token-less row stays counted.
@@ -628,6 +619,7 @@ def resolve_profile_home(assignee: Optional[str]) -> Optional[str]:
         from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
         return resolve_profile_env(normalize_profile_name(assignee))
     except Exception:
+        logger.debug("kanban routing: no profile home for assignee %s", assignee, exc_info=True)
         return None
 
 
@@ -1079,7 +1071,7 @@ class _ClassCheck:
     def for_task(cls, task: Any, profile_home: Optional[str]) -> _ClassCheck:
         from agent.provider_policy import ProviderDenied, allowed_providers, resolve_data_class
         try:
-            with _home_scope(profile_home):
+            with _pool_scope(profile_home):
                 data_class = resolve_data_class(task)
                 return cls(data_class, allowed_providers(data_class))
         except (ProviderDenied, KeyError, TypeError, ValueError, OSError):
@@ -1526,7 +1518,7 @@ class RoutingContext:
         verdict = self._refusal(cand, self.gate_priority(task)[1], self.maintenance_verdict(task))
         if verdict is None:
             return decision
-        skipped = [*decision.skipped, {"model": cand.model, "provider": cand.provider,
+        skipped = [*decision.skipped, {"model": cand.model if cand else None, "provider": cand.provider if cand else None,
                                        "reason": f"quota: {verdict.describe()}"}]
         return self._quota_held(task, [verdict], lane=decision.lane, requested_tier=decision.requested_tier,
                                 skipped=skipped, candidate=cand)
@@ -1843,7 +1835,7 @@ def estimate_complexity(title: str, body: Optional[str], *, task_id: Optional[st
         return {"ok": False, "reason": "a title is required to estimate"}
     try:
         from agent.auxiliary_client import call_llm
-    except Exception:
+    except ImportError:
         return {"ok": False, "reason": "auxiliary client unavailable"}
     user_msg = f"Title: {_cap(title, 400)}\n\nDescription:\n{_cap(body, 4000) or '(none)'}"
     # Headless aux calls need a relay affinity key (#112043); the create dialog
@@ -1856,6 +1848,7 @@ def estimate_complexity(title: str, body: Optional[str], *, task_id: Optional[st
             messages=[{"role": "system", "content": ESTIMATE_SYSTEM_PROMPT}, {"role": "user", "content": user_msg}],
             temperature=0.0, max_tokens=300, timeout=60)
     except Exception as exc:
+        logger.warning("kanban estimate: model call failed", exc_info=True)
         return {"ok": False, "reason": f"LLM error: {type(exc).__name__}"}
     finally:
         if affinity_token is not None:
@@ -1863,13 +1856,13 @@ def estimate_complexity(title: str, body: Optional[str], *, task_id: Optional[st
     try:
         raw = (resp.choices[0].message.content or "").strip()
         model = getattr(resp, "model", None)
-    except Exception:
+    except (AttributeError, IndexError, TypeError):
         raw, model = "", None
     try:
         m = None if raw.lstrip().startswith("{") else re.search(r"\{.*\}", raw, re.DOTALL)
         obj = json.loads(m.group(0) if m else raw)
         parsed = obj if isinstance(obj, dict) else None
-    except Exception:
+    except ValueError:
         parsed = None
     if not parsed:
         return {"ok": False, "reason": "could not parse an estimate from the model"}

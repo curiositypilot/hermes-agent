@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork: card columns and create_task arguments only, the logic lives in hermes_cli/kanban_fork_layer.py; moving upstream code out to offset it would conflict on every upstream sync
 """SQLite-backed Kanban board shared across profiles (the cross-profile coordination primitive).
 
 Lives under the shared Hermes root: ``default`` board DB at ``<root>/kanban.db`` (pre-boards

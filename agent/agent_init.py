@@ -39,7 +39,7 @@ from agent.compaction.ui.display import _emit_compression_summary
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
-from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
+from agent.agent_init_memory_provider import _external_prefetch_timeout, _memory_provider_init_kwargs, resolve_memory_provider
 from agent.agent_init_session import _publish_session_id, stand_in_interface
 from agent.dsml_markup import StreamingDsmlScrubber
 from agent.think_scrubber import StreamingThinkScrubber
@@ -1088,26 +1088,6 @@ def _apply_display_config(agent, _agent_cfg, platform):
         )
     except Exception as _tlg_err:
         logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
-
-
-def _external_prefetch_timeout(mem_config: Any) -> Optional[float]:
-    """``memory.external_prefetch_timeout_seconds`` as a positive float, or None for the
-    MemoryManager default (8 s). Invalid/zero/negative values fall back rather than raise.
-    In a Kanban worker (``HERMES_KANBAN_TASK`` set) a positive
-    ``memory.kanban_external_prefetch_timeout_seconds`` replaces it: the worker's first-turn
-    recall may wait for a host-wide slot (Hindsight ``recall_kanban_first_turn``)."""
-    def _positive(key: str) -> Optional[float]:
-        try:
-            value = float((mem_config or {}).get(key) or 0)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
-
-    if os.environ.get("HERMES_KANBAN_TASK", "").strip():
-        kanban = _positive("kanban_external_prefetch_timeout_seconds")
-        if kanban is not None:
-            return kanban
-    return _positive("external_prefetch_timeout_seconds")
 
 
 def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):

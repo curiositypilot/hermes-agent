@@ -62,6 +62,6 @@ def log_recalled(results: Iterable[Any], query: str, *, path: str | None = None)
         finally:
             os.close(fd)
         return len(ids)
-    except Exception as exc:  # fail-open: logging must never break a recall
+    except Exception as exc:  # fail-open: logging must never break a recall  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         logger.debug("recall id log skipped: %s", exc)
         return 0

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork: four lines bind and reset the chat data class, the logic lives in gateway/session_data_class.py; moving upstream code out to offset it would conflict on every upstream sync
 """Gateway runner - entry point for messaging platform integrations.
 
 Provides ``start_gateway()`` (start all configured adapters) and ``GatewayRunner`` (lifecycle).

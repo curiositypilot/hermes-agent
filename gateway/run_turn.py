@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork: four lines bind the chat data class and guard the proxy, the logic lives in gateway/session_data_class.py; moving upstream code out to offset it would conflict on every upstream sync
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.

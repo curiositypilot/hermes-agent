@@ -191,7 +191,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
             return _err(f"no such task: {args.task_id}")
         ctx = kr.RoutingContext(conn, cfg)
         home = kr.resolve_profile_home(task.assignee if task else None)
-        tiers = []
+        tiers: list[dict[str, Any]] = []
         for tier in kr.TIER_ORDER:
             rows = []
             # Effective walk order: Opus first in spend-down, else the configured order.

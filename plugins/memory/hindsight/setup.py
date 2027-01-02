@@ -46,7 +46,7 @@ def _ensure_dependencies(mode: str) -> None:
 
     try:
         ensure_import("hindsight")
-    except Exception as exc:  # pm.InstallError or a declined prompt; the wizard continues
+    except Exception as exc:  # pm.InstallError or a declined prompt; the wizard continues  # health: allow BLE001 -- bundled Hindsight plugin is leaving the fork, recorded as is
         print(f"  ⚠ Cannot install hindsight-client>={_MIN_CLIENT_VERSION}: {exc}")
         return
     print("  ✓ Dependencies up to date")
