@@ -348,6 +348,7 @@ class HermesTokenStorage:
         # the advertised server recorded with it.
         self.declined_metadata: tuple[OAuthMetadata, str | None] | None = None
         self._bound_issuer: str | None = None
+        self._had_tokens = False  # this object has read or saved a token file (``signed_out``)
         # Seconds the current access token was issued for; ``expires_in`` of a loaded one is only what is left.
         self.issued_lifetime: Any = None
 
@@ -460,7 +461,21 @@ class HermesTokenStorage:
                            self._server_name)
             self.loaded_issuer = None
             return None
+        self._had_tokens = self._had_tokens or tokens is not None
         return tokens
+
+    def signed_out(self) -> bool:
+        """Whether the token file this object read or saved is gone: a logout, here or in another process. False
+        when there never was one (a first sign-in, or one whose save failed) or when it cannot be looked up."""
+        if not self._had_tokens:
+            return False
+        try:
+            self._tokens_path().stat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
 
     def _stamp_resource(self) -> None:
         try:
@@ -487,6 +502,7 @@ class HermesTokenStorage:
             record[_RESOURCE_KEY] = self._resource
         with self._binding_lock():
             _write_json(self._tokens_path(), record)
+            self._had_tokens = True
         logger.debug("OAuth tokens saved for %s", self._server_name)
 
     def bind_issuer(self, issuer: str | None) -> None:

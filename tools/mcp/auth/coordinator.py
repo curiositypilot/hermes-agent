@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import http.client
@@ -1127,6 +1128,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         self._coerce_client_secret_post()
         await self._hermes_acquire_refresh_fence()
         try:
+            self._hermes_refuse_if_signed_out()
             candidate = await self._hermes_rotated_candidate()
             if candidate is not None:
                 if not self._hermes_install_disk_pair(candidate):
@@ -1137,6 +1139,18 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         except BaseException:
             await self._hermes_release_refresh_fence()
             raise
+
+    def _hermes_refuse_if_signed_out(self) -> None:
+        """Once the token file is removed, forget the pair in memory and refuse until a new sign-in is saved.
+        Refreshing it would write the removed file back, and going on without it would register a client."""
+        storage = self._hermes_storage()
+        if storage is None or not storage.signed_out():
+            return
+        self.context.clear_tokens()
+        self._initialized = False  # the next sign-in is read from disk
+        raise OAuthNonInteractiveError(
+            f"MCP OAuth for '{self._hermes_server_name}': signed out (its token file was removed). Run "
+            f"`hermes {profile_cli_selector()}mcp login {self._hermes_server_name}` to sign in again.")
 
     def _hermes_live_ttl(self) -> bool:
         """True when the installed token is not known to be past due.
@@ -1315,7 +1329,10 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                 token_response.scope = prior.scope
             if self._hermes_not_granted[0] == prior.access_token:
                 self._hermes_not_granted = (token_response.access_token, self._hermes_not_granted[1])
-        await self._store_tokens(token_response)
+        storage = self._hermes_storage()
+        with storage._binding_lock() if storage is not None else contextlib.nullcontext():
+            self._hermes_refuse_if_signed_out()  # a logout while the refresh was on its way wins
+            await self._store_tokens(token_response)
         self._hermes_refused_token = None
         return True
 
@@ -1689,6 +1706,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
             await get_manager().invalidate_if_disk_changed(self._hermes_server_name, hermes_home=self._hermes_home or None)
         except Exception as exc:
             self._log_nonfatal("pre-flow disk-watch", exc)
+        self._hermes_refuse_if_signed_out()
         inner = self._drive_sdk_auth_flow(request)
         resource_lock_released = retry_after_concurrent_auth = False
         sent_access_token = None
