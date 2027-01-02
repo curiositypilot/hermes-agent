@@ -3017,8 +3017,17 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None, deliver_files: bool = True,
+    tenant: Optional[str] = None,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    A new tenant must be non-empty. Moving a running task is refused: its
+    worker was spawned in the old tenant.
+    """
+    from hermes_cli.kanban_db_edit import backfill_result, normalize_tenant, stage_tenant_edit
+
+    if tenant is not None:
+        tenant = normalize_tenant(tenant)
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -3027,18 +3036,26 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
+        tenant_change = stage_tenant_edit(conn, task_id, status, tenant) if tenant is not None else None
+        if tenant_change is False:
+            return False
         assignments = []
         params = []
         for field, value in (("title", title), ("body", body), ("priority", priority)):
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
+        if tenant_change:
+            for field, value in tenant_change[0]:
+                assignments.append(f"{field} = ?")
+                params.append(value)
+                changed_fields.append(field)
         if result is not None:
             assignments.append("result = ?")
             params.append(result)
             changed_fields.append("result")
         if not assignments:
-            return False
+            return tenant is not None
         conn.execute(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
@@ -3048,42 +3065,16 @@ def edit_task(
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
-                _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
+                payload = {"fields": non_priority_fields}
+                if tenant_change:
+                    payload.update(tenant_change[1])
+                _append_event(conn, task_id, "edited", payload)
         else:
-            handoff_summary = summary if summary is not None else result
             changed_fields.append("summary")
             if metadata is not None:
                 changed_fields.append("metadata")
-            run = conn.execute(
-            """
-            SELECT id FROM task_runs
-             WHERE task_id = ?
-               AND outcome = 'completed'
-             ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC
-             LIMIT 1
-            """,
-            (task_id,),
-        ).fetchone()
-            if run is None:
-                run_id = _synthesize_ended_run(
-                    conn, task_id, outcome="completed", summary=handoff_summary, metadata=metadata,
-                )
-            else:
-                run_id = int(run["id"])
-                conn.execute("UPDATE task_runs SET summary = ? WHERE id = ?", (handoff_summary, run_id))
-                if metadata is not None:
-                    conn.execute(
-                        "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                        (json.dumps(metadata, ensure_ascii=False), run_id),
-                    )
-            _append_event(
-                conn, task_id, "edited",
-                {
-                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else []),
-                    "result_len": len(result) if result else 0, **_artifact_event_fields(None, deliver_files),
-                    "summary": _first_line(handoff_summary, 400) or None,
-                },
-                run_id=run_id,
+            backfill_result(
+                conn, task_id, result, summary, metadata, deliver_files=deliver_files,
             )
     notify_task_updated(conn, task_id, changed_fields, board=board)
     return True

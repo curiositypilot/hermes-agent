@@ -203,12 +203,15 @@ def load_soul_md() -> Optional[str]:
     if not soul_path.exists():
         return None
     content = soul_path.read_text(encoding="utf-8").strip()
+    content = resolve_chat_only_sections(content)         # Kanban workers drop <!-- chat-only --> sections
     content = _scan_context_content(content, "SOUL.md", user_authored=True)  # Security scan: warn + load, never block
     content = _truncate_content(content, "SOUL.md")       # Cap scales with model context window (20k floor); config override wins
     return content
 ```
 
 When `load_soul_md()` returns content, it replaces the hardcoded `DEFAULT_AGENT_IDENTITY`. The `build_context_files_prompt()` function is then called with `skip_soul=True` to prevent SOUL.md from appearing twice (once as identity, once as a context file).
+
+`resolve_chat_only_sections()` (`agent/soul_sections.py`) handles the `<!-- chat-only -->` / `<!-- /chat-only -->` marker lines. The marker lines are always removed, so a marked SOUL.md gives a chat session the same bytes as an unmarked one. A dispatcher-owned Kanban worker (`owned_kanban_task()`) also loses the lines between them. Ownership is fixed for the process, so a prompt rebuilt after compaction does not change. Markers that do not pair up keep everything and log a warning.
 
 If `SOUL.md` doesn't exist, the system falls back to:
 
