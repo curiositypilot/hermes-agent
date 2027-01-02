@@ -24,7 +24,9 @@ from terminal_backends.workspace_paths import _authoritative_workspace_root
 from tools.registry import no_cache_check_fn, registry, tool_error
 from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from tools.results import DEFAULT_RESULT_SIZE_CHARS
-from hermes_cli.config import cfg_get, load_config
+from hermes_cli.config import load_config
+from hermes_cli.kanban_db_notify import (
+    auto_subscribe_session, live_tui_session_key, resolve_notify_target)
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_SCHEMA,
@@ -1255,106 +1257,18 @@ def _handle_create(args: dict, **kw) -> str:
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
-    """Re-resolve a TUI session key at subscribe time: the inherited ``HERMES_SESSION_KEY``
-    can name a session already superseded by a compaction fork, and a subscription bound to
-    the dead key silently drops every later completion notification (#110068). Maps the key
-    to its continuation tip via the session store's lineage walk. Best-effort, fail-open:
-    any error (or an unresolvable key) returns *session_key* unchanged."""
-    home = None
-    if profile and profile != "default":
-        try:
-            from pathlib import Path
-            from hermes_cli.profiles import get_profile_dir, profile_exists
-            if profile_exists(profile):
-                home = Path(get_profile_dir(profile))
-        except Exception:
-            home = None
-    try:
-        from persistence_assembly import open_persistence, profile_scope
-        persistence = open_persistence(profile_scope(home=home))
-        try:
-            return persistence.lineage.resolve_resume_target(session_key) or session_key
-        finally:
-            persistence.close()
-    except Exception:
-        return session_key
+    """See :func:`hermes_cli.kanban_db_notify.live_tui_session_key`."""
+    return live_tui_session_key(session_key, profile)
 
 
 def _resolve_notify_target() -> Optional[dict[str, Any]]:
-    """``kanban_db.add_notify_sub`` kwargs for the calling session, or None (CLI/cron/tests).
-    Gateway sessions: ``HERMES_SESSION_PLATFORM``/``CHAT_ID`` ContextVars. TUI/desktop:
-    those are cleared but the subprocess inherits ``HERMES_SESSION_KEY`` -> ``platform="tui"``
-    for the TUI poller. ``HERMES_SESSION_ID`` is deliberately NOT a fallback: it is set for
-    every CLI/ACP invocation and would auto-subscribe every CLI run."""
-    from gateway.session_context import get_session_env as env
-    platform, chat_id = env("HERMES_SESSION_PLATFORM", ""), env("HERMES_SESSION_CHAT_ID", "")
-    if not platform or not chat_id:
-        session_key = env("HERMES_SESSION_KEY", "") or os.environ.get("HERMES_SESSION_KEY", "")
-        if not session_key:
-            return None
-        platform, chat_id = "tui", session_key
-    chat_type = env("HERMES_SESSION_CHAT_TYPE", "") or None
-    thread_id = env("HERMES_SESSION_THREAD_ID", "") or None
-    message_id = env("HERMES_SESSION_MESSAGE_ID", "") or ""
-    notifier_profile = env("HERMES_SESSION_PROFILE", "")
-    if not notifier_profile:
-        from hermes_cli.profiles import current_profile_name
-        notifier_profile = current_profile_name("default")
-    if platform == "tui":
-        # The inherited key can be stale after a compaction fork (#110068): bind the
-        # subscription to the live continuation tip, not the key the process started with.
-        chat_id = _live_tui_session_key(chat_id, notifier_profile)
-    delivery_metadata: dict[str, Any] = {
-        k: v for k, v in (
-            ("thread_id", thread_id), ("chat_type", chat_type),
-            ("scope_id", env("HERMES_SESSION_SCOPE_ID", "")),
-            ("parent_chat_id", env("HERMES_SESSION_PARENT_CHAT_ID", "")),
-        ) if v}
-    if (platform.lower() == "telegram" and thread_id
-            and (chat_type or "").lower() in {"dm", "direct", "private"}):
-        delivery_metadata["telegram_dm_topic_reply_fallback"] = True
-        if str(thread_id) not in {"", "1"}:
-            delivery_metadata["direct_messages_topic_id"] = str(thread_id)
-        if message_id:
-            delivery_metadata["telegram_reply_to_message_id"] = str(message_id)
-    return dict(
-        platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
-        user_id=env("HERMES_SESSION_USER_ID", "") or None,
-        user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
-        notifier_profile=notifier_profile,
-        delivery_mode="notify+wake" if platform != "tui" else None,
-        delivery_metadata=delivery_metadata or None)
+    """See :func:`hermes_cli.kanban_db_notify.resolve_notify_target`."""
+    return resolve_notify_target()
 
 
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
-    """Subscribe the calling session to completion/block events; True iff a row was
-    written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
-    ``kanban_notify-subscribe``). Gated by ``kanban.auto_subscribe_on_create`` (default
-    True). Failures are logged and swallowed: bookkeeping must never fail kanban_create."""
-    try:
-        if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
-            return False
-    except Exception:
-        pass  # unreadable config keeps the user-friendly default (True)
-    target = None
-    try:
-        target = _resolve_notify_target()
-        if target is None:
-            return False  # CLI / cron / test — no persistent channel
-        from hermes_cli import kanban_db_notify as _kbn
-        # Inheritance and explicit subscriptions already encode the delivery policy.
-        # Auto-subscribe must not turn a passive destination into an agent wake.
-        if any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
-               and (sub["thread_id"] or "") == (target["thread_id"] or "")
-               for sub in _kbn.list_notify_subs(conn, task_id)):
-            return True
-        _kbn.add_notify_sub(conn, task_id=task_id, **target)
-        return True
-    except Exception as _exc:
-        logger.warning(
-            "_maybe_auto_subscribe failed: %r (platform=%r key_set=%r)",
-            _exc, target["platform"] if target else "", bool(target and target["chat_id"]))
-        return False
+    """See :func:`hermes_cli.kanban_db_notify.auto_subscribe_session`."""
+    return auto_subscribe_session(conn, task_id)
 
 
 @_kanban_handler("kanban_unblock")

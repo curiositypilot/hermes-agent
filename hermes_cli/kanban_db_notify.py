@@ -8,6 +8,8 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 from hermes_cli.kanban_constants import NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
 
 _SCALAR_TYPES = (str, int, float, bool)
+logger = logging.getLogger(__name__)
 
 # Subscription primary key predicate; every per-row statement below binds
 # ``(task_id, platform, chat_id, thread_id or "")`` against it.
@@ -500,6 +503,135 @@ def rewind_notify_cursor(
     with _kb.write_txn(conn):
         cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
     return cur.rowcount > 0
+
+
+def _scheduled_job_origin() -> bool:
+    """True when a cron job or its script is the caller. Those processes have no person
+    to wake; a leaked ``HERMES_SESSION_*`` must not subscribe the job's old chat."""
+    from agent.session_client_env import CRON_SCRIPT_ENV, session_env
+    from gateway.session_context import get_session_env
+    from utils import is_truthy_value
+
+    if session_env(CRON_SCRIPT_ENV):
+        return True
+    return bool(is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")))
+
+
+def live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
+    """Re-resolve a TUI session key at subscribe time.
+
+    The inherited ``HERMES_SESSION_KEY`` can name a session already superseded by a
+    compaction fork, and a subscription bound to the dead key silently drops every
+    later completion notification (#110068). Best-effort, fail-open.
+    """
+    home = None
+    if profile and profile != "default":
+        try:
+            from pathlib import Path
+            from hermes_cli.profiles import get_profile_dir, profile_exists
+            if profile_exists(profile):
+                home = Path(get_profile_dir(profile))
+        except Exception:  # health: allow BLE001 -- profile lookup is best-effort; keep the key
+            logger.debug("live_tui_session_key: profile lookup failed", exc_info=True)
+            home = None
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        persistence = open_persistence(profile_scope(home=home))
+        try:
+            return persistence.lineage.resolve_resume_target(session_key) or session_key
+        finally:
+            persistence.close()
+    except Exception:  # health: allow BLE001 -- lineage lookup is best-effort; keep the key
+        logger.debug("live_tui_session_key: lineage lookup failed", exc_info=True)
+        return session_key
+
+
+def resolve_notify_target() -> Optional[dict[str, Any]]:
+    """``add_notify_sub`` kwargs for the calling session, or None (no delivery channel).
+
+    Gateway sessions: ``HERMES_SESSION_PLATFORM`` / ``CHAT_ID``. TUI/desktop: those are
+    cleared but the process inherits ``HERMES_SESSION_KEY`` → ``platform="tui"``.
+    ``HERMES_SESSION_ID`` is deliberately not a fallback: it is set for every CLI/ACP
+    invocation and would auto-subscribe every CLI run. A TUI key is re-resolved to the
+    live continuation tip (#110068) so a compaction fork does not drop the wake.
+    """
+    from gateway.session_context import get_session_env as env
+    platform, chat_id = env("HERMES_SESSION_PLATFORM", ""), env("HERMES_SESSION_CHAT_ID", "")
+    if not platform or not chat_id:
+        session_key = env("HERMES_SESSION_KEY", "") or os.environ.get("HERMES_SESSION_KEY", "")
+        if not session_key:
+            return None
+        platform, chat_id = "tui", session_key
+    chat_type = env("HERMES_SESSION_CHAT_TYPE", "") or None
+    thread_id = env("HERMES_SESSION_THREAD_ID", "") or None
+    message_id = env("HERMES_SESSION_MESSAGE_ID", "") or ""
+    notifier_profile = env("HERMES_SESSION_PROFILE", "")
+    if not notifier_profile:
+        from hermes_cli.profiles import current_profile_name
+        notifier_profile = current_profile_name("default")
+    if platform == "tui":
+        chat_id = live_tui_session_key(chat_id, notifier_profile)
+    delivery_metadata: dict[str, Any] = {
+        k: v for k, v in (
+            ("thread_id", thread_id), ("chat_type", chat_type),
+            ("scope_id", env("HERMES_SESSION_SCOPE_ID", "")),
+            ("parent_chat_id", env("HERMES_SESSION_PARENT_CHAT_ID", "")),
+        ) if v}
+    if (platform.lower() == "telegram" and thread_id
+            and (chat_type or "").lower() in {"dm", "direct", "private"}):
+        delivery_metadata["telegram_dm_topic_reply_fallback"] = True
+        if str(thread_id) not in {"", "1"}:
+            delivery_metadata["direct_messages_topic_id"] = str(thread_id)
+        if message_id:
+            delivery_metadata["telegram_reply_to_message_id"] = str(message_id)
+    return dict(
+        platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id,
+        user_id=env("HERMES_SESSION_USER_ID", "") or None,
+        user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
+        notifier_profile=notifier_profile,
+        delivery_mode="notify+wake" if platform != "tui" else None,
+        delivery_metadata=delivery_metadata or None)
+
+
+def auto_subscribe_session(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Subscribe the calling session to this card's terminal events.
+
+    True iff that session is now subscribed (an existing row counts: the caller
+    does not need a second one). One row per (platform, chat, thread), so a
+    finished card wakes that chat once. Gated by ``kanban.auto_subscribe_on_create``
+    (default on). A scheduled job never subscribes, even with a leaked session env.
+    Failures are logged and swallowed: bookkeeping must never fail the create.
+    """
+    try:
+        if _scheduled_job_origin():
+            return False
+    except Exception:  # health: allow BLE001 -- a failed origin check must not subscribe anyone
+        logger.warning("auto_subscribe_session: origin check failed", exc_info=True)
+        return False
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
+            return False
+    except Exception:  # health: allow BLE001 -- unreadable config keeps auto-subscribe on
+        logger.warning("auto_subscribe_session: config unreadable, defaulting on", exc_info=True)
+    target = None
+    try:
+        target = resolve_notify_target()
+        if target is None:
+            return False
+        # An existing row already chose notify vs wake. Do not upgrade it.
+        if any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
+               and (sub["thread_id"] or "") == (target["thread_id"] or "")
+               for sub in list_notify_subs(conn, task_id)):
+            return True
+        add_notify_sub(conn, task_id=task_id, **target)
+        return True
+    except Exception:  # health: allow BLE001 -- subscribe bookkeeping must not fail the create
+        logger.warning(
+            "auto_subscribe_session failed: platform=%r key_set=%r",
+            target["platform"] if target else "", bool(target and target["chat_id"]),
+            exc_info=True)
+        return False
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

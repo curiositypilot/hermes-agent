@@ -423,9 +423,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
             creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
                              if is_dispatcher_owned_worker_context() else None),
         )
+        # A person at a keyboard (or their chat's command) gets one subscription.
+        # A worker or a scheduled job does not, even when a stale session env leaked in:
+        # nobody is there, and the landing wake would message a person who did not ask.
+        subscribed = kbn.auto_subscribe_session(conn, task_id) if _acts_for_a_person() else False
         task = kb.get_task(conn, task_id)
     if getattr(args, "json", False):
-        _print_json(_task_to_dict(task))
+        payload = _task_to_dict(task)
+        payload["subscribed"] = subscribed
+        _print_json(payload)
     else:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
         # Warn only for ready+assigned tasks that would sit without a dispatcher (triage/todo idle
