@@ -113,6 +113,9 @@ _SECRET_SOURCE_RECORD_LOCK = threading.Lock()
 # One process-wide record (not per home/project scope): the environ is process-wide, so alternating
 # callers (gateway with a project .env, cron without; home A then B) must peel each other's output too.
 _DOTENV_PUBLISHED: dict[str, tuple[str | None, str, int]] = {}
+# Variable → (resolved path of the dotenv file that last published it, value published). A load only sets what
+# a file defines, so without this a credential deleted from ``.env`` kept reaching every turn and worker.
+_DOTENV_PUBLISHED_FROM: dict[str, tuple[str, str]] = {}
 # /reload is a separate publisher. Keep only receipts, not a second secret
 # store; do not change dotenv interpolation, launch ownership or reload policy.
 _RELOAD_RECEIPTS: dict[str, bytes] = {}
@@ -797,6 +800,7 @@ def _load_dotenv_with_fallback(
     is peeled. A bare call (``hermes send``'s direct reload) is its own pass, with no managed layer after
     it: it leaves the names the managed ``.env`` pinned at startup alone."""
     assignments = _parse_dotenv_file(path)
+    source = str(path.resolve())
     pinned = pinned_env_keys() if load_pass is None else frozenset()
     with _DOTENV_LOCK:
         if load_pass is None:
@@ -819,6 +823,9 @@ def _load_dotenv_with_fallback(
                 remember_inherited_path()  # a new terminal never reads this file; doctor judges that PATH
             os.environ[name] = value
             _DOTENV_PUBLISHED[name] = (baseline, value, load_pass)
+            _DOTENV_PUBLISHED_FROM[name] = (source, value)
+            if not managed and (_LAUNCH_ENVIRON or {}).get(name) == value:
+                disown_launch_value(name)  # the same value from both: ``.env`` owns it (``launch_supplied``)
             if value.strip():
                 _release_bridge_claim(name)
     # Every key this file defines, for the launch-residue strip: dotenv never unsets, so a key later
@@ -830,6 +837,53 @@ def _load_dotenv_with_fallback(
         name for name, value in assignments
         if not is_launch_only_env_key(name) and (value is not None or not managed))  # a bare name pins nothing
     _sanitize_loaded_credentials()  # httpx encodes headers as ASCII
+
+
+def _unpublish_keys_removed_from(path: Path, *, keep_terminal: bool = False) -> None:
+    """Take back what a load published from *path* once the file stops defining it.
+
+    ``os.environ`` is touched only while it still holds what ``.env`` put there: a value the shell, a secret
+    source or the managed ``.env`` set since is theirs. The name gets back the value this process was launched
+    with, if ``.env`` was hiding a different one, never an earlier ``.env`` value. The frozen launch env
+    (``launch_profile_policy``) is judged by its own record: it can hold an older ``.env`` value. A missing or
+    unreadable file revokes nothing, so an editor's replace or a lost mount does not drop live credentials.
+    *keep_terminal* leaves ``TERMINAL_*`` to the next load, which re-bridges them from ``config.yaml``."""
+    source = str(path.resolve())
+    removed: dict[str, tuple[str, str | None]] = {}
+    with _DOTENV_LOCK:
+        mine = {name: value for name, (src, value) in _DOTENV_PUBLISHED_FROM.items()
+                if src == source and not (keep_terminal and name.startswith("TERMINAL_"))}
+        if not mine:
+            return
+        try:
+            defined = {process_env_key(name) for name, value in _parse_dotenv_file(path) if value is not None}
+        except OSError:
+            return
+        source_writes = _SECRET_SOURCE_WRITES_BY_HOME.get(hermes_home_key(path.parent), {})
+        for name, value in mine.items():
+            if process_env_key(name) in defined:
+                continue
+            del _DOTENV_PUBLISHED_FROM[name]
+            current, launch = os.environ.get(name), (_LAUNCH_ENVIRON or {}).get(name)
+            removed[name] = (value, launch)
+            receipt = None if current is None else hashlib.sha256(os.fsencode(current)).digest()
+            ours = current in (value, cleaned_credential(name, value)) or _RELOAD_RECEIPTS.get(name) == receipt
+            if current is not None and ours and source_writes.get(name, ("", None))[1] != current:
+                if launch is None:
+                    del os.environ[name]
+                else:
+                    os.environ[name] = cleaned_credential(name, launch)
+            release_dotenv_claim(name)
+    policy = _launch_policy()  # called without the lock (see ``dotenv_publication_lock``)
+    if policy is not None:
+        for name, (value, launch) in removed.items():
+            policy._revoke_launch_env_dotenv(name, value, launch)
+
+
+def unpublish_removed_launch_dotenv_keys() -> None:
+    """Drop what the launch ``.env`` no longer defines without a full load, for a caller about to read the
+    launch env between loads: the launch secret scope and the Kanban dispatcher's worker env."""
+    _unpublish_keys_removed_from(_process_hermes_home() / ".env", keep_terminal=True)
 
 
 _LAUNCH_ONLY_WARNED: set[tuple[str, str, str]] = set()
@@ -1225,6 +1279,7 @@ def load_hermes_dotenv(
 
     if has_user_env and _load_user_dotenv(user_env, load_pass=load_pass):
         loaded.append(user_env)
+        _unpublish_keys_removed_from(user_env)
         _clear_known_keys_missing_from_dotenv(user_env)  # mirrors reload_env(): inherited keys must not leak
 
     # .op.env AFTER .env so .env wins, but the bootstrap OP_SERVICE_ACCOUNT_TOKEN reaches

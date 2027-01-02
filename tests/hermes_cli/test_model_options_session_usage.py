@@ -602,7 +602,8 @@ def test_frozen_launch_grant_after_rotation_and_removal(calls, numbered_grant, m
     assert os.environ[name] == rotated
     calls.clear()
     with policy.launch_profile_runtime_scope(home):
-        assert policy.launch_secret_scope(home)[name] == B  # generic launch semantics unchanged
+        # A key a dotenv load published leaves the frozen launch env with its line; the other sources' stays.
+        assert policy.launch_secret_scope(home).get(name) == (None if source == "initial" else B)
         row(A, NATIVE)
         join()
         accounts = row(A, NATIVE)["accounts"]

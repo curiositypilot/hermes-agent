@@ -153,6 +153,26 @@ def _revoke_launch_env_write(home: str, name: str) -> None:
             _snapshot[name] = rec[2]
 
 
+def _revoke_launch_env_dotenv(name: str, published: str, launch: Optional[str]) -> None:
+    """For ``env_loader`` only: the launch ``.env`` stopped defining *name*, last published as *published*.
+    The snapshot loses a value ``.env`` put there, possibly an older one than *published*, and gets *launch*
+    (what the process was launched with) when ``.env`` was hiding it. A secret source's write stays."""
+    from hermes_cli.env_loader import cleaned_credential
+    with _lock:
+        if _snapshot is None or (held := _snapshot.get(name)) is None:
+            return
+        if any(key == name and rec[1] == held for (_home, key), rec in _source_writes.items()):
+            return
+        frozen = _snapshot_dotenv_record.get(name, (None, published, 0))[1]
+        if name not in _snapshot_dotenv_names and held not in {
+                value for raw in (published, frozen) for value in (raw, cleaned_credential(name, raw))}:
+            return
+        if launch is None:
+            del _snapshot[name]
+        else:
+            _snapshot[name] = launch
+
+
 def _env_key(name: str, *, is_windows: Optional[bool] = None) -> str:
     """``os.environ`` folds case on Windows but the frozen launch env is a plain dict: a mixed-case ``.env``
     line has to normalize to the spelling the YAML bridge wrote, or the pop misses its own entry."""
@@ -358,7 +378,9 @@ def launch_secret_scope(launch_home: str | Path, *, template_env: Optional[dict[
     process remembered for its own path, where a renamed link no longer leads).
     """
     from gateway.bridged_env import follow_bridged_env
+    from hermes_cli.env_loader import unpublish_removed_launch_dotenv_keys
     from hermes_cli.secret_snapshot import build_profile_secret_snapshot
+    unpublish_removed_launch_dotenv_keys()  # a line deleted since the last load must not survive in the launch env
     scope = {k: v for k, v in _launch_env().items() if not is_global_env(k)}
     # The frozen env's config.yaml-bridged lists follow the live bridge, or a user removed from the
     # launch profile's config.yaml stays admitted until a restart; operator values stay frozen.

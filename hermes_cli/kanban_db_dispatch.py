@@ -2515,14 +2515,14 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     profile_arg = normalize_profile_name(task.assignee)
 
     from agent.secret_scope import is_multiplex_active
+    from hermes_cli.env_loader import unpublish_removed_launch_dotenv_keys
     from hermes_cli.kanban_worker_env import worker_client_env
     from terminal_backends.local import _is_routed_home, build_subprocess_env
 
     try:
         profile_home = resolve_profile_env(profile_arg)
     except FileNotFoundError:
-        # No profile dir (isolated test fixtures) — the CLI resolves it from
-        # HERMES_PROFILE (set below) instead.
+        # No profile dir (isolated test fixtures): the CLI resolves it from HERMES_PROFILE (set below).
         profile_home = None
 
     # Scrub for a ROUTED home, not only under multiplex: the authority test is "does this worker act
@@ -2530,9 +2530,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # Gating on the gateway-wide flag left B's worker inheriting the dispatcher's own OPENAI_API_KEY and
     # systemd-injected tokens on every single-profile host.
     routed = bool(profile_home) and _is_routed_home(profile_home)
-    # build_subprocess_env's secret scrub resolves terminal.env_passthrough vars through get_secret(),
-    # which without a bound scope reads the LAUNCH profile's ambient environment for a worker spawned
-    # on B's behalf (and raises under multiplex) — so bind B's whole scope around the build.
+    unpublish_removed_launch_dotenv_keys()  # a key deleted since the last load must not reach this worker
+    # build_subprocess_env's scrub resolves terminal.env_passthrough through get_secret(), which unscoped reads
+    # the LAUNCH profile's environment for B's worker (and raises under multiplex): bind B's whole scope.
     with (_worker_profile_scope(profile_home) if profile_home
           else contextlib.nullcontext()):
         env = build_subprocess_env(
