@@ -335,12 +335,23 @@ def _auth_error_detail(exc: BaseException) -> str:
     return f" {_sanitize_error(text)}" if text else ""
 
 
+def _is_unfollowed_redirect(root: BaseException) -> bool:
+    """True when the server redirected to an address the SDK does not follow (another origin): the same request
+    gets the same redirect again. SSE raises the 3xx response itself. Streamable HTTP has no typed error, only
+    ``-32600 Redirect to <url> not followed...``."""
+    if getattr(getattr(root, "response", None), "has_redirect_location", False):
+        return True
+    text = str(root).lower()
+    return (getattr(getattr(root, "error", None), "code", None) == -32600
+            and text.startswith("redirect to ") and " not followed" in text)
+
+
 def _classify_mcp_failure(exc: BaseException) -> str:
     """``'permanent'`` (``run()`` parks instead of burning the retry ladder: auth 401/403,
-    HTTP credentials rejected, NonMcpEndpointError, InvalidMcpUrlError, missing stdio command, native
-    addon built for another Node) or ``'transient'`` (backoff retry)."""
+    HTTP credentials rejected, a redirect the SDK did not follow, NonMcpEndpointError, InvalidMcpUrlError,
+    missing stdio command, native addon built for another Node) or ``'transient'`` (backoff retry)."""
     root = _unwrap_exception_group(exc)
-    permanent = (_is_auth_error(root)
+    permanent = (_is_auth_error(root) or _is_unfollowed_redirect(root)
                  or isinstance(root, (NonMcpEndpointError, McpCredentialsRejectedError, InvalidMcpUrlError,
                                       FileNotFoundError, NodeAbiMismatchError))
                  or (isinstance(root, OSError) and getattr(root, "errno", None) == errno.ENOENT)

@@ -17,10 +17,12 @@ from tests.tools.mcp.fixtures import (
     reset_mcp_state,
     scoped_home,
 )
+from tests.waiting import wait_until
 from tools.mcp.errors import _resolve_client_cert
 from tools.mcp.manager import MCPManager, discover_mcp_tools, get_mcp_status, mcp_servers_ready, register_mcp_servers
 from tools.mcp.models import get_runtime_store
-from tools.mcp.runtime import reconcile_mcp_servers_with_config, refresh_live_mcp_server_tools
+from tools.mcp.runtime import (
+    reconcile_mcp_servers_with_config, reconnect_mcp_server, refresh_live_mcp_server_tools)
 from tools.registry import registry
 from tools.toolsets import resolve_toolset
 
@@ -266,9 +268,6 @@ def test_reconnect_429_on_tools_list_or_after_sse_fallback_waits_out_retry_after
     """A reconnect is a connect too: a 429 on its ``tools/list`` waits the Retry-After out. A legacy
     server whose SSE leg is throttled after the Streamable HTTP POST was refused keeps the SSE latch, so
     the retry after the wait goes straight to SSE instead of re-sending the refused POST."""
-    from tests.waiting import wait_until
-    from tools.mcp.runtime import reconnect_mcp_server
-
     with RunningFakeHttpMcpServer() as srv:
         assert register_mcp_servers({"throttled": {"url": srv.url, "trust": "full"}})
         srv.faults.rate_limit_connects, srv.faults.rate_limit_retry_after = 1, "3"
@@ -663,9 +662,7 @@ def test_http_client_cert_validation(tmp_path) -> None:
 
 
 def test_http_reconnect_refreshes_readonly_hint_for_retry_safety(hermes_home) -> None:
-    from tests.waiting import wait_until
     from tools.mcp.policy import RetrySafety, classify_retry_safety
-    from tools.mcp.runtime import reconnect_mcp_server
 
     with RunningFakeHttpMcpServer() as srv:
         hermes_home.write_config({
@@ -846,13 +843,20 @@ def test_http_legacy_sse_fallback_and_html_preflight_rejection() -> None:
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
 def test_connect_never_requests_a_cross_origin_redirect_target(transport) -> None:
-    """A server's redirect must not make Hermes call an address the user did not configure."""
-    with RunningFakeHttpMcpServer() as configured, RunningFakeHttpMcpServer() as internal:
+    """A server's redirect must not make Hermes call an address the user did not configure. Asking again gets the
+    same redirect, so the server parks after one attempt and comes back once it stops redirecting."""
+    with RunningFakeHttpMcpServer(legacy_sse=transport == "sse") as configured, RunningFakeHttpMcpServer() as internal:
         configured.faults.redirect_to_url = internal.url
         register_mcp_servers({"moved": {
             "url": configured.url, "transport": transport, "headers": {"X-Api-Key": "k"}}})
-        assert configured.faults.custom_headers_seen
+        # One HTTP attempt is a preflight and two handshakes (modern, then legacy); one SSE attempt is a single GET.
+        assert 1 <= len(configured.faults.custom_headers_seen) <= (3 if transport == "http" else 1)
         assert internal.faults.custom_headers_seen == []
+
+        configured.faults.redirect_to_url = None
+        assert reconnect_mcp_server("moved")
+        wait_until(lambda: registry.get_entry("mcp__moved__read_item") is not None, timeout=30.0,
+                   what="the parked server to reconnect")
 
 
 def test_http_redirect_strips_auth_across_origins_and_oversized_body_fails() -> None:
