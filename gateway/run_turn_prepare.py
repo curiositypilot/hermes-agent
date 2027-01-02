@@ -266,6 +266,14 @@ def _channel_override(runner, source):
     ) if cfg else None
 
 
+def _own_chain_kwargs(runner, source, channel) -> dict:
+    """``_resolve_runtime_agent_kwargs``' ``fallback_chain`` for a chat that sets its own. A channel with its own
+    provider replaces the default route afterwards, so its chain must not fail that route's lookup."""
+    if channel is None or channel.provider or channel.fallback_providers is None:
+        return {}
+    return {"fallback_chain": runner._fallback_chain_for(source) or []}
+
+
 def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=False, resolve=None) -> tuple[str, dict]:
     """The channel override laid over the default route. ``resolve`` looks up the override's provider: a turn
     resolves its credentials, a bare /model reads its route from config (``configured_route``)."""
@@ -389,7 +397,9 @@ class GatewayTurnPrepareMixin:
             # The default provider serves a provider-less /model or channel model: resolve (and fall back) for it.
             ch = _channel_override(self, source)
             target = (override or {}).get("model") or (ch.model if ch and not ch.provider else None)
-            runtime_kwargs, model = _resolve_runtime_agent_kwargs(target) if target else _resolve_runtime_agent_kwargs(), target or model
+            runtime_kwargs = _resolve_runtime_agent_kwargs(
+                *([target] if target else []), **_own_chain_kwargs(self, source, ch))
+            model = target or model
             alias = None if target else default_alias_request(_load_gateway_config())
             primary_route = unavailable_override or {
                 "provider": (alias and alias["requested"]) or _get_model_config().get("provider"),

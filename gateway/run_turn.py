@@ -362,20 +362,47 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _resolve_enabled_toolsets_for_source(
         self, user_config: dict, source: SessionSource, platform_key: str,
     ) -> list:
-        """Enabled toolsets for an agent run, honoring an adapter ``toolsets_for_source()`` override
-        validated through the SAME ``_get_platform_tools`` path (unknown / platform-restricted
-        toolsets dropped, not trusted)."""
+        """Adapter route policy, then channel_overrides, then platform defaults.
+
+        An explicit list, including ``[]`` (no tools), replaces the platform list and is
+        validated through ``_get_platform_tools`` (unknown / platform-restricted toolsets
+        dropped, not trusted). Omitting ``enabled_toolsets`` inherits the platform list.
+        """
         from tools.toolsets import _get_platform_tools
         try:
             adapter = self._delivery_adapter_for(source)
             override = adapter.toolsets_for_source(source) if adapter is not None else None
         except Exception:
             override = None
+        from_channel = False
+        if not isinstance(override, list) and isinstance(source, SessionSource):
+            channel = self._channel_override_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            override = getattr(channel, "enabled_toolsets", None)
+            from_channel = isinstance(override, list)
+            # Nothing named is no tools. ``_get_platform_tools`` would still add what a platform list never
+            # names: ``x_search`` with xAI credentials, the platform's native toolset.
+            if from_channel and not set(override) - {"no_mcp"}:
+                return []
         if isinstance(override, list):
             pts = dict(user_config.get("platform_toolsets") or {})
             pts[platform_key] = [str(x) for x in override]
             user_config = {**user_config, "platform_toolsets": pts}
-        return sorted(_get_platform_tools(user_config, platform_key))
+            if from_channel:
+                # A channel list is closed: a plugin this platform has never saved
+                # would otherwise default on and put a browser on a local-only
+                # chat that asked for terminal only. Adapter route lists stay
+                # byte-identical to a platform_toolsets entry.
+                from tools.toolsets import _plugin_toolset_view
+                plugin_keys = _plugin_toolset_view()[0]
+                known = dict(user_config.get("known_plugin_toolsets") or {})
+                already = known.get(platform_key)
+                already_set = set(already) if isinstance(already, list) else set()
+                known[platform_key] = sorted(already_set | set(plugin_keys))
+                user_config = {**user_config, "known_plugin_toolsets": known}
+        enabled = _get_platform_tools(user_config, platform_key)
+        if from_channel and "x_search" not in override:
+            enabled.discard("x_search")  # credential-driven default-on: it sends the chat's text to xAI
+        return sorted(enabled)
 
     def _resolve_turn_toolsets(self, user_config: dict, source: SessionSource, platform_key: str):
         """``(enabled_toolsets, disabled_toolsets)`` for an agent run on ``source``."""

@@ -414,6 +414,8 @@ Details:
 
 - `model`, `provider`, and `system_prompt` are optional. Unset fields fall back to the global defaults. A room can also set intentional silence with `allow_silence`, which overrides the platform's own `allow_silence` (below).
 - `data_class` names a `kanban.data_policies.classes` key bound for every turn, slash command and background job of that chat. An unknown class fails the turn closed.
+- `enabled_toolsets` replaces the platform's tool list for that chat. Unset inherits the platform list; `[]`, or a value that cannot be read, means no tools. Only the toolsets you name are on, but MCP servers stay on unless the list has `no_mcp` (or names the servers to keep): `[terminal, no_mcp]` is the terminal and nothing else. `agent.disabled_toolsets` still applies, and a toolset list set by the platform's own route (for example a webhook route) wins.
+- `fallback_providers` replaces the top-level [`fallback_providers`](../features/fallback-providers.md) chain for that chat, in the same format. Unset inherits the profile chain; `[]` turns fallback off; a list with no usable entry keeps the profile chain and logs a warning.
 - Lookup order is exact channel/thread id first, then the **parent** channel/forum id — so Discord threads inherit their parent channel's override automatically.
 - Resolution priority for the model is: session `/model` override → `channel_overrides` → global config. A user running `/model` in a chat still wins over the channel default.
 - The `system_prompt` override replaces the global gateway prompt for that channel (it is ephemeral — injected per turn, not stored in history).

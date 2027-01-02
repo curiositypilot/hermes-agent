@@ -26,7 +26,7 @@ from gateway.restart import (
 from gateway.session import SessionSource
 from gateway.session_state import SERVICE_TIER_UNSET as _SERVICE_TIER_UNSET
 from hermes_cli.config import cfg_get
-from hermes_cli.fallback_config import apply_fallback_chain_to_agent, get_fallback_chain
+from hermes_cli.fallback_config import apply_fallback_chain_to_agent, get_fallback_chain, scoped_fallback_chain
 from hermes_cli.personality import resolve_ephemeral_system_prompt
 from utils import is_truthy_value
 
@@ -753,5 +753,18 @@ class GatewayConfigLoadersMixin:
             return self._fallback_model
         by_home[home_key] = self._fallback_model = get_fallback_chain(cfg) or None
         return self._fallback_model
+
+    def _fallback_chain_for(self, source: Any) -> list | None:
+        """Fallback chain for *source*'s agent: its ``channel_overrides`` entry's own ``fallback_providers``
+        when set (``[]`` disables fallback for the chat), else the refreshed profile chain."""
+        return self._channel_fallback_chain(source, self._refresh_fallback_model())
+
+    def _channel_fallback_chain(self, source: Any, inherited: list | None) -> list | None:
+        """*source*'s channel chain laid over *inherited*, the chain its session has without one."""
+        override = self._channel_override_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if override is None:
+            return inherited
+        return scoped_fallback_chain(inherited, override.fallback_providers, pinned=False, unattended=False,
+                                     owner=f"{source.platform.value} channel_overrides")
 
     _apply_fallback_chain_to_agent = staticmethod(apply_fallback_chain_to_agent)

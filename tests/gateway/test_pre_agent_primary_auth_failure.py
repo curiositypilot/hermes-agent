@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from gateway.config import ChannelOverride
 from gateway.session import Platform, SessionSource
 from gateway.turn_context import TurnContext
 from hermes_cli.auth import AuthError
@@ -116,7 +117,7 @@ def test_a_provider_less_override_that_fell_back_runs_the_fallback_entrys_model(
     runner, extra = _runner_with_real_runtime_resolution(), []
     if via == "channel":
         runner._serving_channel_config = lambda _source: object()
-        extra = [patch("gateway.run._get_channel_override", return_value=SimpleNamespace(model="hermes-x", provider=None))]
+        extra = [patch("gateway.run._get_channel_override", return_value=ChannelOverride(model="hermes-x"))]
     else:
         state = SimpleNamespace(conversation=SimpleNamespace(model_override={"model": "hermes-x"}))
         runner._peek_session_state.return_value = runner._session_state.return_value = state

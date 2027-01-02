@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import hermes_time
 import pytest
 
+from gateway.config import ChannelOverride
 from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin
 from gateway.session import Platform, SessionSource
@@ -73,7 +74,7 @@ def test_provider_less_channel_model_is_resolved_on_the_default_provider():
     resolve = MagicMock(return_value={"provider": "anthropic", "api_key": "k"})
     with patch("gateway.run._resolve_runtime_agent_kwargs", resolve), \
          patch("gateway.run._resolve_gateway_model", return_value="claude-opus-4-6"), \
-         patch("gateway.run._get_channel_override", return_value=SimpleNamespace(model="claude-x", provider=None)):
+         patch("gateway.run._get_channel_override", return_value=ChannelOverride(model="claude-x")):
         model, runtime = runner._resolve_session_agent_runtime(
             source=SessionSource(platform=Platform.LOCAL, chat_id="c"), session_key="test-session-key")
     resolve.assert_called_once_with("claude-x")

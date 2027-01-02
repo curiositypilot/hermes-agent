@@ -2050,16 +2050,19 @@ _CONVERSATION_SCOPED_STATE: tuple = (
     "_transcript_lag_streaks")
 
 
-def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None) -> dict:
+def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None, fallback_chain: Optional[list] = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
-    ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own). ``target_model``: a provider-less override's."""
+    ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own). ``target_model``: a provider-less override's.
+    ``fallback_chain``: a chat's own chain, walked instead of the configured one (``[]``: none)."""
     from hermes_cli.model_switch_providers import default_alias_request
     from hermes_cli.runtime_provider import _get_model_config, format_runtime_provider_error, resolve_runtime_with_fallback
 
     # A ``model.default`` alias runs its own model, endpoint and key; an explicit *target_model* is never one.
     config = _load_gateway_config()
+    if fallback_chain is not None:
+        config = {**config, "fallback_providers": fallback_chain, "fallback_model": None}
     alias = (not target_model and default_alias_request(config)) or {}
     # The primary the fallback notice names if it fails (#74349).
     _model_cfg = _get_model_config()

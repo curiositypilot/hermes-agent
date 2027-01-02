@@ -400,9 +400,10 @@ def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
 
 
 def scoped_fallback_chain(
-    inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,
+    inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str, unattended: bool = True,
 ) -> list[dict[str, Any]] | None:
-    """Fallback chain for a route owner that can pin its own primary (delegated child, cron job).
+    """Fallback chain for a route owner that can pin its own primary (delegated child, cron job) or
+    declare its own chain (a gateway chat's ``channel_overrides`` entry).
 
     A pinned owner (explicit provider, endpoint or model) never borrows the *inherited* chain: the
     operator chose that route, and a chain entry is a different provider and usually a different
@@ -411,9 +412,13 @@ def scoped_fallback_chain(
     *declared* value is the owner's own chain, normalized by :func:`get_fallback_chain` (malformed
     entries are dropped; nothing usable left falls back to the pinned/inherited default).
 
-    Every owner here is unattended work, so ``chat_only`` entries never reach its chain.
+    ``chat_only`` entries never reach an *unattended* owner's chain. A gateway chat passes False: its
+    agent drops them itself when the run is a background one.
     """
-    default = None if pinned else (drop_chat_only_entries(inherited, background=True) or None)
+    def usable(chain: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        return (drop_chat_only_entries(chain, background=True) if unattended else chain) or None
+
+    default = None if pinned else usable(inherited)
     if declared is None:
         return default
     if declared == []:
@@ -423,4 +428,4 @@ def scoped_fallback_chain(
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")
         return default
-    return drop_chat_only_entries(normalized, background=True) or None
+    return usable(normalized)

@@ -69,3 +69,11 @@ def test_data_class_round_trips_through_platform_config():
     round_tripped = PlatformConfig.from_dict(cfg.to_dict()).channel_overrides
     assert round_tripped["1720"].data_class == "local-only"
     assert "data_class" not in round_tripped["4003"].to_dict()
+
+
+def test_fallback_providers_round_trip_through_platform_config():
+    chain = [{"provider": "openai-codex", "model": "gpt-6.1-terra"}]
+    cfg = PlatformConfig.from_dict({"enabled": True, "channel_overrides": {"c1": {"model": "m", "fallback_providers": chain}}})
+
+    assert cfg.channel_overrides["c1"].fallback_providers == chain
+    assert PlatformConfig.from_dict(cfg.to_dict()).channel_overrides["c1"].fallback_providers == chain

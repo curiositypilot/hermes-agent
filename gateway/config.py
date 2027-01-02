@@ -20,6 +20,7 @@ from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_MAX_STRIKES,
     DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
 )
+from hermes_yaml import YAMLError
 from utils import fast_safe_load
 from utils.booleans import FALSY_STRINGS, parse_bool
 from utils.booleans import parse_bool_token as _bool_token
@@ -463,12 +464,35 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
     save_config(config)
 
 
+def _coerce_enabled_toolsets(raw: Any) -> Optional[list]:
+    """``None`` inherits the platform list. A string is a comma list, or a bracketed list saved as
+    text. A list is stripped names (YAML reads a bare numeric name as int). Anything else, one
+    unreadable item included, means no tools (``[]``), never the platform list or every MCP server:
+    a local-only chat must not fail open."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if raw.strip().startswith("["):
+            try:
+                raw = fast_safe_load(raw)
+            except YAMLError:
+                return []
+        else:
+            raw = raw.split(",")
+    if not isinstance(raw, list) or any(isinstance(item, bool) or not isinstance(item, (str, int)) for item in raw):
+        return []
+    return [name for item in raw if (name := str(item).strip())]
+
+
 @dataclass
 class ChannelOverride:
     """Per-channel reply policy/model/provider/system_prompt/data_class override (``platforms.<name>.channel_overrides[channel_id]``).
 
     ``data_class`` names a ``kanban.data_policies.classes`` key bound for every turn, slash command
-    and background job of the chat; an unknown class fails the turn closed (``ProviderDenied``)."""
+    and background job of the chat; an unknown class fails the turn closed (``ProviderDenied``).
+
+    ``enabled_toolsets`` replaces that chat's tool list (``None`` inherits, ``[]`` is no tools).
+    ``fallback_providers`` replaces the profile fallback chain (``[]`` disables it)."""
     model: Optional[str] = None
     provider: Optional[str] = None
     system_prompt: Optional[str] = None
@@ -476,6 +500,10 @@ class ChannelOverride:
     # This channel's ``compression.idle_compact_after_seconds`` (0 turns it off here); None = the global value.
     idle_compact_after_seconds: Optional[int] = None
     data_class: Optional[str] = None
+    # Same shape as the top-level key; replaces the profile chain for this chat ([] disables fallback).
+    fallback_providers: Optional[list] = None
+    # None inherits the platform list; [] exposes no tools; a list replaces the platform list.
+    enabled_toolsets: Optional[list] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -489,6 +517,9 @@ class ChannelOverride:
         # A malformed value is ignored (the global one applies); a negative one is 0 (off), as globally.
         idle = None if isinstance(idle, bool) else _coerce_num(int, idle, None)
         values["idle_compact_after_seconds"] = None if idle is None else max(0, idle)
+        # Only a present key is coerced: omitting it inherits (None). An unreadable value is [].
+        if "enabled_toolsets" in data:
+            values["enabled_toolsets"] = _coerce_enabled_toolsets(data.get("enabled_toolsets"))
         return cls(**values)
 
 
