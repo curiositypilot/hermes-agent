@@ -79,6 +79,7 @@ def test_run_xai_oauth_login_from_setup_does_not_hijack_active_provider(
     xai_state = auth["providers"]["xai-oauth"]
     assert xai_state["tokens"]["access_token"] == "tts-xai-access"
     assert xai_state["tokens"]["refresh_token"] == "tts-xai-refresh"
+    assert xai_state["logged_in_at"]  # a login, not a refresh: it ends a billing bench in the pool
 
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert config["model"]["provider"] == "openrouter"

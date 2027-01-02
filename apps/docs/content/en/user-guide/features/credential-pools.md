@@ -228,6 +228,9 @@ A short burst therefore no longer drains a multi-key pool for an hour, while a k
 really spent stays out until it resets. A pool's only key never sits out a throttle for more than 60
 seconds, since there is nothing to rotate to.
 
+A spent xAI login (`xai-oauth`) stays out when its token is refreshed, because a refresh adds no credit. Signing in
+again or `hermes auth reset xai-oauth` puts it back in use at once.
+
 Provider-supplied `reset_at` timestamps override these default cooldowns; a per-model 429 cooldown never runs longer than 8 days, and a per-model usage allowance no longer than 32 days. `hermes auth list` prints every active per-model cooldown under its credential.
 
 The `has_retried_429` flag resets on every successful API call, so a single transient 429 doesn't trigger rotation.

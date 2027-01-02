@@ -729,6 +729,7 @@ def test_xai_dashboard_poller_seeds_single_entry_and_clears_suppression(tmp_path
     after = json.loads(auth_path.read_text(encoding="utf-8"))
     assert after["active_provider"] == "openrouter"
     assert after["providers"]["xai-oauth"]["tokens"]["access_token"] == "xai-dashboard-access"
+    assert after["providers"]["xai-oauth"]["logged_in_at"]  # a login, not a refresh: it ends a billing bench
 
     # The credential pool has exactly one entry, seeded from the
     # singleton as ``device_code`` — no parallel ``manual:dashboard_*``

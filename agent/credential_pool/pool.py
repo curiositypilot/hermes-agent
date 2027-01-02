@@ -34,6 +34,7 @@ from agent.credential_pool.entries import (
     _exhausted_until,
     _prunable_manual_login,
     _signed_out_on_request,
+    status_after_rotation,
 )
 from agent.credential_pool.providers import get_pool_strategy
 from agent.credential_pool_admin import CredentialPoolAdminMixin
@@ -837,12 +838,14 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                     entry.id, display,
                 )
                 # A peer's renewal commits the same pair to this row and the singleton under its own verdict (a quota
-                # probe keeps the 429 cooldown), so adopt that verdict; a pair the row never held is a re-login.
+                # probe keeps the 429 cooldown), so adopt that verdict; a pair the row never held is a re-login, or a refresh
+                # made outside the pool.
                 peer_rotation = auth_mod._credential_token_pair(persisted) == (store_access, store_refresh)
                 field_updates: dict[str, Any] = {
                     "access_token": store_access or entry.access_token,
                     "refresh_token": store_refresh or entry.refresh_token,
-                    **({key: persisted.get(key) for key in _CLEAR_STATUS} if peer_rotation else _CLEAR_STATUS),
+                    **({key: persisted.get(key) for key in _CLEAR_STATUS} if peer_rotation
+                       else status_after_rotation(self.provider, entry, state)),
                 }
                 if isinstance(state, dict) and state.get("last_refresh"):
                     field_updates["last_refresh"] = state["last_refresh"]

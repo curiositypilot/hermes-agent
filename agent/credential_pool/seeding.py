@@ -16,7 +16,6 @@ from agent.credential_persistence import (
     sanitize_borrowed_credential_payload,
 )
 from agent.credential_pool.entries import (
-    _CLEAR_STATUS,
     _EXTRA_KEYS,
     _NOUS_EXTRA_STATE_KEYS,
     AUTH_TYPE_API_KEY,
@@ -27,6 +26,7 @@ from agent.credential_pool.entries import (
     _next_priority,
     _normalize_pool_auth_type,
     label_from_token,
+    status_after_rotation,
 )
 from agent.credential_pool.pool import (
     _TOKENS_SINGLETON_PROVIDERS,
@@ -72,7 +72,11 @@ def _is_source_suppressed_fn() -> Callable[[str, str], bool]:
 # --- Seeding --------------------------------------------------------------
 
 
-def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, payload: dict[str, Any]) -> bool:
+def _upsert_entry(
+    entries: list[PooledCredential], provider: str, source: str, payload: dict[str, Any], *,
+    login_state: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Add or update the *source* row; *login_state* is the auth.json singleton *payload* was read from, if any."""
     matching_indices = [idx for idx, entry in enumerate(entries) if entry.source == source]
     existing_idx = matching_indices[0] if matching_indices else None
     duplicate_indices = set(matching_indices[1:])
@@ -126,9 +130,11 @@ def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, p
                 field_updates[key] = value
         elif key in _EXTRA_KEYS and existing.extra.get(key) != value:
             extra_updates[key] = value
-    # A rotated token makes the old exhaustion/error state stale, model benches too (a re-login may be a new plan, #127917).
-    if token_changed and (existing.last_status is not None or existing.model_cooldowns):
-        field_updates.update(_CLEAR_STATUS, model_cooldowns=None, model_cooldown_kinds=None,
+    # A rotated token makes the old exhaustion/error state stale, model benches too (a re-login may be a new plan,
+    # #127917); a refresh keeps a billing bench.
+    if (token_changed and (existing.last_status is not None or existing.model_cooldowns)
+            and (status := status_after_rotation(provider, existing, login_state))):
+        field_updates.update(status, model_cooldowns=None, model_cooldown_kinds=None,
                              model_cooldown_provider_dated=None)
     if field_updates or extra_updates:
         if extra_updates:
@@ -194,12 +200,13 @@ class _Seeder:
         self.active_sources: set[str] = set()
         self.is_suppressed = _is_source_suppressed_fn()
 
-    def upsert(self, source: str, payload: dict[str, Any]) -> bool:
+    def upsert(self, source: str, payload: dict[str, Any], *, login_state: Optional[dict[str, Any]] = None) -> bool:
         """Upsert unless suppressed (``hermes auth remove`` must stay stable across loads)."""
         if self.is_suppressed(self.provider, source):
             return False
         self.active_sources.add(source)
-        ingested = _upsert_entry(self.entries, self.provider, source, {"source": source, **payload})
+        ingested = _upsert_entry(
+            self.entries, self.provider, source, {"source": source, **payload}, login_state=login_state)
         self.changed |= ingested
         return ingested
 
@@ -404,7 +411,7 @@ def _seed_tokens_singleton(seed: _Seeder, auth_store: dict[str, Any]) -> None:
         "base_url": base_url,
         "last_refresh": state.get("last_refresh"),
         "label": custom_label or label_from_token(tokens.get("access_token", ""), "device_code"),
-    })
+    }, login_state=state)
 
 
 def _seed_from_singletons(provider: str, entries: list[PooledCredential]) -> tuple[bool, set[str]]:

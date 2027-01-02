@@ -142,6 +142,10 @@ _CLEAR_STATUS: dict[str, Any] = {
 }
 _MARK_OK: dict[str, Any] = {**_CLEAR_STATUS, "last_status": STATUS_OK}
 
+# Providers whose interactive logins stamp ``providers.<id>.logged_in_at`` (``_save_xai_oauth_tokens(login=True)``),
+# so a changed token pair can be told apart: a login by the user, or a routine refresh.
+_LOGIN_STAMPED_PROVIDERS = frozenset({"xai-oauth"})
+
 
 def _normalize_pool_auth_type(provider: str, token: Any, auth_type: Any) -> str:
     """Infer pool auth metadata for token formats with one unambiguous meaning."""
@@ -345,6 +349,29 @@ def _prunable_manual_login(entry: PooledCredential) -> bool:
             and not auth_mod.pool_is_per_profile(entry.provider))
 
 
+def _is_billing_failure(error_code: Optional[int], failure_reason: Optional[str]) -> bool:
+    return error_code == 402 or failure_reason == FAILURE_REASON_BILLING
+
+
+def status_after_rotation(provider: str, entry: PooledCredential, state: Any) -> dict[str, Any]:
+    """Status updates for *entry* when it takes a different token pair from the auth.json singleton *state*.
+
+    A new pair makes an auth failure stale, but a token refresh adds no credit: a billing bench ends early
+    only for a login the user made after it started. That login counts as a reset at its own time, so a live
+    pool in another process honours it like ``hermes auth reset``. Providers without a login stamp clear on
+    every change.
+    """
+    if provider not in _LOGIN_STAMPED_PROVIDERS:
+        return dict(_CLEAR_STATUS)
+    login_at = _parse_absolute_timestamp(state.get("logged_in_at") if isinstance(state, dict) else None) or 0.0
+    if (entry.last_status == STATUS_EXHAUSTED and _is_billing_failure(entry.last_error_code, entry.failure_reason)
+            and login_at <= (entry.last_status_at or 0.0)):
+        return {}
+    if login_at > (entry.status_cleared_at or 0.0):
+        return {**_CLEAR_STATUS, "status_cleared_at": login_at}
+    return dict(_CLEAR_STATUS)
+
+
 def _exhausted_ttl(
     error_code: Optional[int],
     *,
@@ -378,8 +405,7 @@ def _exhausted_ttl(
     base = EXHAUSTED_TTL_429_SECONDS if error_code == 429 else EXHAUSTED_TTL_DEFAULT_SECONDS
     if failure_reason == FAILURE_REASON_BILLING_UNVERIFIED and error_code != 402:
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
-    is_billing = error_code == 402 or failure_reason == FAILURE_REASON_BILLING
-    if sole_credential and not is_billing:
+    if sole_credential and not _is_billing_failure(error_code, failure_reason):
         return min(base, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS)
     return base
 
