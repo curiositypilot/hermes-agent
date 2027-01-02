@@ -697,8 +697,10 @@ While a re-run is pending, the interim failure notice is suppressed — you get
 the real result when a re-run succeeds, or a normal failure alert once the
 ladder is exhausted. Any run that gets past the transient gate (success or
 failure) resets the ladder.
-Retries never fire past the schedule's own next occurrence when that comes
-sooner.
+Retries never fire past the schedule's own next occurrence. When that comes
+sooner, it takes the re-run's place: it uses up one of the re-runs and counts
+toward `repeat` as usual. A job that runs every few minutes therefore also
+alerts on the fourth failure in a row, not on the first.
 
 ```yaml
 cron:
