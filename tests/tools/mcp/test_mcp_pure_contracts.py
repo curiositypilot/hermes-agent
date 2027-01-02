@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from mcp.shared.exceptions import MCPError
 
 from tools.mcp.connection import _paginate_full_list
 from tools.mcp.errors import (
@@ -241,6 +242,18 @@ def test_identity_header_resolution_and_failure_classification(caplog: pytest.Lo
     assert _classify_mcp_failure(TimeoutError("timed out")) in ("transient", "timeout", "transport")
     assert node_abi_error("srv", "was compiled against a different Node.js version using NODE_MODULE_VERSION 115") is not None
     assert node_abi_error("srv", "ordinary error") is None
+
+
+@pytest.mark.parametrize("code,message,expected", [
+    (-32600, "Redirect to https://new.example/mcp not followed; use that URL as the endpoint", "permanent"),
+    (-32600, "Redirect to http://h/mcp not followed: it would downgrade this HTTPS endpoint", "permanent"),
+    (-32600, "Redirect to the login page failed", "transient"),
+    (-32600, "Upstream said: redirect to https://x not followed", "transient"),
+    (-32603, "Redirect to https://new.example/mcp not followed", "transient"),
+])
+def test_only_the_sdks_unfollowed_redirect_error_is_permanent(code: int, message: str, expected: str) -> None:
+    group = BaseExceptionGroup("unhandled errors in a TaskGroup", [MCPError(code, message)])
+    assert _classify_mcp_failure(group) == expected
 
 
 def test_retry_safety_classification_is_fail_closed() -> None:
