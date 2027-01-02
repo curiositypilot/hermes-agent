@@ -154,6 +154,23 @@ def walk_init_fallback_chain(agent, entries: list[dict[str, Any]], *,
     return InitFallbackPick(refused=tuple(refused))
 
 
+def native_init_key(agent, api_key, base_url):
+    """The key an anthropic_messages client is built with. Only native Anthropic falls back to the stored login:
+    other providers must use their own key or Anthropic credentials leak to third-party endpoints (#1739).
+
+    Fork: a missing native key is a login or a model bench, so it raises that AuthError; a key-less client
+    would fail as a terminal auth error. An Azure Foundry host keeps its empty key (#154242)."""
+    if api_key or agent.provider != "anthropic":
+        return api_key or ""
+    from agent.anthropic_credentials import native_anthropic_fallback_token
+    from hermes_cli.runtime_provider import _anthropic_token_or_raise
+    from utils import base_url_host_matches
+    token = native_anthropic_fallback_token(base_url, model=getattr(agent, "model", None))
+    if token or base_url_host_matches(str(base_url or ""), "azure.com"):
+        return token
+    return _anthropic_token_or_raise(model=agent.model)
+
+
 def init_anthropic_or_fallback(agent, api_key, fallback_model, *, build: Callable[[], None],
                                fall_back: Callable[[Any, Any, Exception], bool]) -> None:
     """Fork: a key-less native Anthropic primary whose token is missing or benched walks the init-time
