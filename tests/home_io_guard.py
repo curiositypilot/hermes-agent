@@ -80,6 +80,36 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PAYLOAD_MANIFEST_PROBE = _normcase(os.fspath(_REPO_ROOT.parent / "manifest.json"))
 
 
+def _checkout_git_dirs(checkout_root: Path) -> tuple[str, ...]:
+    """Normalized paths for a linked worktree's git dir, or ``()`` when ``.git`` is a directory.
+
+    A worktree under ``$HERMES_HOME`` keeps its git dir at ``<main>/.git/worktrees/<name>``,
+    which is inside the guarded home and outside the checkout. ``hermes_bootstrap`` stats
+    ``<git-dir>/hermes-update-pull`` on import (#181162). The common git dir stays guarded:
+    reading it is not that probe.
+    """
+    dot_git = checkout_root / ".git"
+    if not dot_git.is_file():
+        return ()
+    try:
+        text = dot_git.read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return ()
+    if not text.startswith("gitdir:"):
+        return ()
+    target = text[len("gitdir:"):].strip()
+    if not target:
+        return ()
+    raw = checkout_root / target
+    return tuple(sorted({
+        _normcase(os.path.abspath(raw)),
+        _normcase(os.path.realpath(raw)),
+    }))
+
+
+_CHECKOUT_GIT_DIR_STRS = _checkout_git_dirs(_REPO_ROOT)
+
+
 def _read_only_install_probe_allowed(absolute, *, metadata, content_read):
     """Whether one exempt install-machinery path admits *this* call: only the reads pm performs.
 
@@ -153,7 +183,7 @@ def _contains(path: str, prefix: str) -> bool:
 
 
 class HomeIOGuard:
-    def __init__(self, roots, installed_apps=lambda: ()):
+    def __init__(self, roots, installed_apps=lambda: (), *, checkout_root: Path | None = None):
         self.roots = roots
         # The machine's installed desktop app (``packaged_gui_app_paths()`` before any test ran):
         # deleting, replacing or writing into it is refused. Reads stay allowed: several update
@@ -161,6 +191,35 @@ class HomeIOGuard:
         self.installed_apps = installed_apps
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
+        # None means "the module global", so a test can retarget the real probe after the
+        # guard is installed. A checkout_root pins that guard to one tree instead.
+        self._custom_manifests: tuple[str, ...] | None = None
+        self._prefixes = _INTERPRETER_PREFIX_STRS
+        self._git_dirs = _CHECKOUT_GIT_DIR_STRS
+        if checkout_root is not None:
+            root = Path(checkout_root)
+            parent = root.parent
+            self._custom_manifests = tuple(sorted({
+                _normcase(os.path.join(os.path.abspath(parent), "manifest.json")),
+                _normcase(os.path.join(os.path.realpath(parent), "manifest.json")),
+            }))
+            self._git_dirs = _checkout_git_dirs(root)
+            extra = (
+                _normcase(os.path.abspath(root)),
+                _normcase(os.path.realpath(root)),
+            )
+            self._prefixes = tuple(dict.fromkeys((*_INTERPRETER_PREFIX_STRS, *sorted(extra))))
+
+    def _manifest_probes(self) -> tuple[str, ...]:
+        if self._custom_manifests is not None:
+            return self._custom_manifests
+        return (_PAYLOAD_MANIFEST_PROBE,)
+
+    def _git_dir_probe(self, path: str, *, metadata: bool) -> bool:
+        return any(
+            _within(path, git_dir) or (metadata and _contains(path, git_dir))
+            for git_dir in self._git_dirs
+        )
 
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False, link_op=False,
               content_read=False):
@@ -216,8 +275,7 @@ class HomeIOGuard:
             candidate = os.path.join(os.fspath(parent), candidate)
         return _normcase(os.path.abspath(candidate))
 
-    @staticmethod
-    def _lexical_exempt(absolute, roots, metadata, destructive, content_read=False):
+    def _lexical_exempt(self, absolute, roots, metadata, destructive, content_read=False):
         """Install-machinery exemptions judged on the literal path (before any resolution)."""
         # Resolving the root itself (get_default_hermes_root's relative_to probe) reads no
         # state; only its contents are guarded.
@@ -236,7 +294,7 @@ class HomeIOGuard:
         # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
         # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
         # realpath() walking up through its ancestors.
-        for prefix in _INTERPRETER_PREFIX_STRS:
+        for prefix in self._prefixes:
             if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                 return True
         # The PM tool store (<home>/tools/<tool>-<version>/...) around the managed interpreter
@@ -252,9 +310,17 @@ class HomeIOGuard:
             # pm's payload-manifest read of the checkout's own parent (see
             # _PAYLOAD_MANIFEST_PROBE and _read_only_install_probe_allowed): the reads that
             # probe performs and nothing else.
-            if absolute == _PAYLOAD_MANIFEST_PROBE:
+            if absolute in self._manifest_probes():
                 return _read_only_install_probe_allowed(
                     absolute, metadata=metadata, content_read=content_read)
+            # A linked worktree's git dir (see _checkout_git_dirs). Both the path the
+            # caller named and where it resolves must be that dir: a symlink planted
+            # there that points at other home state stays refused. Only the reads the
+            # bootstrap performs (stat / read); creating entries stays refused.
+            if (metadata or content_read) and self._git_dir_probe(absolute, metadata=metadata):
+                target = _normcase(os.path.realpath(absolute))
+                if self._git_dir_probe(target, metadata=metadata):
+                    return True
             # pm's own install-state records for this checkout (see _install_state_key):
             # ``<root>/installs/<this checkout's key>/<file>``, on the same read-only terms. A
             # sibling key's record is not this checkout's install machinery and stays guarded, and
@@ -268,13 +334,12 @@ class HomeIOGuard:
                             absolute, metadata=metadata, content_read=content_read)
         return False
 
-    @staticmethod
-    def _resolved_exempt(resolved, roots, metadata, destructive):
+    def _resolved_exempt(self, resolved, roots, metadata, destructive):
         """Install-machinery exemptions judged on the symlink-resolved path."""
         if metadata and resolved in roots:
             return True
         # A fixture symlink to the running interpreter resolves into its installation.
-        for prefix in _INTERPRETER_PREFIX_STRS:
+        for prefix in self._prefixes:
             if _within(resolved, prefix):
                 return True
         if not destructive:
