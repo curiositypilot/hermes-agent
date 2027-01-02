@@ -22,13 +22,29 @@ def stage_tenant_edit(conn: sqlite3.Connection, task_id: str, status: str, tenan
 
     A running card's worker was spawned in this tenant. Moving it underneath the
     worker would leave the process in the old project.
+
+    The move never loosens policy. A card with no explicit data class whose old
+    tenant resolved to a restricted class keeps that class as an explicit pin.
+    ``ProviderDenied`` from an unreadable policy propagates, so the move fails closed.
     """
+    from agent.provider_policy import is_restricted, resolve_data_class
+
     if status == "running":
         return False
-    row = conn.execute("SELECT tenant FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    row = conn.execute(
+        "SELECT tenant, data_class FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
     if row["tenant"] == tenant:
         return None
-    return (("tenant", tenant),), {"tenant": {"from": row["tenant"], "to": tenant}}
+    fields = (("tenant", tenant),)
+    payload = {"tenant": {"from": row["tenant"], "to": tenant}}
+    if row["data_class"] is None:
+        old = resolve_data_class({"id": task_id, "data_class": None, "tenant": row["tenant"]})
+        new = resolve_data_class({"id": task_id, "data_class": None, "tenant": tenant})
+        if old != new and is_restricted(old):
+            fields += (("data_class", old),)
+            payload["data_class_pinned"] = old
+    return fields, payload
 
 
 def backfill_result(

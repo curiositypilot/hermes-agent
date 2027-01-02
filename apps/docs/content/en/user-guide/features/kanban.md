@@ -1072,8 +1072,8 @@ hermes kanban list [--mine] [--assignee P] [--status S] [--tenant T] [--archived
 hermes kanban show <id> [--json]
 hermes kanban assign <id> <profile>                    # or 'none' to unassign
 hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to a profile
-hermes kanban edit <id> [--title ...] [--body ...]     # edit in place; --tenant is refused while the task is running
-        [--priority N] [--tenant <name>]
+hermes kanban edit <id> [--title ...] [--body ...]     # edit in place; --tenant is refused while running
+        [--priority N] [--tenant <name>]              # leaving a confidential tenant keeps that class
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
 hermes kanban schedule <id> [reason] [--until <ISO8601>]  # park in Scheduled; --until auto-wakes at the deadline, --then ask blocks it for you instead
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)

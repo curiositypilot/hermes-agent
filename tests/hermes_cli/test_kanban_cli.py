@@ -285,6 +285,7 @@ def test_kanban_edit_sets_tenant(kanban_home):
     [event] = _edited_events(task_id)
     assert event.payload["fields"] == ["tenant"]
     assert event.payload["tenant"] == {"from": "a", "to": "b"}
+    assert "data_class_pinned" not in event.payload
 
 
 def test_kanban_edit_tenant_refuses_running(kanban_home, capsys):
@@ -336,6 +337,46 @@ def test_kanban_edit_tenant_unchanged_is_noop(kanban_home):
     assert _edit_tenant(task_id, "a") == 0
 
     assert _edited_events(task_id) == []
+
+
+@pytest.fixture
+def policy_home(kanban_home):
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n  data_policies:\n    default: internal\n"
+        "    tenant_defaults: {work: confidential}\n"
+        "    classes:\n      internal: {providers: any, fallback: true, auxiliary: any}\n"
+        "      confidential: {providers: [anthropic], fallback: false, auxiliary: same_provider_or_fail}\n",
+        encoding="utf-8",
+    )
+    return kanban_home
+
+
+def test_edit_tenant_pins_restricted_class(policy_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="work card", tenant="work")
+        assert kb.edit_task(conn, task_id, tenant="x")
+
+    task = _task_row(task_id)
+    assert (task.tenant, task.data_class) == ("x", "confidential")
+    [event] = _edited_events(task_id)
+    assert event.payload["fields"] == ["tenant", "data_class"]
+    assert event.payload["data_class_pinned"] == "confidential"
+
+
+@pytest.mark.parametrize(("old", "new", "explicit"), [
+    ("x", "y", None),
+    ("x", "work", None),
+    ("work", "x", "internal"),
+])
+def test_edit_tenant_does_not_pin(policy_home, old, new, explicit):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="card", tenant=old, data_class=explicit)
+        assert kb.edit_task(conn, task_id, tenant=new)
+
+    task = _task_row(task_id)
+    assert (task.tenant, task.data_class) == (new, explicit)
+    [event] = _edited_events(task_id)
+    assert "data_class_pinned" not in event.payload
 
 
 def test_worker_link_preserves_foreign_child_rules(kanban_home, monkeypatch):
