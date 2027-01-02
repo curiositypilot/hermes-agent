@@ -58,7 +58,8 @@ def gated(password_hash, monkeypatch):
     clear_providers()
 
 
-def test_anonymous_status_carries_codes_not_diagnostic_text(gated):
+def test_anonymous_status_carries_codes_not_diagnostic_text(gated, monkeypatch):
+    monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")  # only a Cloud dashboard serves platforms signed out
     resp = gated.get("/api/status")
     assert resp.status_code == 200
     assert SECRET not in resp.text and "internal.example" not in resp.text
@@ -90,6 +91,7 @@ def test_forged_credentials_read_as_anonymous(gated):
 
 
 def test_hostile_platform_values_are_bounded(gated, monkeypatch):
+    monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")
     monkeypatch.setattr(_gw_status, "read_runtime_status", lambda *a, **k: {
         **RUNTIME, "exit_reason": "loop_liveness_watchdog",
         "platforms": {"telegram": {"state": "fatal", "error_code": f"x {SECRET}",

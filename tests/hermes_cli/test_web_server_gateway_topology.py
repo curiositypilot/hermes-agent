@@ -892,7 +892,7 @@ class TestStatusEndpointTopology:
         platforms = resp.json()["gateway_platforms"]
         assert "coder:telegram" not in platforms
 
-    def test_profile_names_and_mode_public_when_auth_gated(self, monkeypatch):
+    def test_profile_names_and_mode_public_on_a_gated_cloud_dashboard(self, monkeypatch):
         # Profile NAMES + gateway_mode are low-sensitivity product surface: the
         # Hermes Cloud Portal reads /api/status over the network (a gated bind)
         # to render the profile list, so they must survive the auth gate.
@@ -904,6 +904,7 @@ class TestStatusEndpointTopology:
                 "gateways": [{"profile": "default", "ports": {"webhook": 8644}}],
             },
         )
+        monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")
         monkeypatch.setattr(web_server.app.state, "auth_required", True, raising=False)
         try:
             resp = self.client.get("/api/status")
