@@ -258,6 +258,86 @@ def test_kanban_edit_updates_documented_task_fields(kanban_home):
     assert any(event.kind == "reprioritized" for event in events)
 
 
+def _edited_events(task_id):
+    with kbc.connect_closing() as conn:
+        return [event for event in kb.list_events(conn, task_id) if event.kind == "edited"]
+
+
+def _edit_tenant(task_id, tenant, result=None):
+    return kc._cmd_edit(argparse.Namespace(
+        task_id=task_id, title=None, body=None, priority=None, result=result,
+        summary=None, metadata=None, tenant=tenant,
+    ))
+
+
+def _task_row(task_id):
+    with kbc.connect_closing() as conn:
+        return kb.get_task(conn, task_id)
+
+
+def test_kanban_edit_sets_tenant(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="moved", tenant="a")
+
+    kc.run_slash(f"edit {task_id} --tenant b")
+
+    assert _task_row(task_id).tenant == "b"
+    [event] = _edited_events(task_id)
+    assert event.payload["fields"] == ["tenant"]
+    assert event.payload["tenant"] == {"from": "a", "to": "b"}
+
+
+def test_kanban_edit_tenant_refuses_running(kanban_home, capsys):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="live", tenant="a", assignee="worker")
+        assert kb.claim_task(conn, task_id, claimer="worker") is not None
+
+    assert _edit_tenant(task_id, "b") != 0
+    assert "running" in capsys.readouterr().err
+
+    assert _task_row(task_id).tenant == "a"
+    assert _edited_events(task_id) == []
+
+
+def test_kanban_edit_tenant_on_done_task(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="closed", tenant="a")
+        assert kb.complete_task(conn, task_id, result="done")
+
+    assert _edit_tenant(task_id, "b") == 0
+
+    assert _task_row(task_id).tenant == "b"
+
+
+def test_kanban_edit_tenant_empty_rejected(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="kept", tenant="a")
+
+    assert _edit_tenant(task_id, " ") == 2
+
+    assert _task_row(task_id).tenant == "a"
+    assert _edited_events(task_id) == []
+
+
+def test_kanban_edit_tenant_with_result_rejected(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="kept", tenant="a")
+        assert kb.complete_task(conn, task_id, result="done")
+
+    assert _edit_tenant(task_id, "b", result="new result") == 2
+
+    assert _task_row(task_id).tenant == "a"
+
+
+def test_kanban_edit_tenant_unchanged_is_noop(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="same", tenant="a")
+
+    assert _edit_tenant(task_id, "a") == 0
+
+    assert _edited_events(task_id) == []
+
+
 def test_worker_link_preserves_foreign_child_rules(kanban_home, monkeypatch):
     with kbc.connect_closing() as conn:
         worker = kb.create_task(conn, title="worker")
