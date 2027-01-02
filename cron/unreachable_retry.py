@@ -59,8 +59,8 @@ _RETRY_DELAYS_BY_CAUSE: dict[str, tuple[int, ...]] = {
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
 # retries already scheduled>, "at": <ISO instant of the pending retry>, "expr": <the cron
 # expression it was planned under>, "cause": <which transient class parked it>, "natural": <the
-# schedule's own next instant it was pulled ahead of>}. Cleared
-# by any run that gets past the transient gate.
+# schedule's own next instant it was pulled ahead of>}. Only "attempt" and "cause" are set while
+# the next re-run is a scheduled occurrence. Cleared by any run that gets past the transient gate.
 STATE_KEY = "unreachable_retry"
 
 
@@ -167,10 +167,10 @@ def _ladder_applies(job: dict[str, Any]) -> bool:
 
 def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
                     now: datetime, cause: Any = None) -> Optional[datetime]:
-    """The ladder instant ``plan_retry`` parks for this flagged failure, or None when it
-    parks nothing: not recurring, paused, disabled, ladder exhausted, or the schedule's
-    own *natural_next* fires at or before the rung. The single source of that decision
-    for ``plan_retry`` and ``will_retry``."""
+    """The instant of this flagged failure's next re-run, or None when there is none: not
+    recurring, paused, disabled or ladder exhausted. When the schedule's own *natural_next*
+    fires at or before the rung, that occurrence is the rung and *natural_next* itself is
+    returned. The single source of that decision for ``plan_retry`` and ``will_retry``."""
     delays = _retry_delays(_retry_cause(job) if cause is None else cause)
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
     if attempt >= len(delays) or not _ladder_applies(job):
@@ -180,13 +180,14 @@ def _ladder_instant(job: dict[str, Any], natural_next: Optional[datetime],
 
     retry_dt = _seconds_after(now, delays[attempt])
     if natural_next is not None and _instant_at_or_before(natural_next, retry_dt):
-        return None  # the natural occurrence IS the retry
+        return natural_next  # the natural occurrence IS the retry
     return retry_dt
 
 
 def will_retry(job: dict[str, Any]) -> bool:
-    """True iff ``plan_retry`` will park a re-run for this flagged failure, so the scheduler
-    may hold the interim notice. Called before ``mark_job_run``."""
+    """True iff ``plan_retry`` will spend a rung on this flagged failure (a parked re-run or a
+    sooner natural occurrence), so the scheduler may hold the interim notice. Called before
+    ``mark_job_run``."""
     from cron import oneshot_retry
     if oneshot_retry.will_park(job):
         return True
@@ -237,9 +238,9 @@ def keep_retry(job: dict[str, Any], now: str, slot: str) -> bool:
     run (*slot*, pending when it started) found the job busy and was taken off the schedule: it is due now."""
     from cron.jobs import _already_due
 
-    if parked_key(job):
-        return True
     state = job.get(STATE_KEY) or {}
+    if parked_key(job) or (state and "at" not in state):  # no "at": the re-run is the next occurrence
+        return True
     if (state.get("at") != slot or extra_fire.queued(job) or not _already_due(slot) or _already_due(state.get("natural"))
             or not _ladder_applies(job)):
         return False
@@ -271,13 +272,15 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     """Called under the jobs lock AFTER ``_advance_after_run`` computed the schedule's
     natural ``next_run_at`` for a failed, flagged run. Pulls ``next_run_at`` earlier to
     the ladder instant when that is sooner than the natural occurrence; exhausted or
-    inapplicable cycles clear state and leave the schedule untouched. Returns True when
-    a retry was scheduled."""
+    inapplicable cycles clear state and leave the schedule untouched. A natural occurrence at
+    or before the rung keeps its slot and only spends the attempt, so a short-cadence job
+    climbs the same bounded ladder. Returns True when a rung was spent."""
     from cron.jobs import _parse_aware  # late: jobs imports this module's helpers
 
     cause = _normalize_cause(cause)
     delays = _retry_delays(cause)
-    retry_dt = _ladder_instant(job, _parse_aware(job.get("next_run_at")), _hermes_now(), cause)
+    natural_next = _parse_aware(job.get("next_run_at"))
+    retry_dt = _ladder_instant(job, natural_next, _hermes_now(), cause)
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
     if retry_dt is None:
         if attempt >= len(delays) and _ladder_applies(job):
@@ -291,6 +294,15 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
                 attempt, job.get("next_run_at"))
         clear_state(job)
         return False
+    if retry_dt is natural_next:
+        # No ``at``: a natural occurrence counts toward ``repeat`` like any other (is_retry_run).
+        job[STATE_KEY] = {"attempt": attempt + 1, "cause": cause}
+        logger.info(
+            "Job '%s': %s — the scheduled occurrence at %s is re-run %d/%d",
+            job.get("name", job.get("id", "?")),
+            "session storage busy" if cause == STORAGE_BUSY_CAUSE else "model unreachable",
+            job.get("next_run_at"), attempt + 1, len(delays))
+        return True
     delay = delays[attempt]
     retry_at = retry_dt.isoformat()
     job[STATE_KEY] = {
