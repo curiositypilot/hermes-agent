@@ -772,6 +772,47 @@ reminder cooldown) → `resolved` (the job ran OK afterwards; re-opens on a
 repeat) or `closed` (acknowledged; terminal for that signature). Stored error
 text is secret-redacted and truncated before it is written.
 
+### Send failures to a command instead of a chat
+
+To turn failures into tickets, or to merge repeats before anyone is pinged, hand the notices to
+your own command. It is off by default:
+
+```yaml
+cron:
+  failure_route:
+    command: "python3 ~/bin/file-a-ticket.py"   # "" = off
+    timeout: 180                                # seconds
+```
+
+The command runs once per notice, without a shell, and reads one JSON object on stdin:
+
+| Field | Content |
+|---|---|
+| `source` | `cron` or `kanban` |
+| `job_id`, `job_name` | The job or card; empty when one notice covers several runs |
+| `text` | The notice, with known secret formats redacted |
+| `output_file` | The saved run document, or `null` |
+| `signature` | A fixed key for merging repeats; only on some notices |
+
+**Exit code 0 means the command took the notice over**, and no chat gets it. On any other exit
+code, a timeout or a command that cannot start, the chat notice is sent as usual and the cause is
+in the Hermes log.
+
+These notices are routed:
+
+- failed runs, including jobs with `failure_deliver: local`, and results a platform refused;
+- the provider-fallback line of a successful run (the report itself still goes to the chat);
+- runs cut off by a gateway shutdown, in one notice that gets at most 10 seconds;
+- [Kanban](./kanban.md) cards that gave up. `crashed` and `timed_out` attempts send no message
+  while a route is set, because the card is retried and ends as `gave_up` if it keeps failing.
+
+The alert-once rule above still applies, so a withheld repeat does not reach the command either.
+`hermes cron runs` shows a routed notice as `sent to cron.failure_route`.
+
+When a script fails, `text` ends with the last 300 characters of its stderr (or stdout). Chat
+notices leave script output out because it can hold credentials, and redaction only catches known
+formats, so treat what the command receives as sensitive.
+
 ### Fleet health check: `hermes cron doctor`
 
 `hermes cron doctor` is a read-only health check over every active job. It prints grouped, per-job issues and exits `1` while any finding stands, including historical late or catch-up dispatches (`0` when no findings remain).

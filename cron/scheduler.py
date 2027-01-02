@@ -554,6 +554,7 @@ from cron.scheduler_liveness import (
 from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session)
 from cron.constants import is_recurring
+from cron.failure_route import route_run_failure, with_fallback_notice
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
@@ -2468,7 +2469,7 @@ def run_job(
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
             # agent-declared failure marker keep their first-line/whole-response contract.
-            final_response = f"{setup.fallback_notice}\n\n{final_response}"
+            final_response = with_fallback_notice(job, setup.fallback_notice, final_response)
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else NO_RESPONSE_PLACEHOLDER
         # Text-file reads normalize newlines; count the same characters the
@@ -2894,6 +2895,7 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    routed: bool = False  # cron.failure_route took the notice: no chat send
 
 
 def _save_compose_deliver(
@@ -2940,11 +2942,8 @@ def _save_compose_deliver(
             logger.info(
                 "Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
     # Not a substring check: bare "SILENT"/"NO_REPLY" or a report quoting "[SILENT]" must
-    # not be swallowed; bracketed-prefix / trailing-line tolerance is kept.
+    # not be swallowed; bracketed-prefix / trailing-line tolerance is kept (#51438, #46917).
     if d.should_deliver and d.success and _is_cron_silence_response(deliver_content):
-        # Cron silence suppression — see _is_cron_silence_response. Replaces the old `SILENT_MARKER in
-        # ...upper()` substring check, which both leaked bracketless near-markers ("SILENT" / "NO_REPLY")
-        # and wrongly swallowed a real report that merely quoted "[SILENT]" mid-sentence (#51438, #46917).
         logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
         d.should_deliver = False
 
@@ -2953,6 +2952,12 @@ def _save_compose_deliver(
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
     if not d.should_deliver:
+        return
+    # Before the queue and outside the fence: a slow command must not hold the claim's lock.
+    if not d.success and route_run_failure(
+            job, None if d.agent_declared else d.error, deliver_content, output_file=output_file,
+            interrupted=_is_interrupted(job["id"], execution_token)):
+        d.routed = d.delivery_attempted = True
         return
     d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
     execution_id = job.get('execution_id')
@@ -3005,13 +3010,16 @@ def _deliver_crash_failure(
     incident_acked, failure_incident_id = _upsert_incident_for_failure(job, err_text)
     if incident_acked:
         return None, "suppressed_acked"
+    # Same text as the normal failure delivery: this run also counts toward failure_streak.
+    notice = _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job)
+    if route_run_failure(job, err_text, notice):
+        _mark_incident_alerted(failure_incident_id)
+        return None, "routed"
     delivery_error = None
     try:
         delivery_error = _deliver_result(
             job,
-            # Same text as the normal failure delivery: this run also counts toward
-            # failure_streak, so the nudge must leave through here too.
-            _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job),
+            notice,
             adapters=adapters,
             loop=loop,
             for_failure=True,

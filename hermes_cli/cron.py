@@ -369,6 +369,7 @@ _DELIVERY_OUTCOME_LABELS = {
     "unverified": ("failed or cut off (queue unreadable)", Colors.YELLOW),
     "queued": ("delivery pending", Colors.YELLOW),
     "not_configured": ("not delivered: no target", Colors.YELLOW),
+    "routed": ("sent to cron.failure_route", Colors.GREEN),
     "suppressed": ("nothing sent", Colors.DIM),
     "suppressed_acked": ("notice withheld", Colors.DIM),
 }

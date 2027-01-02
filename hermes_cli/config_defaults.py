@@ -1715,8 +1715,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # cron.model > model.default (the main agent model). An unpinned job follows the main
         # model on every run; cron.model decouples the whole fleet from chat. "" = fall through.
         "model": "",
-        # Inference provider paired with cron.model (NOT the scheduler provider below). "" = resolve
-        # from global config.
+        # Inference provider paired with cron.model (NOT the scheduler below). "" = from global config.
         "model_provider": "",
         # Cron SCHEDULER provider (WHEN a due job fires). "" = built-in in-process 60s ticker. Name
         # an installed provider (plugins/cron_providers/<name>/ or $HERMES_HOME/plugins/ <name>/),
@@ -1726,8 +1725,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Chronos settings; consulted only when provider == "chronos". All non-secret — the agent
         # holds NO scheduler credentials (provision reuses the Nous Portal token).
         "chronos": {
-            # NAS/portal base URL that arms/cancels one-shots and mints the inbound fire JWT (used
-            # as the expected issuer).
+            # NAS/portal base URL: arms/cancels one-shots, mints the inbound fire JWT (expected issuer).
             "portal_url": "https://portal.nousresearch.com",
             # This agent's publicly reachable base URL; NAS POSTs {callback_url}/api/cron/fire. ""
             # -> Chronos unavailable, resolver falls back to the built-in ticker.
@@ -1757,8 +1755,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Max due jobs run in parallel per tick. None/0 = unbounded (thread count only); 1 = serial.
         # Env override: HERMES_CRON_MAX_PARALLEL.
         "max_parallel_jobs": None,
-        # save_job_output keeps the N most recent .md files per job; 0 or negative disables pruning
-        # (for externally managed cleanup).
+        # save_job_output keeps the N most recent .md files per job; <= 0 disables pruning.
         "output_retention": 50,
         # Timeout (seconds) for a no-agent cron script. Env: HERMES_CRON_SCRIPT_TIMEOUT. Keep in
         # sync with cron.scheduler._DEFAULT_SCRIPT_TIMEOUT.
@@ -1781,6 +1778,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # silences a signature for good. 0 = re-alert on every failing run. Keep in sync with
         # cron.scheduler.DEFAULT_FAILURE_REPEAT_ALERT_HOURS.
         "failure_repeat_alert_hours": 6,
+        # Command that takes failure notices over from chat (JSON on stdin; cron/failure_route.py).
+        # Exit 0 = handled, no message; anything else = the chat notice as usual. "" = off.
+        "failure_route": {"command": "", "timeout": 180},
     },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per

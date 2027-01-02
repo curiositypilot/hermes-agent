@@ -33,8 +33,10 @@ def finish_interrupted_run(job, execution_id, delivery_error):
 def _classify_delivery_outcome(
     *, delivery_error, should_deliver: bool, unresolved_origin: bool,
     normalized_deliver: str, incident_acked: bool, success: bool,
-    delivery_queued=None, notification_suppressed: bool = False,
+    delivery_queued=None, notification_suppressed: bool = False, routed: bool = False,
 ) -> str:
+    if routed:
+        return "routed"
     if delivery_error:
         return "failed"
     if should_deliver and delivery_queued:
@@ -114,6 +116,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
             scheduler._delivery_lane_value(job, for_failure=not d.success)),
         incident_acked=d.incident_acked,
         success=d.success,
+        routed=d.routed,
     )
     from cron.delivery_outcome import record_delivery_result, settle_quietly, settled_outcome
     if d.delivery_error or delivery_outcome == "delivered":
@@ -127,7 +130,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
-    if delivery_outcome in ("delivered", "not_configured") and not d.success:
+    if delivery_outcome in ("delivered", "not_configured", "routed") and not d.success:
         # Failure ping left the process (or had a configured target): mark the incident alerted.
         scheduler._mark_incident_alerted(d.failure_incident_id)
     from functools import partial

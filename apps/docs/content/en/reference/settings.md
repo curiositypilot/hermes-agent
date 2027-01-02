@@ -452,6 +452,8 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `cron.chronos.portal_url` | `"https://portal.nousresearch.com"` |  |  | [Chronos Managed-Cron Contract](../developer-guide/chronos-managed-cron-contract.md) |
 | `cron.delivery.notify` | `true` |  |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |
 | `cron.failure_repeat_alert_hours` | `6` |  |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |
+| `cron.failure_route.command` | empty |  |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |
+| `cron.failure_route.timeout` | `180` |  |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |
 | `cron.max_parallel_jobs` | unset | `HERMES_CRON_MAX_PARALLEL` **(wins)** |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |
 | `cron.media_send_timeout_seconds` | `300` | `HERMES_CRON_MEDIA_SEND_TIMEOUT` **(wins)** |  | [Telegram](../user-guide/messaging/telegram.md) |
 | `cron.mirror_delivery` | `false` |  |  | [Scheduled Tasks (Cron)](../user-guide/features/cron.md) |

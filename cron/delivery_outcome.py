@@ -20,6 +20,7 @@ from contextlib import closing
 from typing import Optional
 
 from cron.delivery_queue import queue_path
+from cron.failure_route import active_route, route_job_notice
 from hermes_cli.sqlite_safe_read import connect_tracked
 from sqlite_support import read_only_db_uri
 
@@ -196,8 +197,8 @@ def record_delivery_result(
             resolve_delivery_incidents(job["id"])
             return
         lane, built = _notice_lane(job)
-        incident_id = _due_delivery_incident(job, has_lane=lane is not None)
-        if incident_id is None or lane is None:
+        incident_id = _due_delivery_incident(job, has_lane=lane is not None or active_route() is not None)
+        if incident_id is None:
             logger.info("Cron delivery %s: no failure notice (no lane other than the refused "
                         "target, or the incident was already raised)", execution_id)
             return
@@ -210,6 +211,8 @@ def record_delivery_result(
         content = delivery_failed_notice(
             job.get("name") or job["id"], job["id"], " ".join(cleaned.split())[:180],
             uncertain=uncertain)
+        if route_job_notice(job, content) or lane is None:
+            return
         # The payload keeps the run's execution id (an Inbox failure lane files into that run's
         # session); the queue key is the notice's own.
         notice_job = dict(job, failure_deliver=lane, _failure_incident_id=incident_id,

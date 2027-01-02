@@ -857,10 +857,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     async def _notify_interrupted_cron_jobs(self, job_ids) -> int:
         """Tell the owner of each just-interrupted cron job that its run died; returns notices sent.
 
-        The cron worker can't (its thread reaches ``_deliver_result`` after teardown closed the
-        transport), so this runs post-interrupt while adapters are still connected. Best-effort.
-
-        Its thread reaches ``_deliver_result`` asynchronously, and by then ``_bounded_adapter_teardown`` has
+        Best-effort. The cron worker can't: its thread reaches ``_deliver_result`` late, when ``_bounded_adapter_teardown`` has
         closed the transport — so the notice never leaves the process, and ``_consume_interrupted_flag``
         discards the resulting ``delivery_error`` along with it. The run's only trace is a line in jobs.json
         nobody reads (#82232).
@@ -876,6 +873,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             from cron.scheduler import _resolve_delivery_targets
         except Exception as e:
             logger.debug("Cron interrupt notification unavailable: %s", e)
+            return 0
+        from cron.failure_route import route_interrupted_runs
+        if await asyncio.to_thread(route_interrupted_runs, job_ids):
             return 0
         action = t("gateway.shutdown.action_restarting" if self._restart_requested else "gateway.shutdown.action_shutting_down")
         notified: set = set()

@@ -565,6 +565,10 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
 }
 
 
+# Error kinds ``cron.failure_route`` takes from the chat (``_KanbanNotification._routed``).
+_ROUTED_KINDS = frozenset({"gave_up", "crashed", "timed_out"})
+
+
 # --- Delivery of one claimed batch (one subscription, N events) ---
 
 
@@ -753,6 +757,25 @@ class _KanbanNotification:
                                display_text=self.synth.partition("\n")[0])
         self._log_woke()
 
+    async def _routed(self, ev: Any) -> bool:
+        """True when ``cron.failure_route`` (the subscriber profile's) replaces this event's ping.
+
+        ``gave_up`` is handed to the command; a command that does not take it leaves the ping.
+        ``crashed``/``timed_out`` are retries in flight, recorded on the card, and a card that keeps
+        failing ends as ``gave_up``: no ping while a route is set."""
+        if ev.kind not in _ROUTED_KINDS:
+            return False
+        from cron.failure_route import configured_route, route_notice
+        from gateway.warning_notifications import effective_user_config
+        route = configured_route(effective_user_config())
+        if route is None or ev.kind != "gave_up":
+            return route is not None
+        attempts = _payload(ev, "failures") or "several"
+        error = _payload(ev, "error") or "no error recorded"
+        return await asyncio.to_thread(route_notice, route, {
+            "source": "kanban", "job_id": self.task_id, "job_name": self.title, "output_file": None,
+            "text": f"{self.task_id} gave up after {attempts} attempts: {error}"})
+
     async def _send_event(self, ev: Any, msg: str) -> bool:
         """Send one text ping; raises on adapter exception or SendResult(success=False)."""
         from gateway.warning_notifications import present_notification
@@ -815,7 +838,7 @@ class _KanbanNotification:
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
-                if await self._send_event(ev, msg) is False:
+                if not (await self._routed(ev) or await self._send_event(ev, msg)):
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
