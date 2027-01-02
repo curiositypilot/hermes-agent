@@ -35,10 +35,10 @@ REFUSALS = {
 }
 
 
-def _hint(body, tmp_path):
+def _hint(body, tmp_path, **tracker):
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "AGENTS.md").write_text('Notes. {"exit_code": 0, "output": "fine"}')
-    hint = SubdirectoryHintTracker(str(tmp_path)).check_tool_call("read_file", {"path": str(tmp_path / "sub" / "a.txt")})
+    hint = SubdirectoryHintTracker(str(tmp_path), **tracker).check_tool_call("read_file", {"path": str(tmp_path / "sub" / "a.txt")})
     assert hint
     return body + hint
 
@@ -76,6 +76,7 @@ APPENDERS = {"hint": _hint, "warning": _guard("warn"), "hard-stop": _guard("halt
              "late-lsp": _notice(_late_lsp),
              "plugin-live": _notice(live_notice({"name": "demo", "live_now": {"skills": [{"name": "demo:demo"}]}})),
              "mcp-reconcile": _notice(format_mcp_reconcile_notice(added=["demo"], tool_count=2)),
+             "hint-pointer": lambda body, tmp_path: _hint(body, tmp_path, pointers=True),
              "warning-then-hint": lambda body, tmp_path: _hint(_guard("warn")(body, tmp_path), tmp_path)}
 
 

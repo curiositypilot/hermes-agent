@@ -93,6 +93,7 @@ A flag lasts for one launch. API keys and other secrets are variables, not setti
 | `agent.stall_guards` | `true` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `agent.stream_drain_timeout` | `2.0` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `agent.stream_max_lifetime` | `0` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
+| `agent.subdirectory_hint_pointers` | `false` |  |  | [Context Files](../user-guide/features/context-files.md) |
 | `agent.task_completion_guidance` | `true` |  |  | [Advanced settings](./advanced-settings.md) |
 | `agent.text_verbosity` | empty |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
 | `agent.tool_use_enforcement` | `"auto"` |  |  | [Hermes Agent Configuration](../user-guide/configuration.mdx) |
