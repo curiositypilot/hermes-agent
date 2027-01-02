@@ -134,7 +134,7 @@ def test_the_users_messages_decide_whether_the_review_runs(monkeypatch, answer, 
     monkeypatch.setattr(br, "_parent_can_emit_tool_calls", lambda _agent: True)
     monkeypatch.setattr(br, "_resolve_review_runtime", lambda *_: {**dict.fromkeys(("provider", "model", "base_url", "api_key", "api_mode"), "x"),
                                                                   "request_overrides": overrides, "routed": False})
-    monkeypatch.setattr("agent.chat_completion_helpers._provider_preferences_for_agent", lambda _agent: prefs)
+    monkeypatch.setattr("agent.provider_routing._provider_preferences_for_agent", lambda _agent: prefs)
     monkeypatch.setattr(br, "_run_review_fork", review)
     messages = [{"role": "user", "content": "write it"}, {"role": "assistant", "content": "SECRET WORK"}, {"role": "user", "content": "thanks"}]
     for ask_first in (True, False):

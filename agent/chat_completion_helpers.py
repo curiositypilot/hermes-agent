@@ -48,6 +48,7 @@ from agent.model_metadata import is_local_endpoint
 from agent.usage_pricing import has_chat_usage_counts, hoist_choice_usage
 from agent.audio_eviction_policy import prepare_audio_for_route
 from agent.process_transport import waits_like_local
+from agent.provider_routing import _provider_preferences_for_agent
 from session_rules.turns import _IMAGE_PART_TYPES, flatten_message_text
 from session_rules.tool_call_entries import is_no_arguments
 from agent.message_metadata import append_message, drop_request_reasoning_tokens, data_use_requirement, stamp_message_timestamp
@@ -69,7 +70,6 @@ from terminal_backends.lifecycle import cleanup_vm, is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int
 
 logger = logging.getLogger(__name__)
-_OPENROUTER_PROVIDER_SORT_VALUES = {"throughput", "latency", "price"}
 _PROVIDER_STREAM_SSE_FIELDS = {"event", "data", "id", "retry"}
 _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 
@@ -436,74 +436,6 @@ def _bound_openai_codex_stale_timeout(stale_timeout: float, est_tokens: int) -> 
         stale_timeout = max(stale_timeout, floor)
     hard_timeout = env_float("HERMES_CODEX_HARD_TIMEOUT_SECONDS", 1500.0)
     return min(stale_timeout, hard_timeout) if hard_timeout > 0 else stale_timeout
-
-
-def _validated_openrouter_provider_sort(raw_sort: Any) -> Optional[str]:
-    """Return a normalized OpenRouter provider.sort value or None."""
-    if not isinstance(raw_sort, str):
-        return None
-    sort_value = raw_sort.strip().lower()
-    if not sort_value:
-        return None
-    if sort_value in _OPENROUTER_PROVIDER_SORT_VALUES:
-        return sort_value
-    logger.warning("Ignoring invalid OpenRouter provider.sort value %r (allowed: %s)", raw_sort,
-        ", ".join(sorted(_OPENROUTER_PROVIDER_SORT_VALUES)))
-    return None
-
-
-def _validated_zdr(raw_zdr: Any) -> Optional[bool]:
-    """Return a validated OpenRouter ``provider.zdr`` boolean, or None when unset.
-
-    ``zdr`` is a privacy control, so the value is validated, never coerced by truthiness
-    (``bool("false")`` is True). Accepted: a real boolean, or the strings "true"/"false".
-    Any other value is ignored with a warning: the request goes out without the pin."""
-    if raw_zdr is None:
-        return None
-    if isinstance(raw_zdr, bool):
-        return raw_zdr
-    if isinstance(raw_zdr, str):
-        lowered = raw_zdr.strip().lower()
-        if lowered == "true":
-            return True
-        if lowered == "false":
-            return False
-    logger.warning("Ignoring invalid OpenRouter provider.zdr value %r (expected true or false)", raw_zdr)
-    return None
-
-
-def _provider_preferences_for_agent(agent) -> dict[str, Any]:
-    """Build the validated provider-routing object shared by request paths.
-
-    ``provider_routing.models.<id>`` overlays the flat values for the CURRENT ``agent.model``
-    (so ``/model`` switches, fallbacks, and delegated children on another model each get their
-    own pins without any surface re-plumbing the kwargs). ``provider_routing.zdr`` is read from
-    the same configuration snapshot as ``models`` — one read per call.
-
-    If the configuration cannot be read, the routing overrides are omitted and the failure is
-    logged: ``zdr`` is a privacy control, so its loss is never silent, and a config read error
-    does not block the request."""
-    provider_routing: dict[str, Any] = {}
-    try:
-        from hermes_cli.config import load_config_readonly
-
-        raw_pr = load_config_readonly().get("provider_routing")
-        if isinstance(raw_pr, dict):
-            provider_routing = raw_pr
-    except Exception as exc:
-        logger.warning("provider_routing not applied: configuration read failed: %s", exc)
-    flat = {"only": agent.providers_allowed, "ignore": agent.providers_ignored, "order": agent.providers_order,
-        "sort": agent.provider_sort, "require_parameters": agent.provider_require_parameters,
-        "data_collection": agent.provider_data_collection, "zdr": provider_routing.get("zdr")}
-    per_model = {}
-    with contextlib.suppress(Exception):
-        from hermes_constants import resolve_per_model_provider_routing
-        per_model = resolve_per_model_provider_routing(agent.model, provider_routing.get("models"))
-    merged = {**flat, **{k: v for k, v in per_model.items() if k in flat}}
-    merged["sort"] = _validated_openrouter_provider_sort(merged["sort"])
-    merged["require_parameters"] = True if merged["require_parameters"] else None
-    merged["zdr"] = _validated_zdr(merged["zdr"])
-    return {key: value for key, value in merged.items() if value}
 
 
 def _prompt_cache_scope_for_agent(agent) -> str | None:
