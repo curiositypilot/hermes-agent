@@ -59,10 +59,11 @@ _DB_URL_PASSWORD_RE = re.compile(
 # imports may read at import time. HERMES_DELEGATED_CHILD_CONTEXT must ride
 # along or a child that imports Hermes code loses the Kanban mutation guard
 # while still inheriting HERMES_HOME. HERMES_CRON_SCRIPT (agent.session_client_env)
-# likewise keeps `hermes kanban` from taking a scheduled job for a person.
+# likewise keeps `hermes kanban` from taking a scheduled job for a person, and
+# HERMES_DATA_CLASS keeps its model calls on the providers its data class allows.
 _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT",
-    "HERMES_CRON_SCRIPT",
+    "HERMES_CRON_SCRIPT", "HERMES_DATA_CLASS",
 })
 
 # Windows-only: without these the CRT itself fails — socket.socket() raises

@@ -29,6 +29,8 @@ HOST_BEHAVIOUR = ('HERMES_PREFILL_MESSAGES_FILE', 'HERMES_ENABLE_PROJECT_PLUGINS
 # The scheduler's mark on a job script, which `hermes chat -q` in that script hands to its session. Only
 # the held-card check of `hermes kanban` reads it; approvals do not (that is HERMES_CRON_SESSION).
 CRON_SCRIPT_ENV = 'HERMES_CRON_SCRIPT'
+# The data class of the scheduled job (or card) whose process started this client; bound for its turns too.
+DATA_CLASS_ENV = 'HERMES_DATA_CLASS'
 TOOL_ENV = ('PATH', 'VIRTUAL_ENV', 'GOPATH', 'GOROOT', 'CARGO_HOME', 'RUSTUP_HOME', 'JAVA_HOME')
 TOOL_ENV_PREFIXES = ('CONDA_', 'NODE_', 'NVM_', 'PYENV_')
 # ``terminal.client_env_passthrough`` names more non-secret toolchain variables for a profile.
@@ -63,7 +65,8 @@ def client_env_rules(config, *, local=True) -> dict:
     """The normalisation rules (plain data) a session's map is filtered by, frozen with it: an exact retry
     is judged by these, never by the profile's allowlist or the secret policy as they are later. A client
     not proven ``local`` keeps only the values that name nothing on this host (prompt, provider request)."""
-    return {'behaviour': [*(n for n in BEHAVIOUR_ENV if local or n not in HOST_BEHAVIOUR), CRON_SCRIPT_ENV],
+    return {'behaviour': [*(n for n in BEHAVIOUR_ENV if local or n not in HOST_BEHAVIOUR), CRON_SCRIPT_ENV,
+                          DATA_CLASS_ENV],
             'names': sorted(set(TOOL_ENV) | configured_names(config)) if local else [],
             'prefixes': list(TOOL_ENV_PREFIXES) if local else [], 'secret': list(_SECRET_SUBSTRINGS)}
 
@@ -118,9 +121,11 @@ def client_env_scope(env, *, local=True, rules=None):
     """Bind one session's client environment (``None``: the gateway's own) for this context; ``local``
     is the gateway's own proof, frozen in the session's policy, that the client runs on this host;
     ``rules`` the normalisation rules frozen with it (``client_env_rules``; ``None``: the built-ins)."""
+    from agent.provider_policy import data_class_scope
     token = _BOUND.set(None if env is None else (env, bool(local), rules))
     try:
-        yield
+        with data_class_scope((env or {}).get(DATA_CLASS_ENV)):
+            yield
     finally:
         _BOUND.reset(token)
 
@@ -141,11 +146,13 @@ def session_env(name: str, default: str = '') -> str:
 
 
 def cron_origin_env() -> dict[str, str]:
-    """The mark for a child process of a scheduled job, its script, or a chat that script started."""
+    """The mark for a child process of a scheduled job, its script, or a chat that script started, with
+    the job's data class when one is bound."""
+    from agent.provider_policy import bound_class_env
     from gateway.session_context import get_session_env
     from utils import is_truthy_value
     cron = is_truthy_value(get_session_env('HERMES_CRON_SESSION', '')) or session_env(CRON_SCRIPT_ENV)
-    return {CRON_SCRIPT_ENV: '1'} if cron else {}
+    return {CRON_SCRIPT_ENV: '1'} | bound_class_env() if cron else {}
 
 
 def tool_env() -> dict[str, str]:

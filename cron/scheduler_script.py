@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from agent.provider_policy import bound_class_env
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
 from pathlib import Path
@@ -513,6 +514,7 @@ def _run_job_script(
         # Tells a `hermes kanban` command in the script that no person ran it. Not HERMES_CRON_SESSION: that
         # would also put `hermes chat -q` in a script under approvals.cron_mode.
         env["HERMES_CRON_SCRIPT"] = "1"
+        env.update(bound_class_env())  # the script's own model calls keep the job's data class
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
