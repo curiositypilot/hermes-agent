@@ -126,6 +126,24 @@ The content goes through:
 
 If the file is empty, whitespace-only, or cannot be read, Hermes falls back to a built-in default identity ("You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask..."). This fallback also applies when `skip_context_files` is set (e.g., in subagent/delegation contexts).
 
+### Sections only for chat
+
+Some of a SOUL.md is about talking to you: reply length, when to ask first, how to end a message. A [Kanban](./kanban.md) worker reports to the board, so for it that text is only extra tokens on every call. Put such parts between two marker lines:
+
+```markdown
+# Personality
+
+You are a pragmatic senior engineer with strong taste.
+
+<!-- chat-only -->
+## Replies
+- Start with the next action
+- Keep it under 150 words
+<!-- /chat-only -->
+```
+
+Workers started by the Kanban dispatcher get `SOUL.md` without the marked sections. Every other session gets the full text, and the marker lines themselves are never sent. Each marker needs its own line. If one is missing its partner, nothing is left out and a warning goes to the log.
+
 ### How the default SOUL.md reports work
 
 The seeded `SOUL.md` also says how Hermes reports: one line when a background job finishes while other work is still running, then one full report when everything is done. These rules are only in `SOUL.md`, so edit or delete them there to get longer or shorter updates.

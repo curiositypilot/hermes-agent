@@ -39,6 +39,7 @@ from agent.skill_utils import (
     skill_matches_platform, skill_matches_platform_list, still_regular,
 )
 from agent.skills_walk import forget_skills_walk, skill_tree
+from agent.soul_sections import resolve_chat_only_sections
 from approval.threat_patterns import scan_for_threats as _scan_for_threats
 from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
 from tools.skill_revocation import list_version, revoked_skills, split_revoked
@@ -1741,7 +1742,7 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
             # Plugin-era desktop builds appended a frozen Bot Mode roster to SOUL.md; the server
             # now injects the live section in Bot Chat only, so the copy is dead weight everywhere.
             from bots.roster_probe import strip_legacy_protocol
-            content = strip_legacy_protocol(content).strip()
+            content = strip_legacy_protocol(resolve_chat_only_sections(content)).strip()
         if not content:
             return None
         # `hermes profile install <git-url>` / `profile update` plant a third-party SOUL.md into a
