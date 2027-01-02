@@ -170,3 +170,20 @@ def test_unbuildable_repository_environment_refuses_without_spawning_git(tmp_pat
     assert "could not be run safely" in result["error"]
     assert not [argv for argv in spawned if "diff" in argv or "rev-parse" in argv]
     assert not marker.exists()
+
+
+def test_refused_untracked_listing_is_an_error_not_an_empty_diff(tmp_path, monkeypatch):
+    """Discovery runs per git call, so it can fail (time out) on the listing alone."""
+    repo, _marker = _make_repo(tmp_path)
+    (repo / "new.txt").write_text("fresh\n")
+    real_run = working_diff._run
+
+    def refuse_listing(args, cwd, **kwargs):
+        return (working_diff._REFUSED, "") if args[0] == "ls-files" else real_run(args, cwd, **kwargs)
+
+    monkeypatch.setattr(working_diff, "_run", refuse_listing)
+
+    result = collect_working_diff(str(repo))
+
+    assert result["success"] is False
+    assert FILTER_DISCOVERY_FAILED in result["error"]
