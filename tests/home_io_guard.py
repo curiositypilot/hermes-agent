@@ -227,6 +227,10 @@ class HomeIOGuard:
             return
         self.checking.active = True
         try:
+            # psutil reports a replaced binary as "<path> (deleted)". That string is not a path,
+            # and resolving it walks into the home. It carries no file I/O of its own.
+            if isinstance(value, (str, os.PathLike)) and os.fsdecode(value).endswith(" (deleted)"):
+                return
             absolute = self._absolute_path(value, dir_fd)
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,

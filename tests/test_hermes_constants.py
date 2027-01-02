@@ -513,7 +513,7 @@ class TestSecureParentDir:
         secure_parent_dir(target2)
         assert called_with2 == [], "must not chmod dirs inside the install tree"
 
-    def test_install_tree_siblings_still_hardened(self, monkeypatch):
+    def test_install_tree_siblings_still_hardened(self, tmp_path, monkeypatch):
         """Paths OUTSIDE the install tree must still be chmod'd.
 
         Negative boundary for the install-tree exclusion (#93050): the guard
@@ -521,8 +521,14 @@ class TestSecureParentDir:
         starts with the install root's name (``<install_root>-data``) must
         still receive parent-dir hardening. Pins that the exclusion cannot
         silently widen into a string-prefix match.
+
+        The install root is a temp directory. Using the real checkout would
+        chmod a sibling under the operator's data home when that checkout
+        lives inside it.
         """
-        install_root = Path(hermes_constants.__file__).resolve().parent
+        install_root = tmp_path / "hermes-agent"
+        install_root.mkdir()
+        monkeypatch.setattr(hermes_constants, "_INSTALL_ROOT", install_root)
 
         # Prefix-named sibling of the install root (/opt/hermes-data/...).
         prefix_sibling = Path(str(install_root) + "-data")
