@@ -582,6 +582,62 @@ def _neutralize_git_safe_directory_read(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_running_checkout_lookups(request, monkeypatch):
+    if request.node.get_closest_marker("real_checkout_store"):
+        return
+    # A checkout under the data home must not use the machine's install.
+    # store_root and owning_install_root walk parent manifests and the interpreter's
+    # checkout; in a worktree under ~/.hermes that walk reaches the real install.
+    # A result inside the real home is sent to the test's own home instead.
+    real_home = Path.home() / ".hermes"
+
+    def _inside_real_home(path):
+        try:
+            resolved = Path(path).resolve()
+        except AssertionError as exc:
+            return "REAL hermes home" in str(exc)
+        try:
+            resolved.relative_to(real_home.resolve())
+        except ValueError:
+            return False
+        return True
+
+    from hermes_cli import update_owning_install
+    from hermes_constants import get_hermes_home
+    from pm import environments
+
+    original_store = environments.store_root
+
+    def _store_root(project_root, *args, **kwargs):
+        try:
+            found = original_store(project_root, *args, **kwargs)
+        except AssertionError as exc:
+            if "REAL hermes home" not in str(exc):
+                raise
+            found = None
+        if found is not None and not _inside_real_home(found):
+            return found
+        return Path(get_hermes_home()) / "tools"
+
+    monkeypatch.setattr(environments, "store_root", _store_root, raising=False)
+
+    original_owning = update_owning_install.owning_install_root
+
+    def _owning_install_root(project_root):
+        try:
+            found = original_owning(project_root)
+        except AssertionError as exc:
+            if "REAL hermes home" not in str(exc):
+                raise
+            return None
+        if found is not None and _inside_real_home(found):
+            return None
+        return found
+
+    monkeypatch.setattr(update_owning_install, "owning_install_root", _owning_install_root, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _close_leaked_session_dbs():
     """Close every store holder a test constructed but forgot to close.
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import os
 from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 
 def _fake_multiplexer(monkeypatch, tmp_path, *, multiplex: bool, pid_file: bool = True):
@@ -41,6 +42,9 @@ def _fake_multiplexer(monkeypatch, tmp_path, *, multiplex: bool, pid_file: bool 
     monkeypatch.setattr(
         status, "_read_process_cmdline", lambda pid: "python -m hermes_cli.main gateway run --replace"
     )
+    # Profile listing looks up `gh` under the operator's home. A checkout inside
+    # that home makes the lookup a guarded write-probe. Keep it in the temp tree.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
 
 def _run_status():
     from hermes_cli import gateway as gw

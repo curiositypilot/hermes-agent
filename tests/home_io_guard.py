@@ -93,6 +93,10 @@ class HomeIOGuard:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
             absolute = _normcase(os.path.abspath(candidate))
+            # psutil reports a replaced binary as "<path> (deleted)". That string is not a path,
+            # and resolving it walks into the home. It carries no file I/O of its own.
+            if candidate.endswith(" (deleted)"):
+                return
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.
