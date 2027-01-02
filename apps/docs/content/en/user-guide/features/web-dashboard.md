@@ -814,6 +814,11 @@ a chat under the selected agent.
 
 Returns agent version, gateway status, platform states, and active session count.
 
+The endpoint answers without a session, so uptime checks and sign-in clients can read it. When the
+sign-in gate is on, a caller who has not signed in gets only version, liveness and the sign-in shape:
+profile names, the install id, session counts and the `memory` / `disk` blocks need a session. A
+dashboard hosted by Hermes Cloud keeps its profile list and resource blocks public for the Portal.
+
 The response also carries two advisory resource blocks (they never affect the
 `components`/`overall` health verdict):
 
@@ -846,7 +851,7 @@ The response also carries two advisory resource blocks (they never affect the
 
 Both collectors are fail-safe: any sampling error degrades the block to
 `{"pressure": "unknown"}` instead of failing the status endpoint. The numbers
-are coarse (whole MB, whole-percent) since `/api/status` is public.
+are coarse (whole MB, whole-percent) since a Hermes Cloud dashboard serves them without a session.
 
 ### GET /api/chat/workspaces
 

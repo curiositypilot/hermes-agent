@@ -1,9 +1,9 @@
-"""The gateway's Webapp answers a signed-out ``/api/status`` with liveness and the sign-in shape only.
+"""A gated listener answers a signed-out ``/api/status`` with liveness and the sign-in shape only.
 
 ``/api/status`` is public (``PUBLIC_API_PATHS``): the native-app login probe and uptime checks read
-it without a session. A Webapp on a wildcard bind is reachable by everyone on the network, so its
-profile names, install id and host figures wait for sign-in. The standalone dashboard keeps its
-public body (Hermes Cloud lists profiles from it without a session, #60585).
+it without a session. A wildcard bind is reachable by everyone on the network, so profile names,
+install id and host figures wait for sign-in on the Webapp and the standalone dashboard alike. A
+dashboard Hermes Cloud hosts keeps its public body (the Portal lists profiles from it, #60585).
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ def wildcard_gate(request, password_hash, monkeypatch):
     """An all-interfaces listener behind the bundled username/password sign-in: the standalone
     dashboard or the gateway's Webapp, with two profiles installed."""
     monkeypatch.delenv("HERMES_DASHBOARD_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("HERMES_HOSTING", raising=False)
     for key, value in (("bound_host", "0.0.0.0"), ("bound_port", 9130), ("auth_required", True),
                        ("trusted_public_hosts", frozenset())):
         monkeypatch.setattr(web_server.app.state, key, value, raising=False)
@@ -51,7 +52,7 @@ def wildcard_gate(request, password_hash, monkeypatch):
     clear_providers()
 
 
-def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcard_gate):
+def test_signed_out_status_carries_no_profile_or_install_identity(wildcard_gate):
     client = TestClient(web_server.app, base_url=LAN)
     signed_out = client.get("/api/status")
     assert signed_out.status_code == 200
@@ -60,9 +61,6 @@ def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcar
     assert body["auth_required"] is True and body["auth_providers"] == ["basic"]
     assert body["gateway_running"] in (True, False) and body["overall"] in ("ok", "degraded")
     assert body["version"]
-    if wildcard_gate == "dashboard":
-        assert body["profiles"] == ["default", "coder"]  # Hermes Cloud's contract (#60585)
-        return
     assert [key for key in IDENTITY if key in body] == []
     # ``?profile=`` is no profile-name oracle either: an unknown name answers like a real one.
     assert client.get("/api/status?profile=nope").status_code == 200
@@ -74,12 +72,18 @@ def test_signed_out_webapp_status_carries_no_profile_or_install_identity(wildcar
     signed_in = client.get("/api/status").json()
     assert signed_in["profiles"] == ["default", "coder"]
     assert signed_in["install_id"]
+    assert {"memory", "disk", "active_sessions", "gateway_mode"} <= signed_in.keys()
     assert client.get("/api/status?profile=nope").status_code == 404
 
 
-def test_a_cookie_the_gate_would_refuse_reads_as_signed_out_on_the_webapp(wildcard_gate):
-    if wildcard_gate != "webapp":
-        pytest.skip("the dashboard's public body does not depend on the caller")
+def test_only_a_dashboard_hermes_cloud_hosts_lists_profiles_signed_out(wildcard_gate, monkeypatch):
+    """The Portal renders the profile list from a cookie-less read of the agent's dashboard (#60585)."""
+    monkeypatch.setenv("HERMES_HOSTING", "nous_cloud")
+    body = TestClient(web_server.app, base_url=LAN).get("/api/status").json()
+    assert body.get("profiles") == (["default", "coder"] if wildcard_gate == "dashboard" else None)
+
+
+def test_a_cookie_the_gate_would_refuse_reads_as_signed_out(wildcard_gate):
     client = TestClient(web_server.app, base_url=LAN)
     login = client.post("/auth/password-login",
                         json={"provider": "basic", "username": "admin", "password": "hunter2"})

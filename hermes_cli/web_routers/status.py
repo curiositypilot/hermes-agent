@@ -548,13 +548,12 @@ def _fts_rebuild_status() -> Optional[dict[str, Any]]:
             "percent": min(100, int(100 * _rebuild.indexed / _rebuild.total))}
 
 
-#: What the gateway's Webapp answers a caller who has not signed in: liveness, version and the
+#: What a gated listener answers a caller who has not signed in: liveness, version and the
 #: sign-in shape (the native-app login probe and uptime checks read nothing else), and whether it
 #: takes peer passes, which their issuer asks before it mints one. Profile names,
-#: the install id and host figures wait for sign-in, since a Webapp on a wildcard bind is reachable
-#: by everyone on the network. The standalone dashboard keeps its public body: Hermes Cloud reads
-#: the profile list there without a session (#60585).
-_WEBAPP_SIGNED_OUT_STATUS_KEYS = frozenset({
+#: the install id and host figures wait for sign-in, since a wildcard bind is reachable by everyone
+#: on the network. See :func:`_caller_signed_out` for the Hermes Cloud exception.
+_SIGNED_OUT_STATUS_KEYS = frozenset({
     "version", "release_date", "gateway_running", "gateway_state", "overall", "components",
     "auth_required", "auth_providers", "auth_flows", "peer_access", "bound_host", "auth_provider_issuers"})
 
@@ -576,11 +575,14 @@ async def _status_caller_verified(request: Request) -> bool:
     return True
 
 
-def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
-    """True when this request reached the gateway's Webapp behind its sign-in gate unverified."""
+def _caller_signed_out(request: Request, verified: bool) -> bool:
+    """True when this request reached a sign-in gate unverified. The standalone dashboard of an agent
+    Hermes Cloud hosts is exempt: the Portal reads the profile list there without a session (#60585)."""
+    from hermes_cli.hosting import hosted_by_nous_cloud
     from hermes_cli.web_server_surface import surface
-    return (not verified and surface(request.app.state) == "webapp"
-            and bool(getattr(request.app.state, "auth_required", False)))
+    if verified or not getattr(request.app.state, "auth_required", False):
+        return False
+    return surface(request.app.state) == "webapp" or not hosted_by_nous_cloud()
 
 
 @router.get("/api/status")
@@ -595,7 +597,7 @@ async def get_status(profile: Optional[str] = None,
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
     verified = await _status_caller_verified(request)
-    signed_out = _webapp_caller_signed_out(request, verified)
+    signed_out = _caller_signed_out(request, verified)
     status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
     requested_profile = "" if signed_out else (profile or "").strip()
@@ -749,7 +751,7 @@ async def get_status(profile: Optional[str] = None,
         if not verified:
             redact_status_for_unverified(status)
         if signed_out:
-            return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
+            return {key: value for key, value in status.items() if key in _SIGNED_OUT_STATUS_KEYS}
         return status
     finally:
         if status_scope is not None:
